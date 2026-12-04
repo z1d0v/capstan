@@ -1,0 +1,3 @@
+# Follow `source`/`.` to files given with a shellcheck source= directive, relative to the repository root.
+source-path=SCRIPTDIR
+external-sources=true

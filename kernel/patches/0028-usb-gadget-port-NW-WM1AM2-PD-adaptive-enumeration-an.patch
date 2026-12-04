@@ -1,0 +1,811 @@
+From 85011b6b19b7bae5363497862904e19ca8263d5d Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:17:20 +0000
+Subject: [PATCH 28/60] usb: gadget: port NW-WM1AM2 PD-adaptive enumeration and
+ SS MaxPower (5.4)
+
+Port the 5.4 vendor composite/configfs changes:
+
+- USB_GADGET_ICX_PD_ADAPTIVE: follow the Type-C/PD state published by
+  the fusb307 TCPM on the EXTCON_CHG_USB_PD extcon (index 2 of the UDC
+  or parent "extcon" property). When Rp or a PD contract assures VBUS
+  current, report Self-powered with bMaxPower 0 and set/clear the
+  gadget selfpowered flag accordingly; otherwise conventional bus
+  powered enumeration.
+- USB_GADGET_ICX_SS_MAXPOWER: DT "max-power-ss5g" overrides MaxPower
+  when linked at SuperSpeed 5Gbps (clamped to 900 mA; 1500 mA for SS+).
+- both (USB_GADGET_ICX_POWER): vbus_draw reports the current estimated
+  from the descriptor actually handed to the host, 2 mA (150 mA at SS)
+  while unconfigured or suspended, and 2 mA after disconnect/reset.
+
+All of it is under the new options; with them off composite.c and
+configfs.c behave as upstream.
+---
+ drivers/usb/gadget/Kconfig     |  32 ++++
+ drivers/usb/gadget/composite.c | 237 +++++++++++++++++++++++++++++
+ drivers/usb/gadget/configfs.c  | 265 +++++++++++++++++++++++++++++++++
+ include/linux/usb/composite.h  |  30 ++++
+ 4 files changed, 564 insertions(+)
+
+diff --git a/drivers/usb/gadget/Kconfig b/drivers/usb/gadget/Kconfig
+index 76521555e..0ad5ecc2c 100644
+--- a/drivers/usb/gadget/Kconfig
++++ b/drivers/usb/gadget/Kconfig
+@@ -113,6 +113,38 @@ config USB_GADGET_VBUS_DRAW
+ 	   This value will be used except for system-specific gadget
+ 	   drivers that have more specific information.
+ 
++config USB_GADGET_ICX_PD_ADAPTIVE
++	bool "USB Power Delivery adaptive enumeration (NW-WM1AM2)"
++	depends on EXTCON
++	select USB_GADGET_ICX_POWER
++	help
++	   The USB Type-C and Power Delivery specification requires
++	   adaptive enumeration according to Rp on CCx line and
++	   PD contract.
++	   bmAttributes.D6 (Self-powered) and bMaxPower in Configuration
++	   Descriptor should be changed into Self-powered and 0mA
++	   when Rp or PD contract assures VBUS drawing current.
++	   The Type-C state comes from the EXTCON_CHG_USB_PD extcon at
++	   index 2 of the UDC (or its parent) "extcon" property.
++
++config USB_GADGET_ICX_SS_MAXPOWER
++	bool "Override bMaxPower at linking super speed (NW-WM1AM2)"
++	select USB_GADGET_ICX_POWER
++	help
++	   Override bMaxPower in Configuration Descriptor
++	   when linking Super Speed. Super Speed 5Gbps link permits
++	   MaxPower (VBUS current) up to 900mA (896mA aligned to
++	   8mA units).
++	   To specify actual current, add property max-power-ss5g
++	   in device-tree gadget device part.
++
++config USB_GADGET_ICX_POWER
++	bool
++	help
++	   NW-WM1AM2 VBUS draw bookkeeping: report the current estimated
++	   from the configuration descriptor actually handed to the host
++	   (and the suspended/unconfigured floor) through vbus_draw.
++
+ config USB_GADGET_STORAGE_NUM_BUFFERS
+ 	int "Number of storage pipeline buffers"
+ 	range 2 256
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+index bb3fa6fa9..6b77dad9f 100644
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -23,6 +23,28 @@
+ 
+ #include "u_os_desc.h"
+ 
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_PD_ADAPTIVE)
++/* Power Delivery Adaptive USB device code (NW-WM1AM2, from 5.4). */
++#include <linux/moduleparam.h>
++#define DEBUG_PD		(0x00000001)
++
++/* debug parameter. */
++static uint composite_debug;
++module_param_named(debug, composite_debug, uint, 0644);
++
++#define DEV_INFO_PD(dev, format, ...) \
++do { \
++	if (composite_debug & DEBUG_PD) \
++		dev_info(dev, format, ## __VA_ARGS__); \
++} while (0)
++
++#define PR_INFO_PD(format, ...) \
++do { \
++	if (composite_debug & DEBUG_PD) \
++		pr_info(format, ## __VA_ARGS__); \
++} while (0)
++#endif
++
+ /**
+  * struct usb_os_string - represents OS String to be reported by a gadget
+  * @bLength: total length of the entire descritor, always 0x12
+@@ -526,6 +548,81 @@ int usb_func_wakeup(struct usb_function *func)
+ }
+ EXPORT_SYMBOL_GPL(usb_func_wakeup);
+ 
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++#define	SUSPENDED_VBUS_CURRENT_MA	(2)
++#define	SUSPENDED_VBUS_CURRENT_SS_MA	(150)
++
++static uint estimate_vbus_draw_ma(struct usb_composite_dev *cdev)
++{
++	struct usb_gadget	*gadget;
++	uint		suspended_ma;
++
++	if (!cdev)
++		return 0;	/* We don't have context. */
++
++	gadget = cdev->gadget;
++	if (!gadget)
++		return 0;	/* Unbound from gadget. */
++
++	suspended_ma = SUSPENDED_VBUS_CURRENT_MA;
++	if (gadget->speed >= USB_SPEED_SUPER)
++		suspended_ma = SUSPENDED_VBUS_CURRENT_SS_MA;
++
++	if (!(cdev->config))
++		return suspended_ma;	/* Not configured. */
++
++	if (cdev->suspended)
++		return suspended_ma;	/* Bus suspended. */
++
++	return cdev->vbus_draw_ma;
++}
++
++static u8 encode_bMaxPower(enum usb_device_speed speed,
++		struct usb_configuration *c, uint *vbus_draw_ma)
++{
++	uint		val;
++
++	if (c->MaxPower || (c->bmAttributes & USB_CONFIG_ATT_SELFPOWER))
++		val = c->MaxPower;
++	else
++		val = CONFIG_USB_GADGET_VBUS_DRAW;
++	if (!val) {
++		*vbus_draw_ma = 0;
++		return 0;
++	}
++	if (speed < USB_SPEED_SUPER) {
++		val = min(val, 500U);
++		*vbus_draw_ma = val;
++		return (__force u8)(val / 2);
++	}
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_SS_MAXPOWER)
++	/* Link speed overrides MaxPower. */
++	switch (speed) {
++	case USB_SPEED_SUPER:
++		if (c->MaxPowerSS5G != USB_CDEV_SS5G_MAXPOWER_NOT_OVERRIDE)
++			val = (__force unsigned)(c->MaxPowerSS5G);
++		/* USB 3.2 11.4.5 Table 11-2, ICCHPF */
++		if (val > 900U)
++			val = 900U;
++		break;
++	case USB_SPEED_SUPER_PLUS:
++	default:
++		/* @todo 10Gbps override; ICCHPF as above. */
++		if (val > 1500U)
++			val = 1500U;
++		break;
++	}
++#else
++	/*
++	 * USB 3.x supports up to 900mA, but since 900 isn't divisible
++	 * by 8 the integral division will effectively cap to 896mA.
++	 */
++	val = min(val, 900U);
++#endif
++	*vbus_draw_ma = val;
++	return (__force u8)(val / 8);
++}
++#else
+ static u8 encode_bMaxPower(enum usb_device_speed speed,
+ 		struct usb_configuration *c)
+ {
+@@ -546,6 +643,7 @@ static u8 encode_bMaxPower(enum usb_device_speed speed,
+ 		 */
+ 		return min(val, 900U) / 8;
+ }
++#endif
+ 
+ void check_remote_wakeup_config(struct usb_gadget *g,
+ 				struct usb_configuration *c)
+@@ -560,8 +658,14 @@ void check_remote_wakeup_config(struct usb_gadget *g,
+ 	}
+ }
+ 
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++static int config_buf(struct usb_configuration *config,
++		enum usb_device_speed speed, void *buf,
++		u8 type, bool self_powered, uint *vbus_draw_ma)
++#else
+ static int config_buf(struct usb_configuration *config,
+ 		enum usb_device_speed speed, void *buf, u8 type)
++#endif
+ {
+ 	struct usb_config_descriptor	*c = buf;
+ 	void				*next = buf + USB_DT_CONFIG_SIZE;
+@@ -578,8 +682,32 @@ static int config_buf(struct usb_configuration *config,
+ 	c->bNumInterfaces = config->next_interface_id;
+ 	c->bConfigurationValue = config->bConfigurationValue;
+ 	c->iConfiguration = config->iConfiguration;
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	if (!self_powered) {
++		/* No other power source, conventional USB connection. */
++		c->bmAttributes = USB_CONFIG_ATT_ONE | config->bmAttributes;
++		c->bMaxPower = encode_bMaxPower(speed, config, vbus_draw_ma);
++	} else {
++		/* Type-C or Power Delivery powered. */
++		c->bmAttributes = USB_CONFIG_ATT_ONE |
++			config->bmAttributes |
++			USB_CONFIG_ATT_SELFPOWER;
++		/*
++		 * Even if bMaxPower is zero in descriptor, estimate the
++		 * configured bMaxPower and store it to vbus_draw_ma.
++		 */
++		(void)encode_bMaxPower(speed, config, vbus_draw_ma);
++		c->bMaxPower = 0;
++	}
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_PD_ADAPTIVE)
++	PR_INFO_PD("%s: Build configuration descriptor. speed=%d, type=0x%.2x, self_powered=%d, configMaxPower=%d, bmAttributes=0x%.2x, bMaxPower=0x%.2x\n",
++		__func__, (int)speed, (int)type, (int)self_powered,
++		config->MaxPower, c->bmAttributes, c->bMaxPower);
++#endif
++#else
+ 	c->bmAttributes = USB_CONFIG_ATT_ONE | config->bmAttributes;
+ 	c->bMaxPower = encode_bMaxPower(speed, config);
++#endif
+ 
+ 	/* There may be e.g. OTG descriptors */
+ 	if (config->descriptors) {
+@@ -611,6 +739,51 @@ static int config_buf(struct usb_configuration *config,
+ 	return len;
+ }
+ 
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_PD_ADAPTIVE)
++static bool cdev_is_self_powered_by_pd(struct usb_composite_dev *cdev)
++{
++	enum bq25898_icx_pd_properties	pd;
++	struct extcon_dev		*edev = NULL;
++	int		state;
++	unsigned long	flags;
++
++	spin_lock_irqsave(&(cdev->typec.lock), flags);
++	edev = cdev->typec.edev;
++	state = cdev->typec.state;
++	pd = cdev->typec.pd;
++	spin_unlock_irqrestore(&(cdev->typec.lock), flags);
++	DEV_INFO_PD(&(cdev->gadget->dev),
++		"Power Delivery stats. edev=0x%p, state=%d, pd=0x%.8x\n",
++		edev, state, (uint)pd);
++	if ((!edev) || (state == 0))
++		return false;	/* "No extcon link" or "not connected" */
++
++	if ((pd & BQ25898_ICX_PD_FORECAST) == 0) {
++		/* CCx and PD state settled, look at the power role. */
++		if ((pd & BQ25898_ICX_PD_ROLE_SNK) == 0)
++			return false;	/* Not sink role. */
++	}
++	/* note: a TCPM forecast carries the partner's Rp information. */
++
++	if ((pd & BQ25898_ICX_PD_CONTRACTED) != 0)
++		return true;	/* Contracted with partner. */
++
++	switch (pd & BQ25898_ICX_PD_POWER_MASK) {
++	case BQ25898_ICX_PD_UNKNOWN:
++	case BQ25898_ICX_PD_SINK_STD:
++		return false;
++	/* note: BQ25898_ICX_PD_SINK_0R1A may mean a 5V [0A, 0.5A) contract. */
++	}
++	/* Treat _0R1A, _1R5A, or _3R0A as Self Powered (Type-C and PD spec). */
++	return true;
++}
++#else
++static inline bool cdev_is_self_powered_by_pd(struct usb_composite_dev *cdev)
++{
++	return false;
++}
++#endif
++
+ static int config_desc(struct usb_composite_dev *cdev, unsigned w_value)
+ {
+ 	struct usb_gadget		*gadget = cdev->gadget;
+@@ -648,6 +821,10 @@ static int config_desc(struct usb_composite_dev *cdev, unsigned w_value)
+ 			continue;
+ 
+ check_config:
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++		/* Propagate MaxPower at Linking Super Speed. */
++		c->MaxPowerSS5G = cdev->ss_maxpower.MaxPowerSS5G;
++#endif
+ 		/* ignore configs that won't work at this speed */
+ 		switch (speed) {
+ 		case USB_SPEED_SUPER_PLUS:
+@@ -667,8 +844,28 @@ static int config_desc(struct usb_composite_dev *cdev, unsigned w_value)
+ 				continue;
+ 		}
+ 
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++		if (w_value == 0) {
++			bool	self_powered = false;
++
++			if (IS_ENABLED(CONFIG_USB_GADGET_ICX_PD_ADAPTIVE)) {
++				self_powered = cdev_is_self_powered_by_pd(cdev);
++				/*
++				 * Propagate self_powered to the gadget driver;
++				 * it builds GET_STATUS(DEVICE) from it.
++				 */
++				if (self_powered)
++					usb_gadget_set_selfpowered(cdev->gadget);
++				else
++					usb_gadget_clear_selfpowered(cdev->gadget);
++			}
++			return config_buf(c, speed, cdev->req->buf,
++				type, self_powered, &(cdev->vbus_draw_ma));
++		}
++#else
+ 		if (w_value == 0)
+ 			return config_buf(c, speed, cdev->req->buf, type);
++#endif
+ 		w_value--;
+ 	}
+ 	return -EINVAL;
+@@ -1050,13 +1247,24 @@ static int set_config(struct usb_composite_dev *cdev,
+ 	else
+ 		usb_gadget_set_remote_wakeup(gadget, 0);
+ done:
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_PD_ADAPTIVE)
++	/*
++	 * Do nothing here: Type-C CCx link or Power Delivery contract
++	 * determines Self or Bus Powered.
++	 */
++#else
+ 	if (power > USB_SELF_POWER_VBUS_MAX_DRAW ||
+ 	    (c && !(c->bmAttributes & USB_CONFIG_ATT_SELFPOWER)))
+ 		usb_gadget_clear_selfpowered(gadget);
+ 	else
+ 		usb_gadget_set_selfpowered(gadget);
++#endif
+ 
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	usb_gadget_vbus_draw(gadget, estimate_vbus_draw_ma(cdev));
++#else
+ 	usb_gadget_vbus_draw(gadget, power);
++#endif
+ 	if (result >= 0 && cdev->delayed_status)
+ 		result = USB_GADGET_DELAYED_STATUS;
+ 	return result;
+@@ -2305,6 +2513,10 @@ void composite_disconnect(struct usb_gadget *gadget)
+ {
+ 	usb_gadget_vbus_draw(gadget, 0);
+ 	__composite_disconnect(gadget);
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	/* 5.4 NW-WM1AM2: unconfigured floor after disconnect */
++	usb_gadget_vbus_draw(gadget, SUSPENDED_VBUS_CURRENT_MA);
++#endif
+ }
+ 
+ void composite_reset(struct usb_gadget *gadget)
+@@ -2316,6 +2528,10 @@ void composite_reset(struct usb_gadget *gadget)
+ 	 */
+ 	usb_gadget_vbus_draw(gadget, 100);
+ 	__composite_disconnect(gadget);
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	/* 5.4 NW-WM1AM2 handled bus reset as disconnect: same floor */
++	usb_gadget_vbus_draw(gadget, SUSPENDED_VBUS_CURRENT_MA);
++#endif
+ }
+ 
+ /*-------------------------------------------------------------------------*/
+@@ -2435,8 +2651,16 @@ int composite_dev_prepare(struct usb_composite_driver *composite,
+ 	 * more than 100mA from USB must report itself as bus-powered in
+ 	 * the GetStatus(DEVICE) call.
+ 	 */
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_PD_ADAPTIVE)
++	/* Type-C CCx link or PD contract determines Self or Bus Powered. */
++	if (cdev_is_self_powered_by_pd(cdev))
++		usb_gadget_set_selfpowered(gadget);
++	else
++		usb_gadget_clear_selfpowered(gadget);
++#else
+ 	if (CONFIG_USB_GADGET_VBUS_DRAW <= USB_SELF_POWER_VBUS_MAX_DRAW)
+ 		usb_gadget_set_selfpowered(gadget);
++#endif
+ 
+ 	/* interface and string IDs start at zero via kzalloc.
+ 	 * we force endpoints to start unassigned; few controller
+@@ -2598,11 +2822,17 @@ void composite_suspend(struct usb_gadget *gadget)
+ 
+ 	cdev->suspended = 1;
+ 
++#if !IS_ENABLED(CONFIG_USB_GADGET_ICX_PD_ADAPTIVE)
+ 	if (cdev->config &&
+ 	    cdev->config->bmAttributes & USB_CONFIG_ATT_SELFPOWER)
+ 		usb_gadget_set_selfpowered(gadget);
++#endif
+ 
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	usb_gadget_vbus_draw(gadget, estimate_vbus_draw_ma(cdev));
++#else
+ 	usb_gadget_vbus_draw(gadget, 2);
++#endif
+ }
+ 
+ void composite_resume(struct usb_gadget *gadget)
+@@ -2635,20 +2865,27 @@ void composite_resume(struct usb_gadget *gadget)
+ 		else
+ 			maxpower = min(maxpower, 900U);
+ 
++#if !IS_ENABLED(CONFIG_USB_GADGET_ICX_PD_ADAPTIVE)
+ 		if (maxpower > USB_SELF_POWER_VBUS_MAX_DRAW ||
+ 		    !(cdev->config->bmAttributes & USB_CONFIG_ATT_SELFPOWER))
+ 			usb_gadget_clear_selfpowered(gadget);
+ 		else
+ 			usb_gadget_set_selfpowered(gadget);
++#endif
+ 
++#if !IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
+ 		usb_gadget_vbus_draw(gadget, maxpower);
+ 	} else {
+ 		maxpower = CONFIG_USB_GADGET_VBUS_DRAW;
+ 		maxpower = min(maxpower, 100U);
+ 		usb_gadget_vbus_draw(gadget, maxpower);
++#endif
+ 	}
+ 
+ 	cdev->suspended = 0;
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	usb_gadget_vbus_draw(gadget, estimate_vbus_draw_ma(cdev));
++#endif
+ }
+ 
+ /*-------------------------------------------------------------------------*/
+diff --git a/drivers/usb/gadget/configfs.c b/drivers/usb/gadget/configfs.c
+index 6bcac85c5..dc2095d2f 100644
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -11,6 +11,20 @@
+ #include <linux/usb/webusb.h>
+ #include "configfs.h"
+ #include "u_os_desc.h"
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++/* Power Delivery Adaptive USB device code (NW-WM1AM2, from 5.4). */
++#include <linux/of.h>
++#include <linux/extcon.h>
++#include <linux/power/bq25898_icx_charger.h>
++
++/*
++ * extcon property index: 0 and 1 are reserved by the host/UDC dual role
++ * driver, 2 is the Type-C (EXTCON_CHG_USB_PD) extcon phandle.
++ */
++#define	EXTCON_OF_TYPEC		(2)
++
++static int configfs_composite_pd_unbind(struct usb_composite_dev *cdev);
++#endif
+ 
+ static int check_user_usb_string(const char *name,
+ 		struct usb_gadget_strings *stringtab_dev)
+@@ -404,6 +418,10 @@ static void gadget_info_attr_release(struct config_item *item)
+ 	WARN_ON(!list_empty(&gi->cdev.configs));
+ 	WARN_ON(!list_empty(&gi->string_list));
+ 	WARN_ON(!list_empty(&gi->available_func));
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	/* Ignore error. */
++	(void) configfs_composite_pd_unbind(&gi->cdev);
++#endif
+ 	kfree(gi->composite.gadget_driver.function);
+ 	kfree(gi->composite.gadget_driver.driver.name);
+ 	kfree(gi);
+@@ -596,6 +614,14 @@ static void composite_init_dev(struct usb_composite_dev *cdev)
+ 	spin_lock_init(&cdev->lock);
+ 	INIT_LIST_HEAD(&cdev->configs);
+ 	INIT_LIST_HEAD(&cdev->gstrings);
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	spin_lock_init(&(cdev->typec.lock));
++	cdev->typec.edev = NULL;
++	cdev->typec.nb_registered = false;
++	cdev->typec.state = 0;
++	cdev->typec.pd = BQ25898_ICX_PD_SINK_STD | BQ25898_ICX_PD_ROLE_SNK;
++	cdev->ss_maxpower.MaxPowerSS5G = USB_CDEV_SS5G_MAXPOWER_NOT_OVERRIDE;
++#endif
+ }
+ 
+ static struct config_group *function_make(
+@@ -1683,6 +1709,233 @@ configfs_attach_gadget_strings(struct gadget_info *gi)
+ 	return us;
+ }
+ 
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++static int configfs_composite_pd_catch(struct usb_composite_dev *cdev)
++{
++	union extcon_property_value	prop_val;
++	enum bq25898_icx_pd_properties	pd;
++	struct extcon_dev		*edev = NULL;
++	int				state;
++	int				ret;
++	int				result = 0;
++	unsigned long			flags;
++
++	spin_lock_irqsave(&(cdev->typec.lock), flags);
++
++	edev = cdev->typec.edev;
++	if (!edev) {
++		/* Catch extcon event from NULL extcon object. */
++		result = -ENODEV;
++		dev_err(&(cdev->gadget->dev),
++			"extcon event from NULL CHG_USB_PD. result=%d\n",
++			result
++		);
++		goto out;
++	}
++
++	state = extcon_get_state(edev, EXTCON_CHG_USB_PD);
++	if (state < 0) {
++		dev_err(&(cdev->gadget->dev), "Can not get extcon CHG_USB_PD state. state=%d",
++			state
++		);
++		result = result ? result : state;
++		state = 0;
++	}
++	prop_val.intval = 0;
++	ret = extcon_get_property(edev,
++		EXTCON_CHG_USB_PD, EXTCON_PROP_CHG_MIN, &prop_val);
++	pd = (__force enum bq25898_icx_pd_properties)(prop_val.intval);
++	if (ret != 0) {
++		dev_err(&(cdev->gadget->dev), "Can not get extcon CHG_USB_PD prop. ret=%d",
++			ret
++		);
++		result = result ? result : ret;
++		pd = 0x00 |
++			BQ25898_ICX_PD_SINK_STD |
++			BQ25898_ICX_PD_ROLE_SNK;
++	}
++
++	cdev->typec.state = state;
++	cdev->typec.pd = pd;
++out:
++	spin_unlock_irqrestore(&(cdev->typec.lock), flags);
++	return result;
++}
++
++static int configfs_composite_chg_usb_pd_cb(struct notifier_block *nb,
++	unsigned long event, void *ptr)
++{
++	struct usb_composite_dev	*cdev;
++
++	cdev = container_of(nb, struct usb_composite_dev, typec.nb);
++	/* Ignore error. */
++	(void) configfs_composite_pd_catch(cdev);
++
++	return NOTIFY_OK;
++}
++
++static int configfs_composite_pd_unbind(struct usb_composite_dev *cdev)
++{
++	unsigned long	flags;
++	struct extcon_dev	*edev = NULL;
++	bool			nb_registered = false;
++	int			ret = 0;
++
++	spin_lock_irqsave(&(cdev->typec.lock), flags);
++	edev = cdev->typec.edev;
++	nb_registered = cdev->typec.nb_registered;
++	cdev->typec.edev = NULL;
++	cdev->typec.nb_registered = false;
++	cdev->typec.state = 0;
++	cdev->typec.pd =  0x00 |
++			BQ25898_ICX_PD_SINK_STD |
++			BQ25898_ICX_PD_ROLE_SNK;
++	spin_unlock_irqrestore(&(cdev->typec.lock), flags);
++
++	if (!edev) {
++		/* Not binded to CHG_USB_PD extcon. */
++		goto out;
++	}
++
++	if (nb_registered) {
++		ret = extcon_unregister_notifier(edev, EXTCON_CHG_USB_PD,
++			&(cdev->typec.nb)
++		);
++		if (ret != 0) {
++			dev_warn(&(cdev->gadget->dev),
++				"Fail to unregister callback from extcon CHG_USB_PD. ret=%d",
++				ret
++			);
++		}
++	}
++out:
++	return ret;
++}
++
++/* bind Power Delivery extcon event to usb_composite_dev
++ * @pre assuming It doesn't bind and unbind simultaneously.
++ */
++static int configfs_composite_pd_bind(struct usb_composite_dev *cdev,
++	struct usb_gadget *gadget)
++{
++	struct device		*gdev;
++	struct extcon_dev	*edev = NULL;
++	bool			nb_registered = false;
++	int			ret = 0;
++	unsigned long		flags;
++
++	/* ignore error. */
++	(void) configfs_composite_pd_unbind(cdev);
++
++	gdev = &(gadget->dev);
++	edev = extcon_get_edev_by_phandle(gdev, EXTCON_OF_TYPEC);
++	if (IS_ERR_OR_NULL(edev)) {
++		/* Gadget device doesn't have extcon. */
++		/* Try parent device,
++		 * it may be host/device dual role device.
++		 */
++		gdev = gadget->dev.parent;
++		edev = extcon_get_edev_by_phandle(gdev, EXTCON_OF_TYPEC);
++	}
++
++	if (IS_ERR_OR_NULL(edev)) {
++		ret = PTR_ERR(edev);
++		dev_warn(gdev,
++			"Not linked with typec extcon. ret=%d\n",
++			ret
++		);
++		return ret;
++	}
++
++	spin_lock_irqsave(&(cdev->typec.lock), flags);
++	cdev->typec.edev = edev;
++	spin_unlock_irqrestore(&(cdev->typec.lock), flags);
++
++	/* Do 1st catch state and property in loose lock context. */
++	/* Ignore error */
++	(void) configfs_composite_pd_catch(cdev);
++
++	cdev->typec.nb.notifier_call = configfs_composite_chg_usb_pd_cb;
++	ret = extcon_register_notifier(edev, EXTCON_CHG_USB_PD,
++		&(cdev->typec.nb)
++	);
++	nb_registered = (ret == 0);
++	if (!nb_registered) {
++		/* Can not register call back. */
++		dev_info(&(gadget->dev),
++			"Can not register CHG_USB_PD callback. ret=%d\n",
++			ret
++		);
++	}
++
++	spin_lock_irqsave(&(cdev->typec.lock), flags);
++	cdev->typec.nb_registered = nb_registered;
++	spin_unlock_irqrestore(&(cdev->typec.lock), flags);
++
++	return ret;
++}
++
++
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_SS_MAXPOWER)
++static int configfs_composite_ss_maxpower_bind(
++	struct usb_composite_dev *cdev,
++	struct usb_gadget *gadget)
++{
++	struct device		*gdev;
++	struct device_node	*np;
++	int			ret = 0;
++	s32			max_power =
++			USB_CDEV_SS5G_MAXPOWER_NOT_OVERRIDE;
++	static const char max_power_ss5g[] = "max-power-ss5g";
++
++	gdev = &(gadget->dev);
++	np = dev_of_node(gdev);
++	if (!np) {
++		/* Gadget device doesn't have device tree. */
++		/* Try parent device,
++		 * it may be host/device dual role device.
++		 */
++		gdev = gadget->dev.parent;
++		np = dev_of_node(gdev);
++	}
++
++	if (!np) {
++		/* Not found device tree node. */
++		cdev->ss_maxpower.MaxPowerSS5G =
++			USB_CDEV_SS5G_MAXPOWER_NOT_OVERRIDE;
++		return ret;
++	}
++
++	/* Ignore Error. */
++	(void) of_property_read_s32(np, max_power_ss5g,
++		&max_power);
++
++	if ((max_power < 0) &&
++	    (max_power != USB_CDEV_SS5G_MAXPOWER_NOT_OVERRIDE)) {
++		dev_warn(gdev,
++			"Treat property %s doesn't override MaxPower.\n",
++			max_power_ss5g
++		);
++		max_power = USB_CDEV_SS5G_MAXPOWER_NOT_OVERRIDE;
++	}
++
++	if (max_power > USB_CDEV_SS5G_MAXPOWER_MAX) {
++		dev_warn(gdev,
++			"Limit property %s and will be limited to more small value. %s=<%d>, limit=%d\n",
++			max_power_ss5g,
++			max_power_ss5g,
++			(int)max_power,
++			(int)USB_CDEV_SS5G_MAXPOWER_MAX
++		);
++		max_power = USB_CDEV_SS5G_MAXPOWER_MAX;
++	}
++
++	cdev->ss_maxpower.MaxPowerSS5G = max_power;
++	return ret;
++}
++#endif /* CONFIG_USB_GADGET_ICX_SS_MAXPOWER */
++#endif /* CONFIG_USB_GADGET_ICX_POWER */
++
+ static int configfs_composite_bind(struct usb_gadget *gadget,
+ 		struct usb_gadget_driver *gdriver)
+ {
+@@ -1702,6 +1955,14 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
+ 	ret = composite_dev_prepare(composite, cdev);
+ 	if (ret)
+ 		return ret;
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_PD_ADAPTIVE)
++	/* Ignore error. */
++	(void) configfs_composite_pd_bind(cdev, gadget);
++#endif
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_SS_MAXPOWER)
++	/* Ignore error. */
++	(void) configfs_composite_ss_maxpower_bind(cdev, gadget);
++#endif
+ 	/* and now the gadget bind */
+ 	ret = -EINVAL;
+ 
+@@ -1842,6 +2103,10 @@ static void configfs_composite_unbind(struct usb_gadget *gadget)
+ 	gi->unbind = 1;
+ 	spin_unlock_irqrestore(&gi->spinlock, flags);
+ 
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	/* Ignore error. */
++	(void) configfs_composite_pd_unbind(cdev);
++#endif
+ 	kfree(otg_desc[0]);
+ 	otg_desc[0] = NULL;
+ 	purge_configs_funcs(gi);
+diff --git a/include/linux/usb/composite.h b/include/linux/usb/composite.h
+index c18041faf..9d6e67d43 100644
+--- a/include/linux/usb/composite.h
++++ b/include/linux/usb/composite.h
+@@ -28,6 +28,12 @@
+ #include <linux/usb/webusb.h>
+ #include <linux/log2.h>
+ #include <linux/configfs.h>
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++#include <linux/spinlock.h>
++#include <linux/extcon.h>
++#include <linux/notifier.h>
++#include <linux/power/bq25898_icx_charger.h>
++#endif
+ 
+ /*
+  * USB function drivers should return USB_GADGET_DELAYED_STATUS if they
+@@ -320,6 +326,9 @@ struct usb_configuration {
+ 	u8			iConfiguration;
+ 	u8			bmAttributes;
+ 	u16			MaxPower;
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	s32			MaxPowerSS5G;
++#endif
+ 
+ 	struct usb_composite_dev	*cdev;
+ 
+@@ -502,6 +511,27 @@ struct usb_composite_dev {
+ 	/* public: */
+ 	unsigned int			setup_pending:1;
+ 	unsigned int			os_desc_pending:1;
++
++#if IS_ENABLED(CONFIG_USB_GADGET_ICX_POWER)
++	/* NW-WM1AM2: Type-C / PD state from the EXTCON_CHG_USB_PD extcon */
++	struct {
++		spinlock_t			lock;
++		struct extcon_dev		*edev;
++		struct notifier_block		nb;
++		bool				nb_registered;
++		int				state;
++		enum bq25898_icx_pd_properties	pd;
++	} typec;
++
++/* Super Speed MaxPower defines. */
++#define	USB_CDEV_SS5G_MAXPOWER_NOT_OVERRIDE	(-1)
++#define	USB_CDEV_SS5G_MAXPOWER_MAX		(8 * 0xff)
++	struct {
++		s32				MaxPowerSS5G;
++	} ss_maxpower;
++	/* Suitable VBUS current according to data link states. */
++	uint					vbus_draw_ma;
++#endif
+ };
+ 
+ extern int usb_string_id(struct usb_composite_dev *c);

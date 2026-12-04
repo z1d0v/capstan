@@ -1,0 +1,3 @@
+# Galcore (Vivante) has no Linux userspace driver on this kernel. Keep compositors
+# from using /dev/dri/renderD128 so they fall back to Mesa llvmpipe software EGL.
+SUBSYSTEM=="drm", KERNEL=="renderD*", DEVPATH=="*mix_gpu_ml*", MODE="0600", GROUP="root"

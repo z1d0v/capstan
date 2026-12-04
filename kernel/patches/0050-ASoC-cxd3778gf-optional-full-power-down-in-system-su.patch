@@ -1,0 +1,76 @@
+From 2ac4b95988c5f56782a44a35f4a8f66885fc0c60 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 08:18:01 +0000
+Subject: [PATCH 50/60] ASoC: cxd3778gf: optional full power-down in system
+ suspend
+
+6.18 has no Android early suspend, so the 5.4 "deep early suspend" path
+(full shutdown at screen-off) never runs, and a system suspend only drops
+the amp rails (PLUG_DET_MODE_ENABLE): AVDD, DA_LDO, XRST and the 44.1k/48k
+oscillators stay powered for the whole sleep.
+
+Add suspend_full_off (bool, default off). When set and nothing plays or
+captures, the system suspend does suspend_core(PLUG_DET_MODE_DISABLE)
+(shutdown_chip()) and the resume does the matching full startup_chip(),
+the pair Sony's late resume used. Default behaviour is unchanged.
+
+Capstan deep-sleep drain investigation, hypothesis H2. Build-tested only.
+---
+ .../soc/codecs/cxd3778gf/cxd3778gf_control.c  | 30 +++++++++++++++++--
+ 1 file changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c b/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
+index 77b1d8d5b..88cf267f1 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
+@@ -189,6 +189,19 @@ static int deep_early_suspend;
+ static int early_suspend_state;
+ static int suspend_state;
+ 
++/*
++ * Capstan (6.18): Android early suspend does not exist here, so the "deep early suspend" path that powered the
++ * codec fully down at screen-off on 5.4 never runs and a system suspend only drops the amp rails
++ * (PLUG_DET_MODE_ENABLE): AVDD, DA_LDO, XRST and the 44.1k/48k oscillators stay on. With suspend_full_off=1 a
++ * system suspend with nothing playing or capturing does the full shutdown (shutdown_chip(): oscillators off, chip
++ * in reset, LDO and AVDD off) and the resume does the full startup, the same pair Sony's late resume used.
++ * Headphone plug detection does not run while asleep (the jack state is re-read at the startup).
++ */
++static bool suspend_full_off;
++module_param(suspend_full_off, bool, 0644);
++MODULE_PARM_DESC(suspend_full_off, "power the codec fully down in system suspend when idle (default: off)");
++static bool suspended_full_off;
++
+ static int (*repair_electrostatic_damage)(void) = NULL;
+ 
+ static struct mutex timed_mute_mutex;
+@@ -605,8 +618,17 @@ int cxd3778gf_suspend(struct cxd3778gf_driver_data *ddata)
+ 
+ 	mutex_lock(global_mutex);
+ 
+-	if(initialized)
+-		suspend_core(PLUG_DET_MODE_ENABLE);
++	suspended_full_off = FALSE;
++	if(initialized) {
++		if (suspend_full_off
++		&& present.std_playback_active == 0
++		&& present.capture_active == 0) {
++			suspended_full_off = core_active ? TRUE : FALSE;
++			suspend_core(PLUG_DET_MODE_DISABLE);
++		} else {
++			suspend_core(PLUG_DET_MODE_ENABLE);
++		}
++	}
+ 
+ 	mutex_unlock(global_mutex);
+ 
+@@ -649,7 +671,9 @@ static void do_resume_work(struct work_struct * work)
+ 		mutex_lock(global_mutex);
+ 
+ 		if (initialized)
+-			resume_core(cdata, PLUG_DET_MODE_ENABLE);
++			resume_core(cdata, suspended_full_off ?
++				    PLUG_DET_MODE_DISABLE : PLUG_DET_MODE_ENABLE);
++		suspended_full_off = FALSE;
+ 
+ 		mutex_unlock(global_mutex);
+ 	}

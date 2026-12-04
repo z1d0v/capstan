@@ -1,0 +1,218 @@
+From e1dfbc27c7d53bdddb0644e6354dd93fd0f5f81e Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:04:07 +0400
+Subject: [PATCH 52/60] dmaengine: imx-sdma: let audiomix SDMA runtime-suspend
+ after the last PCM close
+
+sdma_config_write() and sdma_prep_memcpy() call pm_runtime_forbid() and
+nothing ever calls pm_runtime_allow(). The ASoC dmaengine PCM requests its
+channels once at registration, so free_chan_resources() never runs either:
+after the first playback SDMA2 (0x30e10000, the only audiomix SDMA enabled
+on icx1298) keeps audio_ahb_root and the audiomix power domain on until
+reboot. lf-6.18.37-2.1.0 has the same behaviour.
+
+Releasing the forbid inside the DMA driver is not safe: the PCM layer calls
+dmaengine_synchronize() both at close and from sync_stop (prepare/hw_free),
+and a STOP/PREPARE/START without hw_params re-preps from atomic trigger
+context, where the engine cannot be resumed.
+
+So the PCM owns the reference instead:
+- SND_DMAENGINE_PCM_FLAG_DMA_RPM: the generic dmaengine PCM takes
+  pm_runtime_resume_and_get() on the DMA controller at open and
+  pm_runtime_put_autosuspend() at close (only if runtime PM is enabled on
+  that controller, so SDMA1/non-rpm DMA is untouched). Set by imx-pcm-dma
+  (SAI on i.MX8MP, ESAI, SPDIF, SSI), fsl_sai's plain path and fsl_micfil.
+- imx-sdma: autosuspend 2 s on pm_runtime engines; new pcm_rpm parameter
+  (default N, 0644). With Y a slave config no longer forbids; memcpy keeps
+  its forbid. Default N keeps the old behaviour (the extra PCM reference is
+  a no-op while the forbid is set).
+
+Device test (needs a kernel built from this branch):
+  echo Y > /sys/module/imx_sdma/parameters/pcm_rpm
+  echo auto > /sys/bus/platform/devices/30e10000.dma-controller/power/control
+  play, stop/close, wait > 2 s, check runtime_status and pm_genpd_summary.
+Compile-checked only (W=1, checkpatch clean).
+---
+ drivers/dma/imx-sdma.c                | 20 ++++++++++++--
+ include/sound/dmaengine_pcm.h         |  6 +++++
+ sound/soc/fsl/fsl_micfil.c            |  2 +-
+ sound/soc/fsl/fsl_sai.c               |  2 +-
+ sound/soc/fsl/imx-pcm-dma.c           |  2 +-
+ sound/soc/soc-generic-dmaengine-pcm.c | 39 +++++++++++++++++++++++++--
+ 6 files changed, 64 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+index a939a919a..b6cb1d070 100644
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -734,6 +734,19 @@ MODULE_DEVICE_TABLE(of, sdma_dt_ids);
+ #define SDMA_H_CONFIG_ACR	BIT(4)  /* indicates if AHB freq /core freq = 2 or 1 */
+ #define SDMA_H_CONFIG_CSM	(3)       /* indicates which context switch mode is selected*/
+ 
++/*
++ * Runtime PM (Capstan): the NXP code forbids runtime suspend in every slave config and never allows it again, so
++ * after the first playback the audiomix SDMA (and with it the audiomix power domain) stays active until reboot.
++ * With pcm_rpm=Y a slave config no longer forbids; the ASoC dmaengine PCM (SND_DMAENGINE_PCM_FLAG_DMA_RPM: SAI,
++ * MICFIL, imx-pcm-dma) holds a runtime reference from open to close instead, and the engine autosuspends
++ * SDMA_AUTOSUSPEND_MS after the last close. memcpy (ASRC m2m) keeps the old forbid. Read at each slave config, so
++ * it can be flipped at runtime; after flipping to Y, "auto" in power/control drops a forbid already taken.
++ */
++static bool pcm_rpm;
++module_param(pcm_rpm, bool, 0644);
++MODULE_PARM_DESC(pcm_rpm, "slave config relies on the PCM runtime reference instead of forbidding runtime suspend");
++#define SDMA_AUTOSUSPEND_MS	2000
++
+ static int sdma_clk_enable(struct sdma_engine *sdma)
+ {
+ 	int ret = 0;
+@@ -2238,7 +2251,7 @@ static int sdma_config(struct dma_chan *chan,
+ 	    sdmac->event_id1 >= sdmac->sdma->drvdata->num_events)
+ 		return -EINVAL;
+ 
+-	if (sdma->drvdata->pm_runtime)
++	if (sdma->drvdata->pm_runtime && !READ_ONCE(pcm_rpm))
+ 		pm_runtime_forbid(sdmac->sdma->dev);
+ 
+ 	return 0;
+@@ -2700,8 +2713,11 @@ static int sdma_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		dev_warn(sdma->dev, "failed to get firmware.\n");
+ 
+-	if (sdma->drvdata->pm_runtime)
++	if (sdma->drvdata->pm_runtime) {
++		pm_runtime_set_autosuspend_delay(&pdev->dev, SDMA_AUTOSUSPEND_MS);
++		pm_runtime_use_autosuspend(&pdev->dev);
+ 		pm_runtime_enable(&pdev->dev);
++	}
+ 
+ 	return 0;
+ 
+diff --git a/include/sound/dmaengine_pcm.h b/include/sound/dmaengine_pcm.h
+index 9472f0a96..c5d36e51a 100644
+--- a/include/sound/dmaengine_pcm.h
++++ b/include/sound/dmaengine_pcm.h
+@@ -113,6 +113,12 @@ int snd_dmaengine_pcm_refine_runtime_hwparams(
+  * playback.
+  */
+ #define SND_DMAENGINE_PCM_FLAG_HALF_DUPLEX BIT(3)
++/*
++ * Hold a runtime PM reference on the DMA controller from open to close of
++ * each substream, so a controller with runtime PM (i.MX8MP audiomix SDMA)
++ * can power down once no stream is open.
++ */
++#define SND_DMAENGINE_PCM_FLAG_DMA_RPM BIT(4)
+ 
+ /**
+  * struct snd_dmaengine_pcm_config - Configuration data for dmaengine based PCM
+diff --git a/sound/soc/fsl/fsl_micfil.c b/sound/soc/fsl/fsl_micfil.c
+index 899e41e16..64c3bdb12 100644
+--- a/sound/soc/fsl/fsl_micfil.c
++++ b/sound/soc/fsl/fsl_micfil.c
+@@ -1658,7 +1658,7 @@ static int fsl_micfil_probe(struct platform_device *pdev)
+ 	 * Register platform component before registering cpu dai for there
+ 	 * is not defer probe for platform component in snd_soc_add_pcm_runtime().
+ 	 */
+-	ret = devm_snd_dmaengine_pcm_register(&pdev->dev, NULL, 0);
++	ret = devm_snd_dmaengine_pcm_register(&pdev->dev, NULL, SND_DMAENGINE_PCM_FLAG_DMA_RPM);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "failed to pcm register\n");
+ 		goto err_pm_disable;
+diff --git a/sound/soc/fsl/fsl_sai.c b/sound/soc/fsl/fsl_sai.c
+index 8fbdb1f43..301f9520c 100644
+--- a/sound/soc/fsl/fsl_sai.c
++++ b/sound/soc/fsl/fsl_sai.c
+@@ -1717,7 +1717,7 @@ static int fsl_sai_probe(struct platform_device *pdev)
+ 			goto err_component_register;
+ 		}
+ 	} else {
+-		ret = devm_snd_dmaengine_pcm_register(dev, NULL, 0);
++		ret = devm_snd_dmaengine_pcm_register(dev, NULL, SND_DMAENGINE_PCM_FLAG_DMA_RPM);
+ 		if (ret) {
+ 			dev_err_probe(dev, ret, "Registering PCM dmaengine failed\n");
+ 			goto err_component_register;
+diff --git a/sound/soc/fsl/imx-pcm-dma.c b/sound/soc/fsl/imx-pcm-dma.c
+index 4fa208d6a..264d2641f 100644
+--- a/sound/soc/fsl/imx-pcm-dma.c
++++ b/sound/soc/fsl/imx-pcm-dma.c
+@@ -46,7 +46,7 @@ int imx_pcm_dma_init(struct platform_device *pdev)
+ 
+ 	return devm_snd_dmaengine_pcm_register(&pdev->dev,
+ 		config,
+-		SND_DMAENGINE_PCM_FLAG_COMPAT);
++		SND_DMAENGINE_PCM_FLAG_COMPAT | SND_DMAENGINE_PCM_FLAG_DMA_RPM);
+ }
+ EXPORT_SYMBOL_GPL(imx_pcm_dma_init);
+ 
+diff --git a/sound/soc/soc-generic-dmaengine-pcm.c b/sound/soc/soc-generic-dmaengine-pcm.c
+index a63e942fd..ec3ad6c78 100644
+--- a/sound/soc/soc-generic-dmaengine-pcm.c
++++ b/sound/soc/soc-generic-dmaengine-pcm.c
+@@ -12,6 +12,7 @@
+ #include <sound/soc.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/of.h>
++#include <linux/pm_runtime.h>
+ 
+ #include <sound/dmaengine_pcm.h>
+ 
+@@ -145,24 +146,58 @@ dmaengine_pcm_set_runtime_hwparams(struct snd_soc_component *component,
+ 	return snd_soc_set_runtime_hwparams(substream, &hw);
+ }
+ 
++/* Only for controllers with runtime PM enabled: a disabled one would fail the get with -EACCES. */
++static struct device *dmaengine_pcm_rpm_dev(struct dmaengine_pcm *pcm, struct dma_chan *chan)
++{
++	if (!(pcm->flags & SND_DMAENGINE_PCM_FLAG_DMA_RPM) || !chan)
++		return NULL;
++	if (!pm_runtime_enabled(chan->device->dev))
++		return NULL;
++	return chan->device->dev;
++}
++
+ static int dmaengine_pcm_open(struct snd_soc_component *component,
+ 			      struct snd_pcm_substream *substream)
+ {
+ 	struct dmaengine_pcm *pcm = soc_component_to_pcm(component);
+ 	struct dma_chan *chan = pcm->chan[substream->stream];
++	struct device *rpm_dev;
+ 	int ret;
+ 
+ 	ret = dmaengine_pcm_set_runtime_hwparams(component, substream);
+ 	if (ret)
+ 		return ret;
+ 
+-	return snd_dmaengine_pcm_open(substream, chan);
++	rpm_dev = dmaengine_pcm_rpm_dev(pcm, chan);
++	if (rpm_dev) {
++		ret = pm_runtime_resume_and_get(rpm_dev);
++		if (ret < 0)
++			return ret;
++	}
++
++	ret = snd_dmaengine_pcm_open(substream, chan);
++	if (ret && rpm_dev)
++		pm_runtime_put_autosuspend(rpm_dev);
++
++	return ret;
+ }
+ 
+ static int dmaengine_pcm_close(struct snd_soc_component *component,
+ 			       struct snd_pcm_substream *substream)
+ {
+-	return snd_dmaengine_pcm_close(substream);
++	struct dmaengine_pcm *pcm = soc_component_to_pcm(component);
++	struct dma_chan *chan = pcm->chan[substream->stream];
++	struct device *rpm_dev = dmaengine_pcm_rpm_dev(pcm, chan);
++	int ret;
++
++	ret = snd_dmaengine_pcm_close(substream);
++
++	if (rpm_dev) {
++		pm_runtime_mark_last_busy(rpm_dev);
++		pm_runtime_put_autosuspend(rpm_dev);
++	}
++
++	return ret;
+ }
+ 
+ static int dmaengine_pcm_trigger(struct snd_soc_component *component,

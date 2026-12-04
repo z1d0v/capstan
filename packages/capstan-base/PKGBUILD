@@ -1,0 +1,58 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# 0.7.0-1: Capstan 0.7.0 (VERSION 0.7.0); otherwise 0.6.2-2.
+# 0.6.2-2 (integ/features-20261129): preset enables capstan-clock.service (the capstan-clock package; feat/capstan-clock's
+#          0.6.0-2).
+# 0.6.2-1: Capstan 0.6.2 (VERSION 0.6.2).
+# 0.6.1-1: Capstan 0.6.1 (VERSION 0.6.1).
+# 0.6.0-1: Capstan 0.6.0 (VERSION 0.6.0); no other change.
+# 0.5.0-1: Capstan 0.5.0. Ships /usr/share/capstan/VERSION (a copy of the repository's VERSION; the About page in
+#          capstan-settings reads it). Before this nothing shipped it, so About had no Capstan version row.
+#          Otherwise the same files as 0.1.0-3 (the bluealsa/capstan-bt-codec preset entries).
+# 0.7.0-2: disable systemd-timesyncd.service in 80-capstan.preset (capstan-clock
+#          already handles boot guard and Wi-Fi SNTP sync, avoiding ~31 s offline DNS bursts).
+# 0.7.0-3: 80-capstan-user.preset disables capstan-wallpaper-wayland.path (swaybg no longer races
+#          capstan-player-ui for frame 1; capstan-session-start starts capstan-wallpaper.service after it).
+# 0.8.0-1: Capstan 0.8.0 (VERSION 0.8.0, the About page); other files as in 0.7.0-3.
+pkgname=capstan-base
+pkgver=0.8.0
+pkgrel=2
+pkgdesc="Capstan system defaults for the NW-WM1AM2 / WM1ZM2: capstan group, session-user config, presets, kernel, journald, logind, USB network"
+arch=('any')
+license=('MIT')
+depends=('systemd')
+backup=('etc/capstan/user.conf')
+source=('capstan.sysusers' 'user.conf' '80-capstan.preset' '80-capstan-user.preset'
+        'capstan.modprobe' 'capstan.sysctl' 'journald.conf' 'logind-powerkey.conf' 'resolved.conf'
+        '50-usb0.network' '90-capstan-galcore-render.rules' 'VERSION' 'LICENSE' 'capstan_common.py')
+sha256sums=('27cb6dcb104ad49c9888e9ce873d20f1f6e5b16caa2a1d313bb082b8d686cf9d'
+            '3ce92e71c2db0da49d51c6a585f045436a897770028f2eb37e3d1cedae0931f4'
+            '98438d64db5285e3329e64f0e5d638518c1c4bec1c48552da9b15999e8d06e39'
+            '2533fb877fe333c2ec95dcd492965945759faa49976c6e5f6e703ea466aaf197'
+            'ec68599e9df797d0961add56e6825a2556a351e904feeed6e96e7dddac4a7b7d'
+            '2cc964b1e88fc2c0f3e953814ec15774f4735b2a2ec6f01141b4dd44e2c8520f'
+            '794b2aab093368b0e3cedb2cd76b179b4af5a4d0df0f51458c74071595229749'
+            'c8db1762b8cde18a4a6a2e8e365a72a45fed9277afef98c0da45b2ed690b217b'
+            '9c58b7010d482cc53760573e0163b9f88c041ab0b2d6e813c0814396f62073d7'
+            '1397d9cf8e92f95cc966a849800f53228eb8a9825ef2bbe139966ded3f12f679'
+            'f54126be440a01969cfb090a188f50c39d20e10506b6e3a9a4dd57c0f6946d8b'
+            'a66780da23103beaf12432b418508966b31a2a3a787f9468a5b6cdaa8667c1ef'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968'
+            '8afb03f85eb87af24508f2ed05733b277a92457b6ff6ef7bc27a7a0a43796da5')
+
+package() {
+  install -Dm644 capstan.sysusers "$pkgdir/usr/lib/sysusers.d/capstan.conf"
+  install -Dm644 user.conf "$pkgdir/etc/capstan/user.conf"
+  install -Dm644 80-capstan.preset "$pkgdir/usr/lib/systemd/system-preset/80-capstan.preset"
+  install -Dm644 80-capstan-user.preset "$pkgdir/usr/lib/systemd/user-preset/80-capstan.preset"
+  install -Dm644 capstan.modprobe "$pkgdir/usr/lib/modprobe.d/capstan.conf"
+  install -Dm644 capstan.sysctl "$pkgdir/usr/lib/sysctl.d/90-capstan.conf"
+  install -Dm644 journald.conf "$pkgdir/usr/lib/systemd/journald.conf.d/capstan.conf"
+  install -Dm644 logind-powerkey.conf "$pkgdir/usr/lib/systemd/logind.conf.d/10-capstan-powerkey.conf"
+  install -Dm644 resolved.conf "$pkgdir/usr/lib/systemd/resolved.conf.d/capstan.conf"
+  install -Dm644 50-usb0.network "$pkgdir/usr/lib/systemd/network/50-capstan-usb0.network"
+  install -Dm644 90-capstan-galcore-render.rules "$pkgdir/usr/lib/udev/rules.d/90-capstan-galcore-render.rules"
+  install -Dm644 capstan_common.py "$pkgdir/usr/lib/capstan/capstan_common.py"
+  install -Dm644 VERSION "$pkgdir/usr/share/capstan/VERSION"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

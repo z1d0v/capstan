@@ -1,0 +1,6 @@
+# Shared by capstan-audio-route, capstan-sys and capstan-input.
+d /run/capstan 0755 root root -
+d /var/lib/capstan 0755 root root -
+# capstan-sys dsp: chain config for capstan-dsp, ReplayGain include for the user's MPD (both readable by the user)
+d /var/lib/capstan/dsp 0755 root root -
+d /var/lib/capstan/mpd 0755 root root -

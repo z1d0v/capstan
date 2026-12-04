@@ -1,0 +1,56 @@
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Subject: [PATCH] ASoC: fsl_sai: send DSD MSB-first for standard ALSA DSD_U32_LE
+
+Standard ALSA SNDRV_PCM_FORMAT_DSD_U32_LE places the chronologically oldest
+DSD bit in bit 31 (MSB) of the 32-bit little-endian word, matching MPD,
+PipeWire, Roon RAAT, and HQPlayer.
+
+Stock NXP/Sony 5.4 fsl_sai.c cleared FSL_SAI_CR4_MF and set FBT(0) for every
+DSD stream (LSB-first, matching raw un-reversed DSF bytes from Sony's Android
+HAL), which time-reverses every 32-bit block of standard ALSA DSD_U32_LE
+streams and plays hiss.
+
+Default to MSB-first (dsd_msb_first=1) with a runtime module parameter so
+bit-order A/B tests can be performed on-device without reflashing:
+  echo 0 > /sys/module/snd_soc_fsl_sai/parameters/dsd_msb_first
+
+Note: On Capstan's 6.18 kernel (lf-6.18.37), upstream fsl_sai already shifts
+PDM/DSD MSB-first by default; simply remove `fsl,pdm-lsb-first;` from `&sai3`
+in `imx8mp-icx1298.dts`.
+---
+--- a/sound/soc/fsl/fsl_sai.c
++++ b/sound/soc/fsl/fsl_sai.c
+@@ -22,6 +22,12 @@
+ #include "fsl_sai.h"
+ #include "fsl_dsd.h"
+ 
++/* Standard ALSA DSD_U32_LE is MSB-first (oldest bit = bit 31).
++ * Stock NXP 5.4 cleared MF (LSB-first), matching Sony Android's raw DSF HAL. */
++static bool dsd_msb_first = true;
++module_param(dsd_msb_first, bool, 0644);
++MODULE_PARM_DESC(dsd_msb_first, "DSD: send standard MSB-first ALSA DSD (1) or raw DSF LSB-first (0)");
++
+ #define FSL_SAI_FLAGS (FSL_SAI_CSR_SEIE |\
+ 		       FSL_SAI_CSR_FEIE)
+ 
+@@ -264,7 +270,10 @@ static int fsl_sai_set_dai_fmt_tr(struct snd_soc_dai *cpu_dai,
+ 		val_cr2 |= FSL_SAI_CR2_BCP;
+ 		val_cr4 &= ~FSL_SAI_CR4_FSE;
+ 		val_cr4 &= ~FSL_SAI_CR4_FSP;
+-		val_cr4 &= ~FSL_SAI_CR4_MF;
++		if (dsd_msb_first)
++			val_cr4 |= FSL_SAI_CR4_MF;
++		else
++			val_cr4 &= ~FSL_SAI_CR4_MF;
+ 		sai->is_dsd = true;
+ 		break;
+ 	case SND_SOC_DAIFMT_RIGHT_J:
+@@ -542,7 +551,7 @@ static int fsl_sai_hw_params(struct snd_pcm_substream *substream,
+ 	val_cr5 |= FSL_SAI_CR5_WNW(word_width);
+ 	val_cr5 |= FSL_SAI_CR5_W0W(word_width);
+ 
+-	if (sai->is_lsb_first || sai->is_dsd)
++	if (sai->is_lsb_first || (sai->is_dsd && !dsd_msb_first))
+ 		val_cr5 |= FSL_SAI_CR5_FBT(0);
+ 	else
+ 		val_cr5 |= FSL_SAI_CR5_FBT(word_width - 1);

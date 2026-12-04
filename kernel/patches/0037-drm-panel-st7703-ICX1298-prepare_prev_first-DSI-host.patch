@@ -1,0 +1,68 @@
+From ad8297ec054b5e796722850925c490d645f8e4f7 Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 23:28:48 +0000
+Subject: [PATCH 37/60] drm/panel: st7703: ICX1298: prepare_prev_first (DSI
+ host LP-11 before panel reset)
+
+After a screen off/on on 6.18 (media power domains really power down once
+the display is off), the panel was reset and sent its init table before the
+samsung-dsim host was initialised. In ~2/3 of enables DSIM_STATUS then sat
+at 0x8010010f (all lanes in stop state, no HS clock): backlight on, no
+picture. Sony's 5.4 sec_dsim brings the host up first.
+
+Set drm_panel.prepare_prev_first for the ICX1298 variant so panel_bridge
+runs the DSI host's pre_enable first. Module param icx_prev_first (default
+Y, read-only) to fall back to the old order for comparison.
+
+bundle-618-14: 30 off/on cycles, HS clock ready in ~99% of DSIM_STATUS
+samples every time, 0 stalls.
+---
+ drivers/gpu/drm/panel/panel-sitronix-st7703.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/gpu/drm/panel/panel-sitronix-st7703.c b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
+index 694835c58..5450fa671 100644
+--- a/drivers/gpu/drm/panel/panel-sitronix-st7703.c
++++ b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
+@@ -25,6 +25,16 @@
+ 
+ #define DRV_NAME "panel-sitronix-st7703"
+ 
++/*
++ * Capstan (NW-WM1AM2): with the i.MX8MP samsung-dsim the DSI host has to be powered and its lanes in LP-11
++ * before the panel is released from reset. At the first enable after the kexec from Sony's 5.4 the host is
++ * still on (5.4 left it running), so it worked; after a DPMS off/on the host was powered down and the panel
++ * left reset first. icx_prev_first=N restores the old (panel first) order.
++ */
++static bool icx_prev_first = true;
++module_param(icx_prev_first, bool, 0444);
++MODULE_PARM_DESC(icx_prev_first, "ICX1298: prepare the DSI host before the panel (default Y)");
++
+ /* Manufacturer specific Commands send via DSI */
+ #define ST7703_CMD_ALL_PIXEL_OFF 0x22
+ #define ST7703_CMD_ALL_PIXEL_ON	 0x23
+@@ -70,6 +80,8 @@ struct st7703_panel_desc {
+ 	unsigned long mode_flags;
+ 	enum mipi_dsi_pixel_format format;
+ 	void (*init_sequence)(struct mipi_dsi_multi_context *dsi_ctx);
++	/* DSI host first: lanes in LP-11 before the panel leaves reset (samsung-dsim, MIPI D-PHY spec) */
++	bool prepare_prev_first;
+ };
+ 
+ static inline struct st7703 *panel_to_st7703(struct drm_panel *panel)
+@@ -834,6 +846,7 @@ static const struct st7703_panel_desc icx1298_desc = {
+ 		      MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_MODE_LPM,
+ 	.format = MIPI_DSI_FMT_RGB888,
+ 	.init_sequence = icx1298_init_sequence,
++	.prepare_prev_first = true,
+ };
+ 
+ static int st7703_enable(struct drm_panel *panel)
+@@ -1027,6 +1040,7 @@ static int st7703_probe(struct mipi_dsi_device *dsi)
+ 	dsi->mode_flags = ctx->desc->mode_flags;
+ 	dsi->format = ctx->desc->format;
+ 	dsi->lanes = ctx->desc->lanes;
++	ctx->panel.prepare_prev_first = ctx->desc->prepare_prev_first && icx_prev_first;
+ 
+ 	ctx->vcc = devm_regulator_get(dev, "vcc");
+ 	if (IS_ERR(ctx->vcc))

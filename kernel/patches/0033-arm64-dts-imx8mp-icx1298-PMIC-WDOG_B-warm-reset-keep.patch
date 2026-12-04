@@ -1,0 +1,26 @@
+From 0bf6a2000620cf446a5264e0373b0420af6e4914 Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 18:58:33 +0000
+Subject: [PATCH 33/60] arm64: dts: imx8mp-icx1298: PMIC WDOG_B warm reset
+ (keep DRAM for the debug windows)
+
+---
+ arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 20ddf2225..02c7e2201 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -376,6 +376,11 @@ &i2c1 {
+ 	pmic: pmic@25 {
+ 		compatible = "nxp,pca9450c";
+ 		reg = <0x25>;
++		/*
++		 * bundle-618-6 debug: WDOG_B = warm reset (Sony/U-Boot: 0xa1 = cold, all rails but LDO1/2 cycled,
++		 * which wipes DRAM and with it ramcon/ramoops). U-Boot SPL programs RESET_CTRL again on every boot.
++		 */
++		nxp,wdog_b-warm-reset;
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&pinctrl_pmic>;
+ 		interrupt-parent = <&gpio1>;

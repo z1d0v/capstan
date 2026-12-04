@@ -1,0 +1,1105 @@
+From e3ac1c8f102218f816a144230cb015b3b5a497b8 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:12:19 +0000
+Subject: [PATCH 06/60] ASoC: cxd3778gf, lif-md6000-rme, imx-cxd3778gf: port to
+ 6.18
+
+Build hooks (Kconfig/Makefile, module names as on 5.4: snd-soc-cxd3778gf,
+snd-soc-lif-md6000-rme, imx-cxd3778gf) and the API changes since 5.4:
+
+codec:
+- DAI clock names CBS_CFS/CBM_CFM -> CBC_CFC/CBP_CFP (same values,
+  codec-side meaning unchanged), MASTER_MASK -> CLOCK_PROVIDER_MASK
+- digital_mute -> mute_stream + no_capture_mute (playback only, as 5.4)
+- symmetric_rates -> symmetric_rate, i2c probe/remove and component
+  remove signatures, proc file_operations -> proc_ops
+- use_dai_pcm_id: PCM numbers come from dai_link->id
+
+LIF-MD6000: spi_controller naming, void remove callbacks, i2c probe,
+to_delayed_work() for the retry, gpio/consumer.h instead of of_gpio.h;
+SND_SOC_DAIFMT_PCM2DSD (0x0f, only ever passed to md6000_setup_params)
+moves from soc-dai.h to lif-md6000-rme.h so the ASoC core is untouched.
+
+machine driver:
+- snd_soc_rtd_to_cpu/codec, snd_soc_card_jack_new(), void remove
+- CPU DAI formats are flipped with snd_soc_daifmt_clock_provider_flipped()
+  (5.18+ CPU drivers read provider flags from their own side): SAI3/SAI5
+  get the same consumer/provider bits as on 5.4
+- DAI links matched by of_node (the 6.18 SAI registers three DAIs, so
+  dev_name() no longer names one)
+- the low-power (rpmsg-i2s / Cortex-M7) link is optional: ignored when
+  the node is absent or disabled; ids keep hires=0, std=1, pcmdsd=3
+- Sony's imx-pcm-dma-v2 behaviour becomes a small card PCM component in
+  front of the SAI dmaengine: DSD drain mute from .pointer while
+  DRAINING, sticky BUS_FREQ_HIGH above 192 kHz, and the 5.4 buffer limits
+  (564480 B buffer, 128..65532 B periods, 2..255 periods)
+- workqueue freed on probe failure/defer
+---
+ include/sound/lif-md6000-rme.h                |   7 +
+ sound/soc/codecs/Kconfig                      |  13 +
+ sound/soc/codecs/Makefile                     |  14 +
+ sound/soc/codecs/cxd3778gf/cxd3778gf.c        |  65 ++--
+ .../soc/codecs/cxd3778gf/cxd3778gf_control.c  |  20 +-
+ sound/soc/codecs/cxd3778gf/cxd3778gf_table.c  |   8 +-
+ sound/soc/fsl/Kconfig                         |  41 +++
+ sound/soc/fsl/Makefile                        |   3 +
+ sound/soc/fsl/imx-cxd3778gf.c                 | 292 ++++++++++--------
+ sound/soc/fsl/lif-md6000-rme.c                |  18 +-
+ 10 files changed, 306 insertions(+), 175 deletions(-)
+
+diff --git a/include/sound/lif-md6000-rme.h b/include/sound/lif-md6000-rme.h
+index 039f82138..9aa126212 100644
+--- a/include/sound/lif-md6000-rme.h
++++ b/include/sound/lif-md6000-rme.h
+@@ -13,6 +13,13 @@
+ 
+ #define MD6000_FW_FILE_NAME      "dsd_rme_fw.bit"
+ 
++/*
++ * Format code md6000_setup_params() takes for the PCM-to-DSD path (8fs PCM in, DSD256 out). On 5.4 this
++ * was SND_SOC_DAIFMT_PCM2DSD in <sound/soc-dai.h>; it is never passed to snd_soc_dai_set_fmt(), so on 6.18
++ * it lives here and the ASoC core stays untouched. Same value as 5.4.
++ */
++#define SND_SOC_DAIFMT_PCM2DSD   0x0f
++
+ #define MD6000_CS_LOW            0
+ #define MD6000_CS_HIGH           1
+ 
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index 91ac99bc3..8e8972374 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -1093,6 +1093,19 @@ config SND_SOC_CX2072X
+ 	help
+ 	  Enable support for Conexant CX20721 and CX20723 codec chips.
+ 
++config SND_SOC_CXD3778GF
++	tristate "Sony CXD3778GF S-Master HX codec"
++	depends on I2C && OF && GPIOLIB
++	select EXTCON
++	help
++	  Enable support for the Sony CXD3778GF digital amplifier/codec used
++	  in the NW-WM1AM2 / NW-WM1ZM2 Walkman (S-Master HX, SE and BTL
++	  headphone outputs, native DSD).
++
++if SND_SOC_CXD3778GF
++source "sound/soc/codecs/cxd3778gf/Kconfig"
++endif
++
+ config SND_SOC_JZ4740_CODEC
+ 	depends on MACH_INGENIC || COMPILE_TEST
+ 	depends on OF
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 22140fcb0..cf434ebed 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -117,6 +117,19 @@ snd-soc-cs530x-y := cs530x.o
+ snd-soc-cs530x-i2c-y := cs530x-i2c.o
+ snd-soc-cx20442-y := cx20442.o
+ snd-soc-cx2072x-y := cx2072x.o
++snd-soc-cxd3778gf-y := \
++	cxd3778gf/cxd3778gf.o \
++	cxd3778gf/cxd3778gf_regmon.o \
++	cxd3778gf/cxd3778gf_timer.o \
++	cxd3778gf/cxd3778gf_control.o \
++	cxd3778gf/cxd3778gf_dnc.o \
++	cxd3778gf/cxd3778gf_volume.o \
++	cxd3778gf/cxd3778gf_table.o \
++	cxd3778gf/cxd3778gf_register.o \
++	cxd3778gf/cxd3778gf_platform.o \
++	cxd3778gf/cxd3778gf_interrupt.o \
++	cxd3778gf/cxd3778gf_extcon.o
++snd-soc-cxd3778gf-$(CONFIG_SND_SOC_CXD3778GF_EXT_FUNC) += cxd3778gf/cxd3778gf_ext.o
+ snd-soc-da7210-y := da7210.o
+ snd-soc-da7213-y := da7213.o
+ snd-soc-da7218-y := da7218.o
+@@ -550,6 +563,7 @@ obj-$(CONFIG_SND_SOC_CS530X)	+= snd-soc-cs530x.o
+ obj-$(CONFIG_SND_SOC_CS530X_I2C)	+= snd-soc-cs530x-i2c.o
+ obj-$(CONFIG_SND_SOC_CX20442)	+= snd-soc-cx20442.o
+ obj-$(CONFIG_SND_SOC_CX2072X)	+= snd-soc-cx2072x.o
++obj-$(CONFIG_SND_SOC_CXD3778GF)	+= snd-soc-cxd3778gf.o
+ obj-$(CONFIG_SND_SOC_DA7210)	+= snd-soc-da7210.o
+ obj-$(CONFIG_SND_SOC_DA7213)	+= snd-soc-da7213.o
+ obj-$(CONFIG_SND_SOC_DA7218)	+= snd-soc-da7218.o
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf.c b/sound/soc/codecs/cxd3778gf/cxd3778gf.c
+index fbb21116c..aaa1f8160 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf.c
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf.c
+@@ -178,10 +178,9 @@ static int  __init cxd3778gf_init(void);
+ static void __exit cxd3778gf_exit(void);
+ 
+ static int cxd3778gf_i2c_probe(
+-	      struct i2c_client    * client,
+-	const struct i2c_device_id * identify
++	      struct i2c_client    * client
+ );
+-static int cxd3778gf_i2c_remove(
++static void cxd3778gf_i2c_remove(
+ 	struct i2c_client * client
+ );
+ static void cxd3778gf_i2c_poweroff(
+@@ -273,11 +272,13 @@ static int cxd3778gf_std_dai_hw_free(
+ 
+ static int cxd3778gf_icx_dai_mute(
+ 	struct snd_soc_dai * dai,
+-	int                  mute
++	int                  mute,
++	int                  stream
+ );
+ static int cxd3778gf_std_dai_mute(
+ 	struct snd_soc_dai * dai,
+-	int                  mute
++	int                  mute,
++	int                  stream
+ );
+ 
+ /* noise_cancel */
+@@ -639,9 +640,19 @@ static struct i2c_driver cxd3778gf_i2c_driver = {
+ 	.shutdown = cxd3778gf_i2c_poweroff,
+ };
+ 
++static void cxd3778gf_component_remove(struct snd_soc_component *component)
++{
++	cxd3778gf_remove(component);
++}
++
+ static struct snd_soc_component_driver cxd3778gf_component_driver = {
+ 	.probe   = cxd3778gf_probe,
+-	.remove  = cxd3778gf_remove,
++	.remove  = cxd3778gf_component_remove,
++	/*
++	 * Capstan 6.18: PCM device numbers follow dai_link->id (set by imx-cxd3778gf),
++	 * so hw:N,3 stays the PCM-to-DSD path when the M7 low-power link is not bound.
++	 */
++	.use_dai_pcm_id = 1,
+ };
+ 
+ static struct snd_soc_dai_ops cxd3778gf_icx_dai_ops = {
+@@ -651,7 +662,8 @@ static struct snd_soc_dai_ops cxd3778gf_icx_dai_ops = {
+ 	.hw_params    = cxd3778gf_icx_dai_hw_params,
+ 	.prepare      = cxd3778gf_icx_dai_prepare,
+ 	.hw_free      = cxd3778gf_icx_dai_hw_free,
+-	.digital_mute = cxd3778gf_icx_dai_mute,
++	.mute_stream  = cxd3778gf_icx_dai_mute,
++	.no_capture_mute = 1,
+ };
+ static struct snd_soc_dai_ops cxd3778gf_std_dai_ops = {
+ 	.startup      = cxd3778gf_std_dai_startup,
+@@ -660,7 +672,8 @@ static struct snd_soc_dai_ops cxd3778gf_std_dai_ops = {
+ 	.hw_params    = cxd3778gf_std_dai_hw_params,
+ 	.prepare      = cxd3778gf_std_dai_prepare,
+ 	.hw_free      = cxd3778gf_std_dai_hw_free,
+-	.digital_mute = cxd3778gf_std_dai_mute,
++	.mute_stream  = cxd3778gf_std_dai_mute,
++	.no_capture_mute = 1,
+ };
+ static struct snd_soc_dai_ops cxd3778gf_dac_dai_ops = {
+ 	.startup      = cxd3778gf_dac_dai_startup,
+@@ -669,7 +682,8 @@ static struct snd_soc_dai_ops cxd3778gf_dac_dai_ops = {
+ 	.hw_params    = cxd3778gf_icx_dai_hw_params,
+ 	.prepare      = cxd3778gf_icx_dai_prepare,
+ 	.hw_free      = cxd3778gf_icx_dai_hw_free,
+-	.digital_mute = cxd3778gf_icx_dai_mute,
++	.mute_stream  = cxd3778gf_icx_dai_mute,
++	.no_capture_mute = 1,
+ };
+ 
+ static const unsigned int cxd3778gf_rates[] = {
+@@ -704,7 +718,7 @@ static struct snd_soc_dai_driver cxd3778gf_dai_driver[] = {
+ 			.formats      = SNDRV_PCM_FMTBIT_S16_LE,
+ 		 },
+ 		.ops             = &cxd3778gf_std_dai_ops,
+-		.symmetric_rates = 1,
++		.symmetric_rate  = 1,
+ 	},
+ 	{
+ 		.name            = CXD3778GF_ICX_DAI_NAME,
+@@ -723,7 +737,7 @@ static struct snd_soc_dai_driver cxd3778gf_dai_driver[] = {
+ 						  | 0,
+ 		},
+ 		.ops             = &cxd3778gf_icx_dai_ops,
+-		.symmetric_rates = 1,
++		.symmetric_rate  = 1,
+ 	},
+ 	{
+ 		.name            = CXD3778GF_DAC_DAI_NAME,
+@@ -741,7 +755,7 @@ static struct snd_soc_dai_driver cxd3778gf_dai_driver[] = {
+ 						  | SNDRV_PCM_FMTBIT_DSD_U32_LE,
+ 		},
+ 		.ops             = &cxd3778gf_dac_dai_ops,
+-		.symmetric_rates = 1,
++		.symmetric_rate  = 1,
+ 	},
+ };
+ 
+@@ -1229,8 +1243,7 @@ static void __exit cxd3778gf_exit(void)
+ }
+ 
+ static int cxd3778gf_i2c_probe(
+-	      struct i2c_client    * client,
+-	const struct i2c_device_id * identify
++	      struct i2c_client    * client
+ )
+ {
+ 	struct cxd3778gf_driver_data * driver_data;
+@@ -1273,7 +1286,7 @@ static int cxd3778gf_i2c_probe(
+ 	return(0);
+ }
+ 
+-static int cxd3778gf_i2c_remove(
++static void cxd3778gf_i2c_remove(
+ 	struct i2c_client * client
+ )
+ {
+@@ -1290,8 +1303,6 @@ static int cxd3778gf_i2c_remove(
+ 	snd_soc_unregister_component(&client->dev);
+ 
+ 	kfree(driver_data);
+-
+-	return(0);
+ }
+ 
+ static void cxd3778gf_i2c_poweroff(struct i2c_client * client)
+@@ -1723,10 +1734,10 @@ static int cxd3778gf_icx_dai_set_fmt(
+ 		return(-EINVAL);
+ 	}
+ 
+-	if((format&SND_SOC_DAIFMT_MASTER_MASK)==SND_SOC_DAIFMT_CBS_CFS || (format&SND_SOC_DAIFMT_MASTER_MASK)==SND_SOC_DAIFMT_CBM_CFM){
+-		cxd3778gf_set_icx_i2s_mode((format&SND_SOC_DAIFMT_MASTER_MASK));
++	if((format&SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK)==SND_SOC_DAIFMT_CBC_CFC || (format&SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK)==SND_SOC_DAIFMT_CBP_CFP){
++		cxd3778gf_set_icx_i2s_mode((format&SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK));
+ 	} else {
+-		print_error("mode 0x%X is unsupported.\n",(format&SND_SOC_DAIFMT_MASTER_MASK));
++		print_error("mode 0x%X is unsupported.\n",(format&SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK));
+ 		return(-EINVAL);
+ 	}
+ 
+@@ -1756,11 +1767,11 @@ static int cxd3778gf_std_dai_set_fmt(
+ 		return(-EINVAL);
+ 	}
+ 
+-	if ((format & SND_SOC_DAIFMT_MASTER_MASK) == SND_SOC_DAIFMT_CBS_CFS ||
+-	      (format & SND_SOC_DAIFMT_MASTER_MASK) == SND_SOC_DAIFMT_CBM_CFM) {
+-		cxd3778gf_set_std_i2s_mode(format & SND_SOC_DAIFMT_MASTER_MASK);
++	if ((format & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) == SND_SOC_DAIFMT_CBC_CFC ||
++	      (format & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) == SND_SOC_DAIFMT_CBP_CFP) {
++		cxd3778gf_set_std_i2s_mode(format & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK);
+ 	} else {
+-		print_error("mode 0x%X is unsupported.\n", (format&SND_SOC_DAIFMT_MASTER_MASK));
++		print_error("mode 0x%X is unsupported.\n", (format&SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK));
+ 		return(-EINVAL);
+ 	}
+ 
+@@ -1881,7 +1892,7 @@ static int cxd3778gf_std_dai_hw_free(
+         return(0);
+ }
+ 
+-static int cxd3778gf_icx_dai_mute(struct snd_soc_dai * dai, int mute)
++static int cxd3778gf_icx_dai_mute(struct snd_soc_dai * dai, int mute, int stream)
+ {
+ 	print_trace("%s(%d)\n",__FUNCTION__,mute);
+ 
+@@ -1903,7 +1914,7 @@ static int cxd3778gf_icx_dai_mute(struct snd_soc_dai * dai, int mute)
+ 	return(0) ;
+ }
+ 
+-static int cxd3778gf_std_dai_mute(struct snd_soc_dai * dai, int mute)
++static int cxd3778gf_std_dai_mute(struct snd_soc_dai * dai, int mute, int stream)
+ {
+ 	print_trace("%s(%d)\n",__FUNCTION__,mute);
+ 
+@@ -3557,7 +3568,7 @@ static int cxd3778gf_get_debug_test_control(
+ 
+ int cxd3778gf_set_icx_hw_free(void)
+ {
+-	cxd3778gf_set_icx_i2s_mode(SND_SOC_DAIFMT_CBS_CFS);
++	cxd3778gf_set_icx_i2s_mode(SND_SOC_DAIFMT_CBC_CFC);
+ 	cxd3778gf_set_icx_master_slave_change();
+ 	cxd3778gf_set_icx_dsd_mode(1);
+ 
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c b/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
+index 8a2f6e7f7..77b1d8d5b 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
+@@ -268,8 +268,8 @@ static struct cxd3778gf_status present = {
+ 	.board_type		     = TYPE_A,
+ 	.power_type                  = CONTROL_NEGATIVE_VOLTAGE,
+ 
+-	.icx_i2s_mode		     = SND_SOC_DAIFMT_CBS_CFS,
+-	.std_i2s_mode                = SND_SOC_DAIFMT_CBS_CFS,
++	.icx_i2s_mode		     = SND_SOC_DAIFMT_CBC_CFC,
++	.std_i2s_mode                = SND_SOC_DAIFMT_CBC_CFC,
+ 
+ 	.usb_dac_mode                = OFF,
+ 	.playback_latency	     = PLAYBACK_LATENCY_NORMAL,
+@@ -888,12 +888,12 @@ int cxd3778gf_shutdown(int icx_playback, int std_playback, int capture)
+ 	if(icx_playback){
+ 		present.icx_playback_active--;
+ 		/* SD1's BCK and LRCK change slave mode */
+-		if(present.icx_i2s_mode == SND_SOC_DAIFMT_CBM_CFM)
++		if(present.icx_i2s_mode == SND_SOC_DAIFMT_CBP_CFP)
+ 			cxd3778gf_register_modify(CXD3778GF_CLK_OUTPUT,0x00,0x11);
+ 	}
+ 	if (std_playback) {
+ 		present.std_playback_active--;
+-		if(present.std_i2s_mode == SND_SOC_DAIFMT_CBM_CFM)
++		if(present.std_i2s_mode == SND_SOC_DAIFMT_CBP_CFP)
+ 			enable_sd2_clock(0, present.noise_cancel_active);
+ 	}
+ 
+@@ -1251,7 +1251,7 @@ int cxd3778gf_set_icx_master_slave_change(void)
+ 
+ 	mutex_lock(global_mutex);
+ 
+-	if(present.icx_i2s_mode == SND_SOC_DAIFMT_CBM_CFM){
++	if(present.icx_i2s_mode == SND_SOC_DAIFMT_CBP_CFP){
+ 		/* SD1's BCK and LRCK is master mode */
+ 		cxd3778gf_register_modify(CXD3778GF_SD_ENABLE, 0x00, 0x01);
+ 		cxd3778gf_register_modify(CXD3778GF_CLK_OUTPUT, 0x11, 0x11);
+@@ -1272,7 +1272,7 @@ int cxd3778gf_set_std_master_slave_change(void)
+ 
+ 	mutex_lock(global_mutex);
+ 
+-	if (present.std_i2s_mode == SND_SOC_DAIFMT_CBM_CFM) {
++	if (present.std_i2s_mode == SND_SOC_DAIFMT_CBP_CFP) {
+ 		/* Set BCK and LRCK of SD2 to master mode */
+ 		enable_sd2_clock(1, present.noise_cancel_active);
+ 	}
+@@ -4655,7 +4655,7 @@ static int change_sample_rate(unsigned int rate)
+ 
+ 	cxd3778gf_register_modify(CXD3778GF_SD_ENABLE,0x00,0x04);
+ 
+-	if(present.icx_i2s_mode == SND_SOC_DAIFMT_CBM_CFM){
++	if(present.icx_i2s_mode == SND_SOC_DAIFMT_CBP_CFP){
+ 		cxd3778gf_register_modify(CXD3778GF_CLK_EN0, 0x00,0x01);
+ 		cxd3778gf_register_modify(CXD3778GF_SW_XRST0, 0x00,0x01);
+ 	}
+@@ -4686,7 +4686,7 @@ static int change_sample_rate(unsigned int rate)
+ 							0x04, 0x06);
+ 	}
+ 
+-	if(present.icx_i2s_mode == SND_SOC_DAIFMT_CBM_CFM){
++	if(present.icx_i2s_mode == SND_SOC_DAIFMT_CBP_CFP){
+ 		cxd3778gf_register_modify(CXD3778GF_SW_XRST0, 0x01,0x01);
+ 		cxd3778gf_register_modify(CXD3778GF_CLK_EN0, 0x01,0x01);
+ 	}
+@@ -4701,7 +4701,7 @@ static int change_sample_rate_std(unsigned int rate)
+ 
+ 	cxd3778gf_register_modify(CXD3778GF_SD_ENABLE,0x00,0x40);
+ 
+-	if (present.std_i2s_mode == SND_SOC_DAIFMT_CBM_CFM) {
++	if (present.std_i2s_mode == SND_SOC_DAIFMT_CBP_CFP) {
+ 		cxd3778gf_register_modify(CXD3778GF_CLK_EN0, 0x00,0x02);
+ 		cxd3778gf_register_modify(CXD3778GF_SW_XRST0, 0x00,0x02);
+ 	}
+@@ -4715,7 +4715,7 @@ static int change_sample_rate_std(unsigned int rate)
+ 	else
+ 		cxd3778gf_register_modify(CXD3778GF_SD2_MODE, 0x03, 0x07);
+ 
+-	if (present.std_i2s_mode == SND_SOC_DAIFMT_CBM_CFM) {
++	if (present.std_i2s_mode == SND_SOC_DAIFMT_CBP_CFP) {
+ 		cxd3778gf_register_modify(CXD3778GF_SW_XRST0, 0x02,0x02);
+ 		cxd3778gf_register_modify(CXD3778GF_CLK_EN0, 0x02,0x02);
+ 	}
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf_table.c b/sound/soc/codecs/cxd3778gf/cxd3778gf_table.c
+index 0c0c6ac7c..fa6376358 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf_table.c
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf_table.c
+@@ -151,9 +151,9 @@ static struct port_info port_info_table[] =
+ 	{ NULL,  NULL, -1, 0,                                         NULL,                           0,  0, 0 }
+ };
+ 
+-static struct file_operations port_operations = {
+-	.write= write_table,
+-	.read = read_table,
++static const struct proc_ops port_operations = {
++	.proc_write = write_table,
++	.proc_read  = read_table,
+ };
+ 
+ static int initialized = FALSE;
+@@ -455,7 +455,7 @@ static void dump_data(void * buf, int size, int columns, int rows, int width)
+ 	int n;
+ 	int m;
+ 
+-	printk(KERN_INFO "target = %08X, size = %d\n",(unsigned int)buf,size);
++	printk(KERN_INFO "target = %p, size = %d\n",buf,size);
+ 
+ 	if(width==1){
+ 
+diff --git a/sound/soc/fsl/Kconfig b/sound/soc/fsl/Kconfig
+index ed25a7c05..a156f93e7 100644
+--- a/sound/soc/fsl/Kconfig
++++ b/sound/soc/fsl/Kconfig
+@@ -369,6 +369,47 @@ config SND_SOC_IMX_RPMSG
+ 	  Say Y if you want to add support for SoC audio on an i.MX board with
+ 	  a rpmsg devices.
+ 
++config SND_SOC_IMX_CXD3778GF
++	tristate "SoC Audio support for i.MX boards with CXD3778GF"
++	depends on OF && I2C && SPI
++	select SND_SOC_CXD3778GF
++	select SND_SOC_LIF_MD6000_RME
++	select SND_SOC_IMX_PCM_DMA
++	select SND_SOC_FSL_SAI
++	select SND_SOC_FSL_UTILS
++	select EXTCON
++	help
++	  SoC Audio support for the Sony NW-WM1AM2 / NW-WM1ZM2: CXD3778GF
++	  codec on SAI3 (hi-res, DSD and PCM-to-DSD through the LIF-MD6000)
++	  and SAI5 (standard path).
++
++config SND_SOC_IMX_CXD3778GF_FUNC
++	bool "IMX-CXD3778GF Audio Machine function support"
++	depends on SND_SOC_IMX_CXD3778GF
++	help
++	  Enable IMX-CXD3778GF Audio Machine driver function.
++
++config SND_SOC_LIF_MD6000_RME
++	tristate "Lattice LIF-MD6000 DSD remastering engine (Sony)"
++	depends on I2C && SPI
++	select SND_SOC_LIF_MD6000_RME_FUNC
++	help
++	  Lattice CrossLink LIF-MD6000 FPGA between SAI3 and the CXD3778GF
++	  on the NW-WM1AM2: loads its bitstream (dsd_rme_fw.bit) over SPI
++	  and controls it over I2C (PCM/DSD pass-through, PCM-to-DSD, fader).
++
++config SND_SOC_LIF_MD6000_RME_FUNC
++	bool "Lif md6000 RME control function"
++	depends on SND_SOC_LIF_MD6000_RME
++	help
++	  Enable DSD Remastering Engine(RME) control function.
++
++config SND_SOC_LIF_MD6000_RME_PCM2DSD
++	bool "i.MX boards with cxd3778gf PCM to DSD convertion playback support"
++	depends on SND_SOC_LIF_MD6000_RME
++	help
++	  Enable i.MX boards with cxd3778gf PCM to DSD convertion playback.
++
+ config SND_SOC_IMX_CARD
+ 	tristate "SoC Audio Graph Sound Card support for i.MX boards"
+ 	depends on OF && I2C
+diff --git a/sound/soc/fsl/Makefile b/sound/soc/fsl/Makefile
+index 6be4e4bdf..cf2f59277 100644
+--- a/sound/soc/fsl/Makefile
++++ b/sound/soc/fsl/Makefile
+@@ -74,6 +74,7 @@ snd-soc-imx-audmix-y := imx-audmix.o
+ snd-soc-imx-hdmi-y := imx-hdmi.o
+ snd-soc-imx-rpmsg-y := imx-rpmsg.o
+ snd-soc-imx-card-y := imx-card.o
++snd-soc-lif-md6000-rme-y := lif-md6000-rme.o
+ snd-soc-imx-pcm512x-y:= imx-pcm512x.o
+ snd-soc-imx6qdl-hdmi-y := imx6qdl-hdmi.o
+ 
+@@ -84,6 +85,8 @@ obj-$(CONFIG_SND_SOC_IMX_AUDMIX) += snd-soc-imx-audmix.o
+ obj-$(CONFIG_SND_SOC_IMX_HDMI) += snd-soc-imx-hdmi.o
+ obj-$(CONFIG_SND_SOC_IMX_RPMSG) += snd-soc-imx-rpmsg.o
+ obj-$(CONFIG_SND_SOC_IMX_CARD) += snd-soc-imx-card.o
++obj-$(CONFIG_SND_SOC_IMX_CXD3778GF) += imx-cxd3778gf.o
++obj-$(CONFIG_SND_SOC_LIF_MD6000_RME) += snd-soc-lif-md6000-rme.o
+ obj-$(CONFIG_SND_SOC_IMX_PCM512X) += snd-soc-imx-pcm512x.o
+ obj-$(CONFIG_SND_SOC_IMX6QDL_HDMI) += snd-soc-imx6qdl-hdmi.o
+ 
+diff --git a/sound/soc/fsl/imx-cxd3778gf.c b/sound/soc/fsl/imx-cxd3778gf.c
+index 8088dcc2f..e2845c529 100644
+--- a/sound/soc/fsl/imx-cxd3778gf.c
++++ b/sound/soc/fsl/imx-cxd3778gf.c
+@@ -17,11 +17,15 @@
+ #include <linux/init.h>
+ #include <linux/slab.h>
+ #include <linux/gpio/consumer.h>
+-#include <linux/of_device.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/busfreq-imx.h>
+ #include <linux/of_reserved_mem.h>
+ #include <sound/soc.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc-dapm.h>
++#include <sound/dmaengine_pcm.h>
+ #include <linux/workqueue.h>
+ 
+ #include <linux/extcon-provider.h>
+@@ -29,7 +33,6 @@
+ #include <sound/lif-md6000-rme.h>
+ 
+ #include "fsl_sai.h"
+-#include "fsl_rpmsg_i2s.h"
+ #include "imx-pcm.h"
+ 
+ /* temporary */
+@@ -113,16 +116,76 @@ static int imx_cxd3778gf_mute_on_trigger(void)
+ 	return 0;
+ }
+ 
+-static struct imx_dma_mute imx_cxd3778gf_mute = {
+-	.mute_on = imx_cxd3778gf_mute_on_trigger
++/*
++ * Capstan 6.18: what Sony's imx-pcm-dma-v2 platform did for every SAI PCM on 5.4, as a small extra platform
++ * component of the card (listed before the SAI's generic dmaengine component, so its .pointer is the one
++ * ASoC calls):
++ *  - .pointer: while the stream is DRAINING, run the DSD mute hook (md6000_mute(1) once per DSD stream),
++ *    then return the dmaengine position exactly like soc-generic-dmaengine-pcm does for SDMA (residue).
++ *  - .hw_params: above 192 kHz, request BUS_FREQ_HIGH once (sticky, as on 5.4; a no-op while busfreq is
++ *    not probed).
++ *  - .open: Sony's buffer limits (DSD256 2 ch 200 ms buffer, 65532-byte periods, 2..255 periods).
++ */
++static unsigned long imx_cxd3778gf_bus_freq_high;
++
++static int imx_cxd3778gf_pcm_open(struct snd_soc_component *component,
++				  struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	int ret;
++
++	ret = snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 0, 564480);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 128, 65532);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_PERIODS, 2, 255);
++	return ret < 0 ? ret : 0;
++}
++
++static int imx_cxd3778gf_pcm_hw_params(struct snd_soc_component *component,
++				       struct snd_pcm_substream *substream,
++				       struct snd_pcm_hw_params *params)
++{
++	if (params_rate(params) > 192000 && !test_and_set_bit(0x01, &imx_cxd3778gf_bus_freq_high)) {
++		pr_debug("Start bus_freq_high mode\n");
++		request_bus_freq(BUS_FREQ_HIGH);
++	}
++	return 0;
++}
++
++static snd_pcm_uframes_t imx_cxd3778gf_pcm_pointer(struct snd_soc_component *component,
++						   struct snd_pcm_substream *substream)
++{
++	if (substream->runtime->state == SNDRV_PCM_STATE_DRAINING)
++		imx_cxd3778gf_mute_on_trigger();
++
++	return snd_dmaengine_pcm_pointer(substream);
++}
++
++static const struct snd_soc_component_driver imx_cxd3778gf_pcm_component = {
++	.name		= "imx-cxd3778gf-pcm",
++	.open		= imx_cxd3778gf_pcm_open,
++	.hw_params	= imx_cxd3778gf_pcm_hw_params,
++	.pointer	= imx_cxd3778gf_pcm_pointer,
+ };
+ 
++/*
++ * 5.4 passed codec-centric clock flags (CBM_* = codec provides) to both DAIs. Since 5.18 a CPU DAI reads the
++ * flags from its own side, so the SAI gets them flipped: same register values as on 5.4.
++ */
++static int imx_cxd3778gf_cpu_set_fmt(struct snd_soc_dai *cpu_dai, unsigned int fmt)
++{
++	return snd_soc_dai_set_fmt(cpu_dai, snd_soc_daifmt_clock_provider_flipped(fmt));
++}
++
+ static int imx_aif_hw_params(struct snd_pcm_substream *substream,
+ 				struct snd_pcm_hw_params *params)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
+-	struct snd_soc_dai *codec_dai = rtd->codec_dai;
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+ 	struct snd_soc_card *card = rtd->card;
+ 	struct imx_cxd3778gf_data *ddata = snd_soc_card_get_drvdata(card);
+ 	struct device *dev = card->dev;
+@@ -136,22 +199,22 @@ static int imx_aif_hw_params(struct snd_pcm_substream *substream,
+ 		ddata->format = SND_SOC_DAIFMT_PDM;
+ 		fmt |= SND_SOC_DAIFMT_PDM;
+ 		set_bit(0x01, &ddata->dsd_flag);
+-		ret = snd_soc_dai_set_fmt(cpu_dai, (fmt | SND_SOC_DAIFMT_CBM_CFS));
++		ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, (fmt | SND_SOC_DAIFMT_CBP_CFC));
+ 		if (ret) {
+ 			dev_err(dev, "failed to set cpu dai fmt: %d\n", ret);
+ 			return ret;
+ 		}
+ 
+-		ret = snd_soc_dai_set_fmt(codec_dai, (fmt | SND_SOC_DAIFMT_CBS_CFS));
++		ret = snd_soc_dai_set_fmt(codec_dai, (fmt | SND_SOC_DAIFMT_CBC_CFC));
+ 		if (ret) {
+ 			dev_err(dev, "failed to set codec dai fmt: %d\n", ret);
+ 			return ret;
+ 		}
+ 	} else {
+ 		ddata->format = SND_SOC_DAIFMT_I2S;
+-		fmt |= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBM_CFM;
++		fmt |= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBP_CFP;
+ 
+-		ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
++		ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, fmt);
+ 		if (ret) {
+ 			dev_err(dev, "failed to set cpu dai fmt: %d\n", ret);
+ 			return ret;
+@@ -186,17 +249,17 @@ static int imx_aif_std_hw_params(struct snd_pcm_substream *substream,
+ 				 struct snd_pcm_hw_params *params)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
+-	struct snd_soc_dai *codec_dai = rtd->codec_dai;
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+ 	struct snd_soc_card *card = rtd->card;
+ 	struct device *dev = card->dev;
+ 	unsigned int channels = params_channels(params);
+ 	unsigned int fmt = SND_SOC_DAIFMT_NB_NF
+ 			 | SND_SOC_DAIFMT_I2S
+-			 | SND_SOC_DAIFMT_CBM_CFM;
++			 | SND_SOC_DAIFMT_CBP_CFP;
+ 	int ret;
+ 
+-	ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
++	ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, fmt);
+ 	if (ret) {
+ 		dev_err(dev, "failed to set cpu dai fmt: %d\n", ret);
+ 		return ret;
+@@ -222,19 +285,19 @@ static int imx_aif_std_hw_params(struct snd_pcm_substream *substream,
+ static int imx_aif_hw_free(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	unsigned int fmt = SND_SOC_DAIFMT_NB_NF
+ 			 | SND_SOC_DAIFMT_I2S
+-			 | SND_SOC_DAIFMT_CBM_CFM;
++			 | SND_SOC_DAIFMT_CBP_CFP;
+ 	int ret;
+ 
+ 	/* Change cxd3778gf to slave mode and dsd mode */
+ 	cxd3778gf_set_icx_hw_free();
+ 
+ 	/* Change cpu_dai to slave mode */
+-	ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
++	ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, fmt);
+ 	if (ret) {
+-		pr_err("%s(%) failed to set cpu dai fmt\n", __func__);
++		pr_err("%s() failed to set cpu dai fmt\n", __func__);
+ 		return ret;
+ 	}
+ 
+@@ -246,19 +309,19 @@ static int imx_aif_hw_free(struct snd_pcm_substream *substream)
+ static int low_imx_aif_hw_free(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	unsigned int fmt = SND_SOC_DAIFMT_NB_NF
+ 			 | SND_SOC_DAIFMT_I2S
+-			 | SND_SOC_DAIFMT_CBM_CFM;
++			 | SND_SOC_DAIFMT_CBP_CFP;
+ 	int ret;
+ 
+ 	/* Change cxd3778gf to slave mode and dsd mode */
+ 	cxd3778gf_set_icx_hw_free();
+ 
+ 	/* Change cpu_dai to slave mode */
+-	ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
++	ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, fmt);
+ 	if (ret) {
+-		pr_err("%s(%) failed to set cpu dai fmt\n", __func__);
++		pr_err("%s() failed to set cpu dai fmt\n", __func__);
+ 		return ret;
+ 	}
+ 
+@@ -292,8 +355,8 @@ static int low_imx_aif_hw_params(struct snd_pcm_substream *substream,
+ 				struct snd_pcm_hw_params *params)
+ {
+         struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-        struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
+-        struct snd_soc_dai *codec_dai = rtd->codec_dai;
++        struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++        struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+         struct snd_soc_card *card = rtd->card;
+         struct device *dev = card->dev;
+         unsigned int fmt = SND_SOC_DAIFMT_NB_NF;
+@@ -304,21 +367,21 @@ static int low_imx_aif_hw_params(struct snd_pcm_substream *substream,
+         if (is_dsd) {
+                 fmt |= SND_SOC_DAIFMT_PDM;
+ 
+-                ret = snd_soc_dai_set_fmt(cpu_dai, (fmt | SND_SOC_DAIFMT_CBM_CFS));
++                ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, (fmt | SND_SOC_DAIFMT_CBP_CFC));
+                 if (ret) {
+                         dev_err(dev, "failed to set cpu dai fmt: %d\n", ret);
+                         return ret;
+                 }
+ 
+-                ret = snd_soc_dai_set_fmt(codec_dai, (fmt | SND_SOC_DAIFMT_CBS_CFS));
++                ret = snd_soc_dai_set_fmt(codec_dai, (fmt | SND_SOC_DAIFMT_CBC_CFC));
+                 if (ret) {
+                         dev_err(dev, "failed to set codec dai fmt: %d\n", ret);
+                         return ret;
+                 }
+         } else {
+-                fmt |= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBM_CFM;
++                fmt |= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBP_CFP;
+ 
+-                ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
++                ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, fmt);
+                 if (ret) {
+                         dev_err(dev, "failed to set cpu dai fmt: %d\n", ret);
+                         return ret;
+@@ -340,8 +403,8 @@ static int imx_aif_pcmdsd_hw_params(struct snd_pcm_substream *substream,
+ 				    struct snd_pcm_hw_params *params)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
+-	struct snd_soc_dai *codec_dai = rtd->codec_dai;
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+ 	struct snd_soc_card *card = rtd->card;
+ 	struct imx_cxd3778gf_data *ddata = snd_soc_card_get_drvdata(card);
+ 	struct device *dev = card->dev;
+@@ -353,16 +416,16 @@ static int imx_aif_pcmdsd_hw_params(struct snd_pcm_substream *substream,
+ 	ddata->format = SND_SOC_DAIFMT_PDM;
+ 
+ 	fmt = SND_SOC_DAIFMT_I2S
+-	    | SND_SOC_DAIFMT_CBM_CFM
++	    | SND_SOC_DAIFMT_CBP_CFP
+ 	    | SND_SOC_DAIFMT_NB_NF;
+-	ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
++	ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, fmt);
+ 	if (ret) {
+ 		dev_err(dev, "failed to set cpu dai fmt: %d\n", ret);
+ 		return ret;
+ 	}
+ 
+ 	fmt = SND_SOC_DAIFMT_PDM
+-	    | SND_SOC_DAIFMT_CBS_CFS
++	    | SND_SOC_DAIFMT_CBC_CFC
+ 	    | SND_SOC_DAIFMT_NB_NF;
+ 	ret = snd_soc_dai_set_fmt(codec_dai, fmt);
+ 	if (ret) {
+@@ -478,7 +541,7 @@ static int imx_dummy_jack_init(struct snd_soc_pcm_runtime *rtd)
+ 	/* this is for CTS on GSI */
+ 	/* Dummy headphone Jack detection */
+ 	err = snd_soc_card_jack_new(card, "Headphone", SND_JACK_HEADPHONE,
+-					&headphone_jack,  NULL, 0);
++					&headphone_jack);
+ 	if (err)
+ 		dev_err(dev, "snd_soc_card_jack_new failed (%d)\n", err);
+ 
+@@ -547,24 +610,24 @@ static struct snd_soc_dai_link imx_cxd3778gf_dai[] = {
+ static int imx_cxd3778gf_probe(struct platform_device *pdev)
+ {
+ 	struct imx_cxd3778gf_data *priv;
+-	struct device_node *cpu_np_sdin1, *cpu_np_sdin2, *cpu_np_sdin1_low, *codec_np = NULL;
+-	struct platform_device *cpu_pdev_sdin1, *cpu_pdev_sdin2, *cpu_pdev_sdin1_low;
+-	struct snd_soc_dai_link_component *dlc;
+-	int ret;
++	struct device_node *cpu_np_sdin1, *cpu_np_sdin2, *cpu_np_sdin1_low = NULL, *codec_np = NULL;
++	struct snd_soc_dai_link_component *dlc, *pcm_dlc;
++	bool low_power;
++	int ret, i;
+ 
+ 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+ 	if (!priv)
+ 		return -ENOMEM;
+ 
+-	dlc = devm_kzalloc(&pdev->dev, 12 * sizeof(*dlc), GFP_KERNEL);
++	/* 4 links x (cpu, codec) + 3 SAI links x (Capstan PCM component, SAI dmaengine) + LPA platform */
++	dlc = devm_kcalloc(&pdev->dev, 16, sizeof(*dlc), GFP_KERNEL);
+ 	if (!dlc)
+ 		return -ENOMEM;
+ 
+ 	cpu_np_sdin1 = of_parse_phandle(pdev->dev.of_node, "audio-cpu", 0);
+ 	if (!cpu_np_sdin1) {
+ 		dev_err(&pdev->dev, "audio dai sdin1 phandle missing or invalid\n");
+-		ret = -EINVAL;
+-		goto fail;
++		return -EINVAL;
+ 	}
+ 
+ 	cpu_np_sdin2 = of_parse_phandle(pdev->dev.of_node, "audio-cpu", 1);
+@@ -574,12 +637,15 @@ static int imx_cxd3778gf_probe(struct platform_device *pdev)
+ 		goto fail;
+ 	}
+ 
++	/*
++	 * Third CPU = Sony's rpmsg-i2s (Cortex-M7 low-power playback). Optional on 6.18: without an available
++	 * node (no M7/rpmsg stack yet) the CXD3778GF_ICX_LOW_POWER link is not bound, and thanks to
++	 * use_dai_pcm_id the other PCMs keep their 5.4 device numbers (0 hires, 1 std, 3 pcmdsd).
++	 */
+ 	cpu_np_sdin1_low = of_parse_phandle(pdev->dev.of_node, "audio-cpu", 2);
+-	if (!cpu_np_sdin1_low) {
+-		dev_err(&pdev->dev, "audio dai sdin1_low phandle missing or invalid\n");
+-		ret = -EINVAL;
+-		goto fail;
+-	}
++	low_power = cpu_np_sdin1_low && of_device_is_available(cpu_np_sdin1_low);
++	if (!low_power)
++		dev_info(&pdev->dev, "no low-power (rpmsg-i2s) CPU DAI: CXD3778GF_ICX_LOW_POWER not bound\n");
+ 
+ 	codec_np = of_parse_phandle(pdev->dev.of_node, "audio-codec", 0);
+ 	if (!codec_np) {
+@@ -588,78 +654,57 @@ static int imx_cxd3778gf_probe(struct platform_device *pdev)
+ 		goto fail;
+ 	}
+ 
+-	cpu_pdev_sdin1 = of_find_device_by_node(cpu_np_sdin1);
+-	if (!cpu_pdev_sdin1) {
+-		dev_err(&pdev->dev, "failed to find sdin1 SAI platform device\n");
+-		ret = -EINVAL;
+-		goto fail;
+-	}
+-
+-	cpu_pdev_sdin2 = of_find_device_by_node(cpu_np_sdin2);
+-	if (!cpu_pdev_sdin2) {
+-		dev_err(&pdev->dev, "failed to find sdin2 SAI platform device\n");
+-		ret = -EINVAL;
+-		goto fail;
+-	}
+-
+-	cpu_pdev_sdin1_low = of_find_device_by_node(cpu_np_sdin1_low);
+-	if (!cpu_pdev_sdin1_low) {
+-		dev_err(&pdev->dev, "failed to find sdin1_low SAI platform device\n");
+-		ret = -EINVAL;
+-		goto fail;
+-	}
+-
+ 	ret = of_reserved_mem_device_init_by_idx(&pdev->dev, pdev->dev.of_node, 0);
+ 	if (ret)
+ 		dev_warn(&pdev->dev, "no reserved DMA memory for rpmsg device\n");
+ 
+-	imx_cxd3778gf_dai[0].cpus = &dlc[0];
+-	imx_cxd3778gf_dai[0].num_cpus = 1;
+-	imx_cxd3778gf_dai[0].platforms = &dlc[1];
+-	imx_cxd3778gf_dai[0].num_platforms = 1;
+-	imx_cxd3778gf_dai[0].codecs = &dlc[2];
+-	imx_cxd3778gf_dai[0].num_codecs = 1;
++	ret = devm_snd_soc_register_component(&pdev->dev, &imx_cxd3778gf_pcm_component, NULL, 0);
++	if (ret) {
++		dev_err(&pdev->dev, "failed to register the PCM component (%d)\n", ret);
++		goto fail;
++	}
++	pcm_dlc = &dlc[8];
+ 
+-	imx_cxd3778gf_dai[0].cpus->dai_name = dev_name(&cpu_pdev_sdin1->dev);
+-	imx_cxd3778gf_dai[0].platforms->of_node = cpu_np_sdin1;
+-	imx_cxd3778gf_dai[0].codecs->dai_name = CXD3778GF_ICX_DAI_NAME;
+-	imx_cxd3778gf_dai[0].codecs->of_node = codec_np;
++	for (i = 0; i < ARRAY_SIZE(imx_cxd3778gf_dai); i++) {
++		struct snd_soc_dai_link *l = &imx_cxd3778gf_dai[i];
+ 
+-	imx_cxd3778gf_dai[1].cpus = &dlc[3];
+-	imx_cxd3778gf_dai[1].num_cpus = 1;
+-	imx_cxd3778gf_dai[1].platforms = &dlc[4];
+-	imx_cxd3778gf_dai[1].num_platforms = 1;
+-	imx_cxd3778gf_dai[1].codecs = &dlc[5];
+-	imx_cxd3778gf_dai[1].num_codecs = 1;
++		l->id = i;	/* PCM device number, as the link order gave on 5.4 */
++		l->cpus = &dlc[2 * i];
++		l->num_cpus = 1;
++		l->codecs = &dlc[2 * i + 1];
++		l->num_codecs = 1;
++		l->codecs->of_node = codec_np;
++		l->codecs->dai_name = (i == 1) ? CXD3778GF_STD_DAI_NAME : CXD3778GF_ICX_DAI_NAME;
++	}
+ 
+-	imx_cxd3778gf_dai[1].cpus->dai_name = dev_name(&cpu_pdev_sdin2->dev);
+-	imx_cxd3778gf_dai[1].platforms->of_node = cpu_np_sdin2;
+-	imx_cxd3778gf_dai[1].codecs->dai_name = CXD3778GF_STD_DAI_NAME;
+-	imx_cxd3778gf_dai[1].codecs->of_node = codec_np;
++	/* SAI links: Capstan PCM component first (its .pointer wins), then the SAI's dmaengine PCM */
++	imx_cxd3778gf_dai[0].cpus->of_node = cpu_np_sdin1;
++	imx_cxd3778gf_dai[1].cpus->of_node = cpu_np_sdin2;
++	imx_cxd3778gf_dai[3].cpus->of_node = cpu_np_sdin1;
++	for (i = 0; i < 3; i++) {
++		static const int sai_link[] = { 0, 1, 3 };
++		struct snd_soc_dai_link *l = &imx_cxd3778gf_dai[sai_link[i]];
+ 
+-	imx_cxd3778gf_dai[2].cpus = &dlc[6];
+-	imx_cxd3778gf_dai[2].num_cpus = 1;
+-	imx_cxd3778gf_dai[2].platforms = &dlc[7];
+-	imx_cxd3778gf_dai[2].num_platforms = 1;
+-	imx_cxd3778gf_dai[2].codecs = &dlc[8];
+-	imx_cxd3778gf_dai[2].num_codecs = 1;
++		l->platforms = &pcm_dlc[2 * i];
++		l->num_platforms = 2;
++		l->platforms[0].name = dev_name(&pdev->dev);
++		l->platforms[1].of_node = l->cpus->of_node;
++	}
+ 
+-	imx_cxd3778gf_dai[2].cpus->dai_name = dev_name(&cpu_pdev_sdin1_low->dev);
+-	imx_cxd3778gf_dai[2].platforms->of_node = cpu_np_sdin1_low;
+-	imx_cxd3778gf_dai[2].codecs->dai_name = CXD3778GF_ICX_DAI_NAME;
+-	imx_cxd3778gf_dai[2].codecs->of_node = codec_np;
+-
+-	imx_cxd3778gf_dai[3].cpus = &dlc[9];
+-	imx_cxd3778gf_dai[3].num_cpus = 1;
+-	imx_cxd3778gf_dai[3].platforms = &dlc[10];
+-	imx_cxd3778gf_dai[3].num_platforms = 1;
+-	imx_cxd3778gf_dai[3].codecs = &dlc[11];
+-	imx_cxd3778gf_dai[3].num_codecs = 1;
+-
+-	imx_cxd3778gf_dai[3].cpus->dai_name = dev_name(&cpu_pdev_sdin1->dev);
+-	imx_cxd3778gf_dai[3].platforms->of_node = cpu_np_sdin1;
+-	imx_cxd3778gf_dai[3].codecs->dai_name = CXD3778GF_ICX_DAI_NAME;
+-	imx_cxd3778gf_dai[3].codecs->of_node = codec_np;
++	if (low_power) {
++		imx_cxd3778gf_dai[2].cpus->of_node = cpu_np_sdin1_low;
++		imx_cxd3778gf_dai[2].platforms = &dlc[14];
++		imx_cxd3778gf_dai[2].num_platforms = 1;
++		imx_cxd3778gf_dai[2].platforms->of_node = cpu_np_sdin1_low;
++		imx_cxd3778gf_dai[2].ignore = 0;
++	} else {
++		/* never matched: keep a valid component so the sanity check passes, ignore stops binding */
++		imx_cxd3778gf_dai[2].cpus->name = "snd-soc-dummy";
++		imx_cxd3778gf_dai[2].cpus->dai_name = "snd-soc-dummy-dai";
++		imx_cxd3778gf_dai[2].platforms = NULL;
++		imx_cxd3778gf_dai[2].num_platforms = 0;
++		imx_cxd3778gf_dai[2].ignore = 1;
++	}
+ 
+ 	priv->card.dai_link = imx_cxd3778gf_dai;
+ 	priv->card.num_links = ARRAY_SIZE(imx_cxd3778gf_dai);
+@@ -671,7 +716,8 @@ static int imx_cxd3778gf_probe(struct platform_device *pdev)
+ 	priv->imx_cxd3778gf_wq = create_singlethread_workqueue("imx_cxd3778gf_wq");
+ 	if (!priv->imx_cxd3778gf_wq) {
+ 		dev_err(&pdev->dev, "%s(): failed to create wq\n", __func__);
+-		return -ENOMEM;
++		ret = -ENOMEM;
++		goto fail;
+ 	}
+ 
+ 	INIT_WORK(&priv->mute_on_work, mute_on_work_func);
+@@ -679,16 +725,17 @@ static int imx_cxd3778gf_probe(struct platform_device *pdev)
+ 
+ 	ret = snd_soc_of_parse_card_name(&priv->card, "model");
+ 	if (ret)
+-		goto fail;
++		goto fail_wq;
+ 
+ 	snd_soc_card_set_drvdata(&priv->card, priv);
+ 
+ 	imx_cxd3778gf_drvdata = priv;
++	platform_set_drvdata(pdev, priv);
+ 
+ 	ret = devm_snd_soc_register_card(&pdev->dev, &priv->card);
+ 	if (ret) {
+-		dev_err(&pdev->dev, "snd_soc_register_card failed (%d)\n", ret);
+-		goto fail;
++		dev_err_probe(&pdev->dev, ret, "snd_soc_register_card failed\n");
++		goto fail_wq;
+ 	}
+ 
+ 	ret = 0;
+@@ -706,26 +753,25 @@ static int imx_cxd3778gf_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	extcon_set_state_sync(cxd3778gf_edev, EXTCON_JACK_LINE_OUT, 1);
++	goto fail;
+ 
+-	imx_dma_mute_register(&imx_cxd3778gf_mute);
++fail_wq:
++	destroy_workqueue(priv->imx_cxd3778gf_wq);
++	imx_cxd3778gf_drvdata = NULL;
+ fail:
+-	if (cpu_np_sdin1)
+-		of_node_put(cpu_np_sdin1);
+-	if (cpu_np_sdin2)
+-		of_node_put(cpu_np_sdin2);
+-	if (codec_np)
+-		of_node_put(codec_np);
++	of_node_put(cpu_np_sdin1);
++	of_node_put(cpu_np_sdin2);
++	of_node_put(cpu_np_sdin1_low);
++	of_node_put(codec_np);
+ 
+ 	return ret;
+ }
+ 
+-static int imx_cxd3778gf_remove(struct platform_device *pdev)
++static void imx_cxd3778gf_remove(struct platform_device *pdev)
+ {
+ 	cancel_work_sync(&imx_cxd3778gf_drvdata->mute_on_work);
+ 	cancel_delayed_work_sync(&imx_cxd3778gf_drvdata->mute_off_work);
+ 	destroy_workqueue(imx_cxd3778gf_drvdata->imx_cxd3778gf_wq);
+-
+-	return 0;
+ }
+ 
+ static void imx_cxd3778gf_shutdown(struct platform_device *pdev)
+diff --git a/sound/soc/fsl/lif-md6000-rme.c b/sound/soc/fsl/lif-md6000-rme.c
+index 6f3b76565..ef2edd4ec 100644
+--- a/sound/soc/fsl/lif-md6000-rme.c
++++ b/sound/soc/fsl/lif-md6000-rme.c
+@@ -13,7 +13,8 @@
+ #include <linux/err.h>
+ #include <linux/i2c.h>
+ #include <linux/delay.h>
+-#include <linux/of_gpio.h>
++#include <linux/gpio/consumer.h>
++#include <linux/of.h>
+ #include <linux/spi/spi.h>
+ #include <linux/firmware.h>
+ 
+@@ -448,7 +449,7 @@ static void md6000_fw_writer(struct work_struct *work)
+ 		if (fw_wr->retry_cnt > MD6000_RETRY_LIMIT)
+ 			return;
+ 
+-		schedule_delayed_work(work,
++		schedule_delayed_work(to_delayed_work(work),
+ 				msecs_to_jiffies(MD6000_DELAY_TIM_RETRY));
+ 		pr_err("RME FW write Retry %d after 1000ms.\n", fw_wr->retry_cnt);
+ 
+@@ -485,7 +486,7 @@ static int md6000_spi_probe(struct spi_device *spi)
+ 
+ 	pr_info("Enter %s\n", __func__);
+ 
+-	if (spi->master->flags & SPI_MASTER_HALF_DUPLEX) {
++	if (spi->controller->flags & SPI_CONTROLLER_HALF_DUPLEX) {
+ 		dev_err(&spi->dev,
+ 				"%s: Full duplex not supported by host\n",
+ 								__func__);
+@@ -562,7 +563,7 @@ static int md6000_spi_probe(struct spi_device *spi)
+ 	return 0;
+ }
+ 
+-static int md6000_spi_remove(struct spi_device *spi)
++static void md6000_spi_remove(struct spi_device *spi)
+ {
+ 	struct md6000_driver_data *fw_wr = spi_get_drvdata(spi);
+ 
+@@ -570,8 +571,6 @@ static int md6000_spi_remove(struct spi_device *spi)
+ 	destroy_workqueue(fw_wr->fw_write_wq);
+ 	gpiod_set_value(fw_wr->gpio_en, MD6000_POWER_OFF);
+ 	spi_set_drvdata(spi, NULL);
+-
+-	return 0;
+ }
+ 
+ static void md6000_spi_shutdown(struct spi_device *spi)
+@@ -937,8 +936,7 @@ static int md6000_i2c_resume(struct device *device)
+ 	return 0;
+ }
+ 
+-static int md6000_i2c_probe(struct i2c_client *client,
+-			    const struct i2c_device_id *identify)
++static int md6000_i2c_probe(struct i2c_client *client)
+ {
+ 	struct md6000_driver_data *driver_data;
+ 
+@@ -963,7 +961,7 @@ static int md6000_i2c_probe(struct i2c_client *client,
+ 	return 0;
+ }
+ 
+-static int md6000_i2c_remove(struct i2c_client *client)
++static void md6000_i2c_remove(struct i2c_client *client)
+ {
+ 	struct md6000_driver_data *driver_data;
+ 
+@@ -973,8 +971,6 @@ static int md6000_i2c_remove(struct i2c_client *client)
+ 
+ 	if (!strncmp(client->name, MD6000_DEVICE_NAME, sizeof(client->name)))
+ 		driver_data->client = NULL;
+-
+-	return 0;
+ }
+ 
+ static void md6000_i2c_poweroff(struct i2c_client *client)

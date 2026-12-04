@@ -1,0 +1,5 @@
+[Unit]
+Description=Capstan graphical session hooks
+Documentation=file:///usr/share/capstan/THEMES.md
+BindsTo=graphical-session.target
+After=graphical-session.target

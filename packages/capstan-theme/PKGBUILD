@@ -1,0 +1,62 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# 0.1.0-4: the theme-switch fix from the device-only 0.1.0-2 build (install-20261120-themefix): one wallpaper
+#          restart per theme set (the path unit does it; no second stamp touch; PathChanged only; the refresh unit
+#          is never rate-limited and clears a failed wallpaper first).
+# 0.1.0-3 (perf/boot-tier1): capstan-wallpaper After=capstan-player-ui.service (the player covers it). 0.1.0-3 because
+#          a 0.1.0-2 test build is installed on the player.
+# Theme engine: capstan-theme CLI, swaybg wallpaper helper and its user units, the theme contract (docs/THEMES.md)
+# and the skel seed for the default theme. Palettes are separate capstan-theme-* packages.
+# 0.7.0-1 (Capstan 0.7.0): release version, was 0.1.0-4; THEMES.md documents [layout] text_size, other files as in 0.1.0-4.
+# 0.8.0-1 (Capstan 0.8.0, sh55): `set` re-themes the running player UI, Settings and the shell (SIGUSR1 to their
+#          units, only when the process handles it); DEFAULT is modern (was midnight-gold), so modern is a dependency;
+#          two retired gold palettes dropped from optdepends.
+# 0.8.0-2 (SH-62): a comment in capstan-theme (the fallback panel size) no longer names the device; no code changed.
+#          The bundled THEMES.md picks up the SH-60 doc text (Midnight Gold, Tokyo Night and Modern rows name no device).
+# 0.8.0-3 (SH-62): THEMES.md names no device outside its trademark note and describes each theme's boot splash with
+#          the Modern fallback (SH-61) instead of the retired wallpaper lockup; no code changed.
+# 0.8.0-4 (SH-62): THEMES.md's trademark note corrected: Midnight Gold's wallpapers, splash and icons use no maker's
+#          marks (the wallpaper lockup was retired in 0.8.0); no code changed.
+pkgname=capstan-theme
+pkgver=0.8.0
+pkgrel=5
+pkgdesc="Capstan theme engine (capstan-theme CLI, wallpaper helper, theme contract, skel seed)"
+arch=('any')
+license=('MIT')
+# tokyo-night is the documented base theme: missing keys and files fall back to it (THEMES.md).
+# modern is the DEFAULT (0.8.0); midnight-gold stays a dependency (the previous default, kept for upgrades).
+depends=('python' 'bash' 'swaybg' 'capstan-session' 'capstan-theme-modern' 'capstan-theme-midnight-gold' 'capstan-theme-tokyo-night')
+optdepends=('capstan-theme-atlas-liner: Atlas liner theme'
+            'capstan-theme-sage-bureau: Sage bureau theme'
+            'capstan-theme-washi: Washi theme')
+source=('capstan-theme' 'capstan-wallpaper' 'capstan-wallpaper.service' 'capstan-wallpaper.path'
+        'capstan-wallpaper-wayland.path' 'capstan-wallpaper-refresh.service' 'DEFAULT' 'foot.ini' 'LICENSE')
+sha256sums=('35f56147d2e25fbdb78c16582274a682a4bbac72100a4ea0ee5a424155446f8b'
+            '857761d1393ced23d88c8ddc020da0e9682b7f5e8bcfc72b6854c9dd0bdd0e51'
+            '9d99288f7b74f1733a81a2c7ed0b1e11ac90c69dba48a2fa83ba10eff62c440c'
+            '25d7049349ac1268ec23fcf63210a2552cf53a21f82e9da2126e4868c7c81e4d'
+            '2a02f56e20cb4f376d7d8ed6219da755845d59d2c8a81a768e486e0bb3dac7b7'
+            '5bbb5989ed81f7c35164a47c721f17c85957f162d565373a69af54cd61c4c83a'
+            '59932af361bcd10a1e1301fb378d3371940383c4053f6b5aa99140783f5c710d'
+            '645754a51c919f207598bb676a0dc66b31d9bb19ad9c25dbac7cf3c181b84301'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+package() {
+  install -Dm755 capstan-theme capstan-wallpaper -t "$pkgdir/usr/bin/"
+  install -Dm644 capstan-wallpaper.service capstan-wallpaper.path capstan-wallpaper-wayland.path \
+    capstan-wallpaper-refresh.service -t "$pkgdir/usr/lib/systemd/user/"
+  # The contract doc has one source, docs/THEMES.md in the repo; it is installed from there, not copied here.
+  install -Dm644 "$startdir/../../docs/THEMES.md" "$pkgdir/usr/share/capstan/THEMES.md"
+  install -Dm644 DEFAULT "$pkgdir/usr/share/capstan/themes/DEFAULT"
+  # skel seed: new users start on the default theme without running capstan-theme.
+  local def; def=$(<DEFAULT)
+  install -d "$pkgdir/etc/skel/.config/capstan/theme" "$pkgdir/etc/skel/.config/foot"
+  ln -s "/usr/share/capstan/themes/$def" "$pkgdir/etc/skel/.config/capstan/theme/current"
+  printf '%s\n' "$def" > "$pkgdir/etc/skel/.config/capstan/theme/current.name"
+  install -m644 foot.ini "$pkgdir/etc/skel/.config/foot/foot.ini"
+  # foot colours until the first `capstan-theme set` (which writes the theme's own): the default theme's
+  # foot.ini, or midnight-gold's when the default ships none (modern).
+  local foot_theme="$def"; [ -f "$startdir/../capstan-theme-$def/theme/foot.ini" ] || foot_theme=midnight-gold
+  ln -s "/usr/share/capstan/themes/$foot_theme/foot.ini" "$pkgdir/etc/skel/.config/foot/theme.ini"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

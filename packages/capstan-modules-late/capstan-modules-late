@@ -1,0 +1,38 @@
+#!/bin/sh
+# Load the non-UI modules moved out of the boot.img initramfs (see /usr/lib/capstan/modules-late.list).
+# Sequential, in list order, like the initramfs did. Already-loaded modules are skipped.
+# Never fails the unit: a module that fails is logged and the rest still load.
+# The list is shared by every kernel the player can boot (5.4 Android rollback, 6.18 Capstan). Each entry is first
+# looked up in the running kernel (modprobe --show-depends): one that is built in, or that this kernel does not
+# have at all (5.4-only out-of-tree modules, renamed drivers), is counted and named once in the summary, not
+# modprobed. Only a module that exists and then fails to load is reported as failed.
+L=/usr/lib/capstan/modules-late.list
+[ -r "$L" ] || { echo "capstan-modules-late: $L missing"; exit 0; }
+n=0; f=0; s=0; b=0; a=0; ABSENT=""
+# /etc/capstan/hw-power.conf (capstan-hw-power, every item off by default): modules left out at boot.
+# Keep these names in step with SKIP_MODULES in capstan-hw-power.
+SKIP=""
+C=/etc/capstan/hw-power.conf
+if [ -r "$C" ]; then
+  on() { grep -Eiq "^[[:space:]]*$1[[:space:]]*=[[:space:]]*(yes|true|on|1)[[:space:]]*$" "$C"; }
+  on skip_ddr_perf && SKIP="$SKIP fsl_imx8_ddr_perf"
+  on skip_vpu && SKIP="$SKIP hx280enc_vc8000e hantrodec_845s"
+fi
+while read -r m _; do
+  case "$m" in ''|'#'*) continue;; esac
+  mm=$(echo "$m" | tr '-' '_')
+  if grep -q "^$mm " /proc/modules; then s=$((s + 1)); continue; fi
+  if ! dep=$(modprobe -q --show-depends "$mm" 2>/dev/null); then
+    a=$((a + 1)); ABSENT="$ABSENT $mm"; continue
+  fi
+  case "$dep" in
+    builtin\ *)
+      b=$((b + 1))
+      case " $SKIP " in *" $mm "*) echo "capstan-modules-late: $mm is built into this kernel; its hw-power.conf skip has no effect";; esac
+      continue;;
+  esac
+  case " $SKIP " in *" $mm "*) echo "capstan-modules-late: $mm skipped (hw-power.conf)"; continue;; esac
+  if modprobe -b "$mm"; then n=$((n + 1)); else f=$((f + 1)); echo "capstan-modules-late: modprobe $mm failed"; fi
+done < "$L"
+echo "capstan-modules-late: loaded $n, already loaded $s, built in $b, not in this kernel $a${ABSENT:+ (${ABSENT# })}, failed $f"
+exit 0

@@ -1,0 +1,115 @@
+Capstan: the pipe output tells its command where songs start and where it seeks
+
+The command gets the read end of a control pipe in CAPSTAN_PIPE_CTL_FD. MPD writes one line per event:
+"tag <bytes>" where a chunk carrying a tag starts (MPD sends each song's tag with its first chunk) and
+"cancel <bytes>" on a seek or skip, <bytes> being the audio bytes written to the command before the
+event. capstan-dsp uses them to tell its source stage which track it is playing, at the exact frame.
+SPDX-License-Identifier: GPL-2.0-or-later
+
+--- a/src/output/plugins/PipeOutputPlugin.cxx
++++ b/src/output/plugins/PipeOutputPlugin.cxx
+@@ -8,15 +8,22 @@
+ 
+ #include <fmt/format.h>
+ 
++#include <cstdint>
+ #include <string>
+ #include <stdexcept>
+ 
++#include <fcntl.h>
+ #include <stdio.h>
++#include <unistd.h>
+ 
+ class PipeOutput final : AudioOutput {
+ 	const std::string cmd;
+ 	FILE *fh;
+ 
++	/* Capstan: control pipe to the command, "tag <bytes>" / "cancel <bytes>" lines (see SendCtl) */
++	int ctl_fd = -1;
++	uint64_t written = 0;
++
+ 	explicit PipeOutput(const ConfigBlock &block);
+ 
+ public:
+@@ -29,10 +36,24 @@
+ 	void Open(AudioFormat &audio_format) override;
+ 
+ 	void Close() noexcept override {
++		if (ctl_fd >= 0) {
++			close(ctl_fd);
++			ctl_fd = -1;
++		}
+ 		pclose(fh);
+ 	}
+ 
+ 	std::size_t Play(std::span<const std::byte> src) override;
++
++	void SendTag(const Tag &) override {
++		SendCtl("tag");
++	}
++
++	void Cancel() noexcept override {
++		SendCtl("cancel");
++	}
++
++	void SendCtl(const char *event) noexcept;
+ };
+ 
+ PipeOutput::PipeOutput(const ConfigBlock &block)
+@@ -46,14 +67,44 @@
+ inline void
+ PipeOutput::Open(AudioFormat &audio_format)
+ {
+-	/* Capstan: tell the command what it gets (capstan-dsp reopens its ALSA device at this rate). */
+-	const std::string full = fmt::format("CAPSTAN_PIPE_RATE={} CAPSTAN_PIPE_FORMAT={} CAPSTAN_PIPE_CHANNELS={} {}",
+-					     audio_format.sample_rate,
++	/* Capstan: tell the command what it gets (capstan-dsp reopens its ALSA device at this rate), and
++	   give it the read end of a control pipe for track and seek events. */
++	int ctl[2] = {-1, -1};
++	written = 0;
++	if (pipe2(ctl, O_CLOEXEC) == 0) {
++		fcntl(ctl[0], F_SETFD, 0);  /* the command inherits the read end */
++		fcntl(ctl[1], F_SETFL, O_NONBLOCK);
++	}
++	const std::string ctl_env = ctl[0] >= 0 ? fmt::format("CAPSTAN_PIPE_CTL_FD={} ", ctl[0]) : std::string{};
++	const std::string full = fmt::format("{}CAPSTAN_PIPE_RATE={} CAPSTAN_PIPE_FORMAT={} CAPSTAN_PIPE_CHANNELS={} {}",
++					     ctl_env, audio_format.sample_rate,
+ 					     sample_format_to_string(audio_format.format),
+ 					     audio_format.channels, cmd);
+ 	fh = popen(full.c_str(), "w");
+-	if (fh == nullptr)
++	if (ctl[0] >= 0)
++		close(ctl[0]);
++	if (fh == nullptr) {
++		if (ctl[1] >= 0)
++			close(ctl[1]);
+ 		throw FmtErrno("Error opening pipe {:?}", cmd);
++	}
++	ctl_fd = ctl[1];
++}
++
++/* An event at the current position of the audio stream: the number of bytes handed to the command so far.
++   A tag marks where a song's first chunk starts (MPD sends the song's tag with it); cancel is a seek or
++   a skip, whatever was written before it was already in the pipe. Never blocks: if the pipe is full or
++   the command stopped reading it, it is closed and capstan-dsp falls back to asking MPD once a second. */
++void
++PipeOutput::SendCtl(const char *event) noexcept
++{
++	if (ctl_fd < 0)
++		return;
++	const std::string line = fmt::format("{} {}\n", event, written);
++	if (write(ctl_fd, line.data(), line.size()) < 0) {
++		close(ctl_fd);
++		ctl_fd = -1;
++	}
+ }
+ 
+ std::size_t
+@@ -63,6 +114,7 @@
+ 	if (nbytes == 0)
+ 		throw MakeErrno("Write error on pipe");
+ 
++	written += nbytes;
+ 	return nbytes;
+ }
+ 

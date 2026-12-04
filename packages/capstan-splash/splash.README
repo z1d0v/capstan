@@ -1,0 +1,24 @@
+Capstan boot splash (original Capstan artwork only; zero Sony/Walkman art is shipped).
+- Built-in fallback artwork: fallback-modern.pack, built from original Capstan Modern dark splash PNG
+  (splash-modern.png, 720x1280) with capstan-splash-pack. It is the sole built-in splash for both the
+  initramfs and the root filesystem.
+- initramfs: /bin/capstan-splash shows the active theme pack (or fallback-modern.pack) when the imx-drm
+  card appears and paints the progress line in place at ~30 fps. `late 1` at root mount is a pacing
+  milestone, not a new frame.
+- rootfs: capstan-splash.service (After=capstan-display, Before=capstan-sway and capstan-hyprland) signals `late 2` and returns.
+  capstan-splash-timings.service (After=the compositor unit) waits for the initramfs daemon to exit, then appends
+  this boot's late1/late2/takeover times to /var/lib/capstan/splash-timings (or /var/lib/capstan/splash-timings-rootfs
+  for root-fs starts) and unlinks leftover /run pid/state. Rolling last 5; the daemon reads the file at late 1.
+- The daemon drops DRM master right after its single modeset and only keeps its buffer alive (closing a DRM fd on
+  kernel 5.4 removes its framebuffers and blanks the CRTC). It exits when the compositor puts its own framebuffer on the
+  CRTC, on `capstan-splash quit`, or after its timeout (180 s). On quit, if our FB is still on the CRTC it does a
+  ~200 ms fill to 100% first. It unlinks /run/capstan-splash.pid and .state on every exit path. It never calls SET_MASTER.
+- Debug: `capstan-splash status`, `sudo capstan-splash probe` (read-only), journal lines "capstan-splash[pid]".
+- Disable for one boot: kernel cmdline wm.nosplash (initramfs part); `systemctl disable capstan-splash capstan-splash-timings` (rootfs part).
+- Theme splashes (capstan-splash 2.4+): every shipped theme shows its own splash art and an accent progress
+  line. capstan-splash-hint turns the UI's splash id into AM2FAT capstan/splash.pack (capstan-splash-pack, from the
+  theme's splash/ PNG) and then writes the hint; capstan-splash-late2 passes --theme/--pack/--pack-cache; the daemon
+  uses the pack only if `capstan-splash pack-check` would accept it for that id, else fallback-modern.pack.
+  capstan-splash-cache (timings unit) keeps /var/lib/capstan/splash.pack in step with AM2FAT's.
+  Check a pack: `capstan-splash pack-check /mnt/am2fat/capstan/splash.pack`. Rebuild by hand:
+  `/usr/lib/capstan/capstan-splash-pack washi /mnt/am2fat/capstan/splash.pack` (then the hint word `washi`).

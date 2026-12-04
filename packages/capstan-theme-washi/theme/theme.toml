@@ -1,0 +1,39 @@
+# Capstan theme manifest for Washi.
+# Icons in icons/ are auto-discovered; layout defaults come from Modern / capstan_ui.template.
+[theme]
+id = "washi"
+name = "Washi"
+description = "Homage to Japan: washi paper, sumi ink, one crimson accent and a katakana Capstan seal; Mincho titles over a light gothic, painted ink landscapes rising from the bottom; full width like Modern."
+author = "Capstan"
+version = "2"
+license = "CC0 (Capstan wallpapers, seal and splash art; Modern icons) + SIL OFL 1.1 (Zen Kaku Gothic New, Shippori Mincho)"
+
+[fonts]
+family = "Zen Kaku Gothic New"
+body_weight = 300
+title_weight = 500
+content_weight = 300
+ui = "Zen Kaku Gothic New"
+ui_weight = 400
+mono = "DejaVu Sans Mono"
+mono_weight = 400
+display = "Shippori Mincho"
+display_weight = 300
+
+[layout]
+control_style = "pads"
+
+[look]
+seal = "seal/seal.png"
+
+[wallpaper]
+default = "spring-fuji"
+file = "backgrounds/spring-fuji"
+mode = "fill"
+options = [
+  { id = "spring-fuji", name = "Spring Fuji", file = "backgrounds/spring-fuji" },
+  { id = "taikan",      name = "Taikan",      file = "backgrounds/taikan" },
+  { id = "hokusai",     name = "Hokusai",     file = "backgrounds/hokusai" },
+  { id = "tohaku",      name = "Tohaku",      file = "backgrounds/tohaku" },
+  { id = "koto",        name = "Koto",        file = "backgrounds/koto" },
+]

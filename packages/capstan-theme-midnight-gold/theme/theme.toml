@@ -1,0 +1,41 @@
+# Capstan theme manifest for Midnight Gold.
+# Icons in icons/ are auto-discovered; layout template comes from Modern / capstan_ui.template.
+[theme]
+id = "midnight-gold"
+name = "Midnight Gold"
+description = "Gold-lit night: deep navy, gold accents, cream text and brushed-silver details, painted vinyl and tape motifs glowing on navy, from a tonearm to record-groove dunes; full width like Modern."
+author = "Capstan"
+version = "3"
+license = "CC0 1.0"
+
+[fonts]
+family = "IBM Plex Sans"
+body_weight = 400
+title_weight = 500
+content_weight = 300
+ui = "IBM Plex Sans"
+ui_weight = 400
+mono = "DejaVu Sans Mono"
+mono_weight = 400
+display = "IBM Plex Sans"
+display_weight = 500
+
+[layout]
+radius = 3
+radius_small = 2
+border_size = 2
+button_style = "bezel"
+control_style = "pads"
+progress_height = 4
+
+[wallpaper]
+default = "tonearm"
+file = "backgrounds/tonearm"
+mode = "fill"
+options = [
+  { id = "tonearm",           name = "Tonearm",           file = "backgrounds/tonearm" },
+  { id = "capstan-tape-path", name = "Capstan tape path", file = "backgrounds/capstan-tape-path" },
+  { id = "midnight-sea",      name = "Midnight sea",      file = "backgrounds/midnight-sea" },
+  { id = "groove-dunes",      name = "Groove dunes",      file = "backgrounds/groove-dunes" },
+  { id = "gold-chord",        name = "Gold chord",        file = "backgrounds/gold-chord" },
+]

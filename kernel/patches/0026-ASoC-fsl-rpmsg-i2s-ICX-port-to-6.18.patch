@@ -1,0 +1,504 @@
+From 5c20f15d11688de91916bfbc6709824830e68729 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:13:18 +0000
+Subject: [PATCH 26/60] ASoC: fsl: rpmsg-i2s ICX: port to 6.18
+
+Port the NW-WM1AM2 legacy rpmsg-i2s (LPA, hw:N,2) stack imported from
+5.4 to the 6.18 ASoC API:
+
+- component callbacks (open/close/hw_params/.../pcm_construct/destruct)
+  wrapping the unchanged 5.4 snd_pcm_ops bodies
+- snd_soc_rtd_to_cpu(), CBP_CFP, symmetric_rate/_sample_bits
+- timer_container_of()/timer_delete(), cpu_latency_qos_*()
+- void platform remove, renamed drivers/modules (*_icx) so they do not
+  clash with NXP's imx-audio-rpmsg, which must stay disabled because it
+  binds the same "rpmsg-audio-channel" name
+- i2s_rpmsg probe defers until the platform side registered (5.4 was
+  built in and relied on link order)
+
+Only "sony,imx8mp-rpmsg-i2s" is matched. Message protocol, LPA
+SRC_GPR9 handshake and buffer handling are unchanged from 5.4.
+---
+ sound/soc/fsl/Kconfig             |  10 +++
+ sound/soc/fsl/Makefile            |   4 ++
+ sound/soc/fsl/fsl_rpmsg_i2s_icx.c |  30 ++++-----
+ sound/soc/fsl/fsl_rpmsg_i2s_icx.h |   8 ++-
+ sound/soc/fsl/imx-i2s-rpmsg-icx.c |  12 +++-
+ sound/soc/fsl/imx-pcm-rpmsg-icx.c | 103 +++++++++++++++++++-----------
+ 6 files changed, 103 insertions(+), 64 deletions(-)
+
+diff --git a/sound/soc/fsl/Kconfig b/sound/soc/fsl/Kconfig
+index a156f93e7..9753e8e5b 100644
+--- a/sound/soc/fsl/Kconfig
++++ b/sound/soc/fsl/Kconfig
+@@ -369,6 +369,16 @@ config SND_SOC_IMX_RPMSG
+ 	  Say Y if you want to add support for SoC audio on an i.MX board with
+ 	  a rpmsg devices.
+ 
++config SND_SOC_FSL_RPMSG_I2S_ICX
++	tristate "NW-WM1AM2 rpmsg-i2s low-power playback (Cortex-M7)"
++	depends on RPMSG && HAVE_IMX_RPMSG
++	help
++	  Sony's 5.4 copies of NXP's legacy rpmsg-i2s stack (fsl_rpmsg_i2s,
++	  imx-pcm-rpmsg, imx-i2s-rpmsg) for the NW-WM1AM2 Cortex-M7
++	  low-power playback (LPA, hw:N,2), matching "sony,imx8mp-rpmsg-i2s".
++	  Conflicts with SND_SOC_IMX_AUDIO_RPMSG (both bind the
++	  "rpmsg-audio-channel" rpmsg service).
++
+ config SND_SOC_IMX_CXD3778GF
+ 	tristate "SoC Audio support for i.MX boards with CXD3778GF"
+ 	depends on OF && I2C && SPI
+diff --git a/sound/soc/fsl/Makefile b/sound/soc/fsl/Makefile
+index cf2f59277..f3ccb8df6 100644
+--- a/sound/soc/fsl/Makefile
++++ b/sound/soc/fsl/Makefile
+@@ -91,3 +91,7 @@ obj-$(CONFIG_SND_SOC_IMX_PCM512X) += snd-soc-imx-pcm512x.o
+ obj-$(CONFIG_SND_SOC_IMX6QDL_HDMI) += snd-soc-imx6qdl-hdmi.o
+ 
+ AFLAGS_hdmi_pcm.o := -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp
++
++# NW-WM1AM2 legacy rpmsg-i2s (LPA)
++snd-soc-fsl-rpmsg-i2s-icx-y := fsl_rpmsg_i2s_icx.o
++obj-$(CONFIG_SND_SOC_FSL_RPMSG_I2S_ICX) += snd-soc-fsl-rpmsg-i2s-icx.o imx-pcm-rpmsg-icx.o imx-i2s-rpmsg-icx.o
+diff --git a/sound/soc/fsl/fsl_rpmsg_i2s_icx.c b/sound/soc/fsl/fsl_rpmsg_i2s_icx.c
+index 46b26eda7..649b0bb3a 100755
+--- a/sound/soc/fsl/fsl_rpmsg_i2s_icx.c
++++ b/sound/soc/fsl/fsl_rpmsg_i2s_icx.c
+@@ -24,7 +24,7 @@
+ #include <sound/dmaengine_pcm.h>
+ #include <sound/pcm_params.h>
+ 
+-#include "fsl_rpmsg_i2s.h"
++#include "fsl_rpmsg_i2s_icx.h"
+ #include "imx-pcm.h"
+ 
+ #define FSL_RPMSG_I2S_RATES	(SNDRV_PCM_RATE_8000|SNDRV_PCM_RATE_16000|\
+@@ -169,7 +169,7 @@ static int fsl_rpmsg_hw_params(struct snd_pcm_substream *substream,
+ 	int ret;
+ 
+ 	if((rpmsg_i2s->mclk == NULL) ||  
+-     	   (rpmsg_i2s->dai_format & SND_SOC_DAIFMT_MASTER_MASK)	== SND_SOC_DAIFMT_CBM_CFM )
++     	   (rpmsg_i2s->dai_format & SND_SOC_DAIFMT_MASTER_MASK)	== SND_SOC_DAIFMT_CBP_CFP )
+ 		return 0;
+ 
+ 	while (p && rpmsg_i2s->pll8k && rpmsg_i2s->pll11k) {
+@@ -208,7 +208,7 @@ static int fsl_rpmsg_hw_free(struct snd_pcm_substream *substream,
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = snd_soc_dai_get_drvdata(dai);
+ 
+ 	if((rpmsg_i2s->mclk == NULL) &&  
+-     	   (rpmsg_i2s->dai_format & SND_SOC_DAIFMT_MASTER_MASK)	!= SND_SOC_DAIFMT_CBM_CFM )
++     	   (rpmsg_i2s->dai_format & SND_SOC_DAIFMT_MASTER_MASK)	!= SND_SOC_DAIFMT_CBP_CFP )
+ 		clk_disable_unprepare(rpmsg_i2s->mclk);
+ 
+ 	return 0;
+@@ -237,9 +237,9 @@ static struct snd_soc_dai_driver fsl_rpmsg_i2s_dai = {
+ 		.rates = SNDRV_PCM_RATE_KNOT,
+ 		.formats = FSL_RPMSG_I2S_FORMATS,
+ 	},
+-	.symmetric_rates      = 1,
++	.symmetric_rate      = 1,
+ 	.symmetric_channels   = 1,
+-	.symmetric_samplebits = 1,
++	.symmetric_sample_bits = 1,
+ 	.ops = &fsl_rpmsg_dai_ops,
+ };
+ 
+@@ -248,13 +248,7 @@ static const struct snd_soc_component_driver fsl_component = {
+ };
+ 
+ static const struct of_device_id fsl_rpmsg_i2s_ids[] = {
+-	{ .compatible = "fsl,imx7ulp-rpmsg-i2s"},
+-	{ .compatible = "fsl,imx8mq-rpmsg-i2s"},
+-	{ .compatible = "fsl,imx8qxp-rpmsg-i2s"},
+-	{ .compatible = "fsl,imx8qm-rpmsg-i2s"},
+-	{ .compatible = "fsl,imx8mn-rpmsg-i2s"},
+-	{ .compatible = "fsl,imx8mp-rpmsg-i2s"},
+-	{ .compatible = "fsl,imx8mp-pcm512x-rpmsg-i2s"},
++	/* 6.18: Sony variant only, the NXP ones are served by fsl_rpmsg */
+ 	{ .compatible = "sony,imx8mp-rpmsg-i2s"},
+ 	{ /* sentinel */ }
+ };
+@@ -519,15 +513,13 @@ static int fsl_rpmsg_i2s_probe(struct platform_device *pdev)
+ 	return imx_rpmsg_platform_register(&pdev->dev);
+ }
+ 
+-static int fsl_rpmsg_i2s_remove(struct platform_device *pdev)
++static void fsl_rpmsg_i2s_remove(struct platform_device *pdev)
+ {
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = platform_get_drvdata(pdev);
+ 	struct i2s_info      *i2s_info  = &rpmsg_i2s->i2s_info;
+ 
+ 	if (i2s_info->rpmsg_wq)
+ 		destroy_workqueue(i2s_info->rpmsg_wq);
+-
+-	return 0;
+ }
+ 
+ #ifdef CONFIG_PM
+@@ -554,7 +546,7 @@ static int fsl_rpmsg_i2s_runtime_resume(struct device *dev)
+ 		goto ocrama_err;
+ 	}
+ 
+-	pm_qos_add_request(&rpmsg_i2s->pm_qos_req, PM_QOS_CPU_DMA_LATENCY, 0);
++	cpu_latency_qos_add_request(&rpmsg_i2s->pm_qos_req, 0);
+ 	return 0;
+ 
+ ocrama_err:
+@@ -569,7 +561,7 @@ static int fsl_rpmsg_i2s_runtime_suspend(struct device *dev)
+ {
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(dev);
+ 
+-	pm_qos_remove_request(&rpmsg_i2s->pm_qos_req);
++	cpu_latency_qos_remove_request(&rpmsg_i2s->pm_qos_req);
+ 
+ 	clk_disable_unprepare(rpmsg_i2s->ocrama);
+ 	clk_disable_unprepare(rpmsg_i2s->dma);
+@@ -634,7 +626,7 @@ static struct platform_driver fsl_rpmsg_i2s_driver = {
+ 	.probe  = fsl_rpmsg_i2s_probe,
+ 	.remove	= fsl_rpmsg_i2s_remove,
+ 	.driver = {
+-		.name = "fsl-rpmsg-i2s",
++		.name = "fsl-rpmsg-i2s-icx",
+ 		.pm = &fsl_rpmsg_i2s_pm_ops,
+ 		.of_match_table = fsl_rpmsg_i2s_ids,
+ 	},
+@@ -644,5 +636,5 @@ module_platform_driver(fsl_rpmsg_i2s_driver);
+ 
+ MODULE_DESCRIPTION("Freescale Soc rpmsg_i2s Interface");
+ MODULE_AUTHOR("Shengjiu Wang <shengjiu.wang@freescale.com>");
+-MODULE_ALIAS("platform:fsl-rpmsg_i2s");
++MODULE_ALIAS("platform:fsl-rpmsg-i2s-icx");
+ MODULE_LICENSE("GPL");
+diff --git a/sound/soc/fsl/fsl_rpmsg_i2s_icx.h b/sound/soc/fsl/fsl_rpmsg_i2s_icx.h
+index 76adc3474..156bf2609 100755
+--- a/sound/soc/fsl/fsl_rpmsg_i2s_icx.h
++++ b/sound/soc/fsl/fsl_rpmsg_i2s_icx.h
+@@ -271,8 +271,8 @@
+  *
+  */
+ 
+-#ifndef __FSL_RPMSG_I2S_H
+-#define __FSL_RPMSG_I2S_H
++#ifndef __FSL_RPMSG_I2S_ICX_H
++#define __FSL_RPMSG_I2S_ICX_H
+ 
+ #include <linux/pm_qos.h>
+ #include <linux/imx_rpmsg.h>
+@@ -466,4 +466,6 @@ struct fsl_rpmsg_codec {
+ 	int num_adcs;
+ };
+ 
+-#endif /* __FSL_RPMSG_I2S_H */
++int imx_rpmsg_platform_register(struct device *dev);
++
++#endif /* __FSL_RPMSG_I2S_ICX_H */
+diff --git a/sound/soc/fsl/imx-i2s-rpmsg-icx.c b/sound/soc/fsl/imx-i2s-rpmsg-icx.c
+index c6c6bb756..d84cca1d9 100755
+--- a/sound/soc/fsl/imx-i2s-rpmsg-icx.c
++++ b/sound/soc/fsl/imx-i2s-rpmsg-icx.c
+@@ -5,7 +5,7 @@
+ #include <linux/rpmsg.h>
+ #include <linux/imx_rpmsg.h>
+ 
+-#include "fsl_rpmsg_i2s.h"
++#include "fsl_rpmsg_i2s_icx.h"
+ 
+ extern struct i2s_info *i2s_info_g;
+ 
+@@ -68,8 +68,13 @@ static int i2s_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	struct fsl_rpmsg_codec  rpmsg_codec[3];
+ 	int ret;
+ 
++	/*
++	 * 6.18 port: 5.4 had the whole stack built in and the platform side
++	 * always probed first.  As modules the M7 channel can be announced
++	 * before fsl-rpmsg-i2s-icx probed; defer instead of dropping it.
++	 */
+ 	if (!i2s_info_g)
+-		return 0;
++		return -EPROBE_DEFER;
+ 
+ 	i2s_info_g->rpdev = rpdev;
+ 
+@@ -166,7 +171,7 @@ static struct rpmsg_device_id i2s_rpmsg_id_table[] = {
+ };
+ 
+ static struct rpmsg_driver i2s_rpmsg_driver = {
+-	.drv.name	= "i2s_rpmsg",
++	.drv.name	= "i2s_rpmsg_icx",
+ 	.drv.owner	= THIS_MODULE,
+ 	.id_table	= i2s_rpmsg_id_table,
+ 	.probe		= i2s_rpmsg_probe,
+@@ -187,3 +192,4 @@ module_init(i2s_rpmsg_init);
+ module_exit(i2s_rpmsg_exit);
+ 
+ MODULE_LICENSE("GPL v2");
++MODULE_SOFTDEP("pre: snd-soc-fsl-rpmsg-i2s-icx");
+diff --git a/sound/soc/fsl/imx-pcm-rpmsg-icx.c b/sound/soc/fsl/imx-pcm-rpmsg-icx.c
+index 7ee60166c..c61d11f46 100755
+--- a/sound/soc/fsl/imx-pcm-rpmsg-icx.c
++++ b/sound/soc/fsl/imx-pcm-rpmsg-icx.c
+@@ -20,10 +20,11 @@
+ #include <linux/io.h>
+ 
+ #include "imx-pcm.h"
+-#include "fsl_rpmsg_i2s.h"
++#include "fsl_rpmsg_i2s_icx.h"
+ #include "../../core/pcm_local.h"
+ 
+-#define DRV_NAME	"imx_pcm_rpmsg"
++#define DRV_NAME	"imx_pcm_rpmsg_icx"
++#define IMX_SAI_DMABUF_SIZE	(64 * 1024)	/* 5.4 imx-pcm.h */
+ 
+ struct i2s_info *i2s_info_g;
+ EXPORT_SYMBOL(i2s_info_g);
+@@ -32,7 +33,7 @@ EXPORT_SYMBOL(i2s_info_g);
+ #define LPA_ENABLED    0x00000500
+ #define IMX_SRC_BASE   0x30390000
+ #define SRC_GPR9       0x00000098
+-void icx_lpa_enable(bool enable)
++static void icx_lpa_enable(bool enable)
+ {
+ 	uint32_t val;
+ 	void __iomem *src_gpr9_reg;
+@@ -76,7 +77,7 @@ static int imx_rpmsg_pcm_hw_params(struct snd_pcm_substream *substream,
+ 
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info  *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg *rpmsg;
+@@ -127,7 +128,7 @@ static snd_pcm_uframes_t imx_rpmsg_pcm_pointer(
+ 				struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai   *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	unsigned int pos = 0;
+@@ -148,10 +149,10 @@ static snd_pcm_uframes_t imx_rpmsg_pcm_pointer(
+ static void imx_rpmsg_timer_callback(struct timer_list *t)
+ {
+ 	struct stream_timer  *stream_timer =
+-			from_timer(stream_timer, t, timer);
++			timer_container_of(stream_timer, t, timer);
+ 	struct snd_pcm_substream *substream = stream_timer->substream;
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai   *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg     *rpmsg;
+@@ -184,7 +185,7 @@ static int imx_rpmsg_pcm_open(struct snd_pcm_substream *substream)
+ {
+ 	int ret = 0;
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai   *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg     *rpmsg;
+@@ -241,7 +242,7 @@ static int imx_rpmsg_pcm_close(struct snd_pcm_substream *substream)
+ {
+ 	int ret = 0;
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai   *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg     *rpmsg;
+@@ -258,7 +259,7 @@ static int imx_rpmsg_pcm_close(struct snd_pcm_substream *substream)
+ 	flush_workqueue(i2s_info->rpmsg_wq);
+ 	i2s_info->send_message(rpmsg, i2s_info);
+ 
+-	del_timer(&i2s_info->stream_timer[substream->stream].timer);
++	timer_delete(&i2s_info->stream_timer[substream->stream].timer);
+ 
+ 	if (i2s_info->rpmsg_wakeup_source != NULL) {
+ 		__pm_relax(i2s_info->rpmsg_wakeup_source);
+@@ -277,7 +278,7 @@ static int imx_rpmsg_pcm_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai   *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 
+ 	/* NON-MMAP mode, NONBLOCK, Version 2, enable lpa in dts
+@@ -316,7 +317,7 @@ static void imx_rpmsg_pcm_dma_complete(void *arg)
+ static int imx_rpmsg_pcm_prepare_and_submit(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai   *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg   *rpmsg;
+@@ -365,7 +366,7 @@ static int imx_rpmsg_pcm_prepare_and_submit(struct snd_pcm_substream *substream)
+ static int imx_rpmsg_async_issue_pending(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai   *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg     *rpmsg;
+@@ -401,7 +402,7 @@ static int imx_rpmsg_async_issue_pending(struct snd_pcm_substream *substream)
+ static int imx_rpmsg_restart(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai         *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai         *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s       *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info            *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg     *rpmsg;
+@@ -436,7 +437,7 @@ static int imx_rpmsg_restart(struct snd_pcm_substream *substream)
+ static int imx_rpmsg_pause(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai         *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai         *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s       *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info            *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg     *rpmsg;
+@@ -474,7 +475,7 @@ static int imx_rpmsg_pause(struct snd_pcm_substream *substream)
+ static int imx_rpmsg_terminate_all(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai         *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai         *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s       *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info            *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg     *rpmsg;
+@@ -503,7 +504,7 @@ static int imx_rpmsg_terminate_all(struct snd_pcm_substream *substream)
+ 		i2s_info->rpmsg[I2S_RX_POINTER].recv_msg.param.buffer_offset = 0;
+ 	}
+ 
+-	del_timer(&i2s_info->stream_timer[substream->stream].timer);
++	timer_delete(&i2s_info->stream_timer[substream->stream].timer);
+ 
+ 	spin_lock_irqsave(&i2s_info->wq_lock, flags);
+ 	if (i2s_info->work_write_index != i2s_info->work_read_index) {
+@@ -522,11 +523,11 @@ static int imx_rpmsg_terminate_all(struct snd_pcm_substream *substream)
+ 	return 0;
+ }
+ 
+-int imx_rpmsg_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
++static int imx_rpmsg_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai     *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai     *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s   *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	int ret = 0;
+ 
+@@ -541,7 +542,7 @@ int imx_rpmsg_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 		if (rpmsg_i2s->force_lpa)
+ 			break;
+-		/* fall through */
++		fallthrough;
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 		ret = imx_rpmsg_restart(substream);
+ 		break;
+@@ -570,12 +571,12 @@ int imx_rpmsg_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
+ 	return 0;
+ }
+ 
+-int imx_rpmsg_pcm_ack(struct snd_pcm_substream *substream)
++static int imx_rpmsg_pcm_ack(struct snd_pcm_substream *substream)
+ {
+ 	/*send the hw_avail size through rpmsg*/
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+-	struct snd_soc_dai         *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai         *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s       *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info            *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	struct i2s_rpmsg           *rpmsg;
+@@ -661,18 +662,27 @@ int imx_rpmsg_pcm_ack(struct snd_pcm_substream *substream)
+ 	return 0;
+ }
+ 
+-static struct snd_pcm_ops imx_rpmsg_pcm_ops = {
+-	.open		= imx_rpmsg_pcm_open,
+-	.close		= imx_rpmsg_pcm_close,
+-	.ioctl		= snd_pcm_lib_ioctl,
+-	.hw_params	= imx_rpmsg_pcm_hw_params,
+-	.hw_free	= imx_rpmsg_pcm_hw_free,
+-	.trigger	= imx_rpmsg_pcm_trigger,
+-	.pointer	= imx_rpmsg_pcm_pointer,
+-	.mmap		= imx_rpmsg_pcm_mmap,
+-	.ack		= imx_rpmsg_pcm_ack,
+-	.prepare	= imx_rpmsg_pcm_prepare,
+-};
++/* 6.18: component callbacks wrapping the 5.4 snd_pcm_ops */
++static int icx_c_open(struct snd_soc_component *c, struct snd_pcm_substream *s)
++{ return imx_rpmsg_pcm_open(s); }
++static int icx_c_close(struct snd_soc_component *c, struct snd_pcm_substream *s)
++{ return imx_rpmsg_pcm_close(s); }
++static int icx_c_hw_params(struct snd_soc_component *c, struct snd_pcm_substream *s,
++			   struct snd_pcm_hw_params *p)
++{ return imx_rpmsg_pcm_hw_params(s, p); }
++static int icx_c_hw_free(struct snd_soc_component *c, struct snd_pcm_substream *s)
++{ return imx_rpmsg_pcm_hw_free(s); }
++static int icx_c_trigger(struct snd_soc_component *c, struct snd_pcm_substream *s, int cmd)
++{ return imx_rpmsg_pcm_trigger(s, cmd); }
++static snd_pcm_uframes_t icx_c_pointer(struct snd_soc_component *c, struct snd_pcm_substream *s)
++{ return imx_rpmsg_pcm_pointer(s); }
++static int icx_c_mmap(struct snd_soc_component *c, struct snd_pcm_substream *s,
++		      struct vm_area_struct *vma)
++{ return imx_rpmsg_pcm_mmap(s, vma); }
++static int icx_c_ack(struct snd_soc_component *c, struct snd_pcm_substream *s)
++{ return imx_rpmsg_pcm_ack(s); }
++static int icx_c_prepare(struct snd_soc_component *c, struct snd_pcm_substream *s)
++{ return imx_rpmsg_pcm_prepare(s); }
+ 
+ static int imx_rpmsg_pcm_preallocate_dma_buffer(struct snd_pcm *pcm,
+ 	int stream, int size)
+@@ -714,11 +724,18 @@ static void imx_rpmsg_pcm_free_dma_buffers(struct snd_pcm *pcm)
+ 	}
+ }
+ 
+-static int imx_rpmsg_pcm_new(struct snd_soc_pcm_runtime *rtd)
++static void imx_rpmsg_pcm_destruct(struct snd_soc_component *component,
++				   struct snd_pcm *pcm)
++{
++	imx_rpmsg_pcm_free_dma_buffers(pcm);
++}
++
++static int imx_rpmsg_pcm_new(struct snd_soc_component *component,
++			     struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct snd_card *card = rtd->card->snd_card;
+ 	struct snd_pcm *pcm = rtd->pcm;
+-	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
+ 	struct i2s_info *i2s_info =  &rpmsg_i2s->i2s_info;
+ 	int ret;
+@@ -754,9 +771,17 @@ static int imx_rpmsg_pcm_new(struct snd_soc_pcm_runtime *rtd)
+ 
+ static struct snd_soc_component_driver imx_rpmsg_soc_component = {
+ 	.name		= DRV_NAME,
+-	.ops		= &imx_rpmsg_pcm_ops,
+-	.pcm_new	= imx_rpmsg_pcm_new,
+-	.pcm_free	= imx_rpmsg_pcm_free_dma_buffers,
++	.open		= icx_c_open,
++	.close		= icx_c_close,
++	.hw_params	= icx_c_hw_params,
++	.hw_free	= icx_c_hw_free,
++	.trigger	= icx_c_trigger,
++	.pointer	= icx_c_pointer,
++	.mmap		= icx_c_mmap,
++	.ack		= icx_c_ack,
++	.prepare	= icx_c_prepare,
++	.pcm_construct	= imx_rpmsg_pcm_new,
++	.pcm_destruct	= imx_rpmsg_pcm_destruct,
+ };
+ 
+ int imx_rpmsg_platform_register(struct device *dev)

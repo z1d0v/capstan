@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Walkman input: power key screen toggle, hold switch, touch lock
+After=capstan-sway.service capstan-hyprland.service systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/bin/capstan-input
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

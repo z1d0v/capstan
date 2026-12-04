@@ -1,0 +1,108 @@
+From 263280665ed73ef141fa41344c68b7cfebad2150 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 20:58:42 +0000
+Subject: [PATCH 46/60] usb: gadget: f_uac2: make the streaming interface alt
+ setting names configurable
+
+The AudioStreaming interface strings ("Playback Inactive", "Playback Active",
+"Capture Inactive", "Capture Active") are hard-coded. macOS names a UAC2
+gadget sink after the alt 0 string, so a capture-only gadget shows up as
+"Playback Inactive". Add p_alt0_name, p_alt1_name, c_alt0_name and
+c_alt1_name configfs attributes with the old strings as defaults.
+---
+ .../ABI/testing/configfs-usb-gadget-uac2      |  4 ++++
+ drivers/usb/gadget/function/f_uac2.c          | 23 +++++++++++++++----
+ drivers/usb/gadget/function/u_uac2.h          |  5 ++++
+ 3 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/Documentation/ABI/testing/configfs-usb-gadget-uac2 b/Documentation/ABI/testing/configfs-usb-gadget-uac2
+index 133e995c3..e8311b46a 100644
+--- a/Documentation/ABI/testing/configfs-usb-gadget-uac2
++++ b/Documentation/ABI/testing/configfs-usb-gadget-uac2
+@@ -46,6 +46,10 @@ Description:
+ 		c_it_ch_name		capture input first channel name
+ 		c_ot_name		capture output terminal name
+ 		c_fu_vol_name		capture mute/volume functional unit name
++		p_alt0_name		playback streaming interface alt 0 name
++		p_alt1_name		playback streaming interface alt 1 name
++		c_alt0_name		capture streaming interface alt 0 name
++		c_alt1_name		capture streaming interface alt 1 name
+ 		c_terminal_type		code of the capture terminal type
+ 		p_terminal_type		code of the playback terminal type
+ 		=====================	=======================================
+diff --git a/drivers/usb/gadget/function/f_uac2.c b/drivers/usb/gadget/function/f_uac2.c
+index dd252ff2f..da9acfc54 100644
+--- a/drivers/usb/gadget/function/f_uac2.c
++++ b/drivers/usb/gadget/function/f_uac2.c
+@@ -1044,15 +1044,15 @@ afunc_bind(struct usb_configuration *cfg, struct usb_function *fn)
+ 	strings_fn[STR_USB_IT_CH].s = uac2_opts->c_it_ch_name;
+ 	strings_fn[STR_IO_OT].s = uac2_opts->c_ot_name;
+ 	strings_fn[STR_FU_OUT].s = uac2_opts->c_fu_vol_name;
+-	strings_fn[STR_AS_OUT_ALT0].s = "Playback Inactive";
+-	strings_fn[STR_AS_OUT_ALT1].s = "Playback Active";
++	strings_fn[STR_AS_OUT_ALT0].s = uac2_opts->c_alt0_name;
++	strings_fn[STR_AS_OUT_ALT1].s = uac2_opts->c_alt1_name;
+ 
+ 	strings_fn[STR_IO_IT].s = uac2_opts->p_it_name;
+ 	strings_fn[STR_IO_IT_CH].s = uac2_opts->p_it_ch_name;
+ 	strings_fn[STR_USB_OT].s = uac2_opts->p_ot_name;
+ 	strings_fn[STR_FU_IN].s = uac2_opts->p_fu_vol_name;
+-	strings_fn[STR_AS_IN_ALT0].s = "Capture Inactive";
+-	strings_fn[STR_AS_IN_ALT1].s = "Capture Active";
++	strings_fn[STR_AS_IN_ALT0].s = uac2_opts->p_alt0_name;
++	strings_fn[STR_AS_IN_ALT1].s = uac2_opts->p_alt1_name;
+ 
+ 	us = usb_gstrings_attach(cdev, fn_strings, ARRAY_SIZE(strings_fn));
+ 	if (IS_ERR(us))
+@@ -2121,6 +2121,11 @@ UAC2_ATTRIBUTE_STRING(c_it_ch_name);
+ UAC2_ATTRIBUTE_STRING(c_ot_name);
+ UAC2_ATTRIBUTE_STRING(c_fu_vol_name);
+ 
++UAC2_ATTRIBUTE_STRING(p_alt0_name);
++UAC2_ATTRIBUTE_STRING(p_alt1_name);
++UAC2_ATTRIBUTE_STRING(c_alt0_name);
++UAC2_ATTRIBUTE_STRING(c_alt1_name);
++
+ UAC2_ATTRIBUTE(s16, p_terminal_type);
+ UAC2_ATTRIBUTE(s16, c_terminal_type);
+ 
+@@ -2165,6 +2170,11 @@ static struct configfs_attribute *f_uac2_attrs[] = {
+ 	&f_uac2_opts_attr_c_ot_name,
+ 	&f_uac2_opts_attr_c_fu_vol_name,
+ 
++	&f_uac2_opts_attr_p_alt0_name,
++	&f_uac2_opts_attr_p_alt1_name,
++	&f_uac2_opts_attr_c_alt0_name,
++	&f_uac2_opts_attr_c_alt1_name,
++
+ 	&f_uac2_opts_attr_p_terminal_type,
+ 	&f_uac2_opts_attr_c_terminal_type,
+ 
+@@ -2239,6 +2249,11 @@ static struct usb_function_instance *afunc_alloc_inst(void)
+ 	scnprintf(opts->c_ot_name, sizeof(opts->c_ot_name), "USBD In");
+ 	scnprintf(opts->c_fu_vol_name, sizeof(opts->c_fu_vol_name), "Playback Volume");
+ 
++	scnprintf(opts->p_alt0_name, sizeof(opts->p_alt0_name), "Capture Inactive");
++	scnprintf(opts->p_alt1_name, sizeof(opts->p_alt1_name), "Capture Active");
++	scnprintf(opts->c_alt0_name, sizeof(opts->c_alt0_name), "Playback Inactive");
++	scnprintf(opts->c_alt1_name, sizeof(opts->c_alt1_name), "Playback Active");
++
+ 	opts->p_terminal_type = UAC2_DEF_P_TERM_TYPE;
+ 	opts->c_terminal_type = UAC2_DEF_C_TERM_TYPE;
+ 
+diff --git a/drivers/usb/gadget/function/u_uac2.h b/drivers/usb/gadget/function/u_uac2.h
+index 0df808289..663612276 100644
+--- a/drivers/usb/gadget/function/u_uac2.h
++++ b/drivers/usb/gadget/function/u_uac2.h
+@@ -83,6 +83,11 @@ struct f_uac2_opts {
+ 	char			c_ot_name[USB_MAX_STRING_LEN];
+ 	char			c_fu_vol_name[USB_MAX_STRING_LEN];
+ 
++	char			p_alt0_name[USB_MAX_STRING_LEN];
++	char			p_alt1_name[USB_MAX_STRING_LEN];
++	char			c_alt0_name[USB_MAX_STRING_LEN];
++	char			c_alt1_name[USB_MAX_STRING_LEN];
++
+ 	s16				p_terminal_type;
+ 	s16				c_terminal_type;
+ 

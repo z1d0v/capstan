@@ -1,0 +1,4 @@
+# std = ov_1298.tbl (Android default)
+# cew = ov_1298_cew.tbl (Android uses it when vendor.safe_volume.enabled == 01000000,
+#       i.e. the EU volume-limit mode; lower max output)
+CAPSTAN_DAC_VARIANT=std

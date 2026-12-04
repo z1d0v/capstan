@@ -1,0 +1,10 @@
+# Allowed MAC-style addresses (one extended regex per line, matched against the address upper-cased with ':'
+# separators). Only obvious placeholders belong here; a real device's or access point's address never does.
+00:11:22:33:44:55
+00:00:00:00:00:00
+FF:FF:FF:FF:FF:FF
+11:22:33:44:55:[0-9A-F]{2}
+AA:BB:CC:DD:EE:[0-9A-F]{2}
+AA:AA:AA:AA:AA:[0-9A-F]{2}
+DE:AD:BE:EF:00:[0-9A-F]{2}
+02:00:00:00:00:[0-9A-F]{2}

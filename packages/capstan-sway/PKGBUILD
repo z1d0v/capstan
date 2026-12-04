@@ -1,0 +1,57 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Upstream sway 1.12 against capstan-wlroots, for Capstan's default session (no patches). Built without swaybar,
+# swaynag, the tray, gdk-pixbuf, the default wallpaper, man pages and shell completions: Capstan draws its own
+# bar, OSD and wallpaper. -Dwerror=false because libinput 1.32 adds an enum value (circular scrolling) that
+# sway 1.12's switch statements don't list yet; that only warns.
+# The release tarball's signature was checked by hand (Simon Ser's key 34FF9526CFEF0E97A340E2E40FDE7BE0E88F5E48
+# has since expired), so the tarball is pinned by sha256 instead.
+pkgname=capstan-sway
+_pkgname=sway
+pkgver=1.12
+pkgrel=1
+pkgdesc='Tiling Wayland compositor (Capstan: lean build on capstan-wlroots, no bar, nag or tray)'
+arch=(aarch64)
+url='https://swaywm.org/'
+license=(MIT)
+depends=(glibc
+         cairo
+         capstan-wlroots libwlroots-0.20.so
+         glib2
+         json-c
+         libevdev
+         libinput
+         libxkbcommon
+         pango
+         pcre2
+         pixman
+         systemd-libs libudev.so
+         ttf-font
+         wayland)
+makedepends=(meson ninja wayland-protocols)
+optdepends=('swaybg: wallpaper (capstan-theme runs it)')
+provides=("sway=1:$pkgver" wayland-compositor)
+conflicts=(sway)
+backup=(etc/sway/config)
+source=("https://github.com/swaywm/sway/releases/download/$pkgver/$_pkgname-$pkgver.tar.gz")
+sha256sums=('a7b1becc217433c11c6284d36bcea0687b87b77b0ed26a384565292ec321f2b1')
+
+build() {
+  arch-meson "$_pkgname-$pkgver" build \
+    -Dwerror=false \
+    -Dman-pages=disabled \
+    -Dswaybar=false \
+    -Dswaynag=false \
+    -Dtray=disabled \
+    -Dgdk-pixbuf=disabled \
+    -Ddefault-wallpaper=false \
+    -Dbash-completions=false \
+    -Dzsh-completions=false \
+    -Dfish-completions=false
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  install -Dm644 "$_pkgname-$pkgver/LICENSE" -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

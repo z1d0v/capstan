@@ -1,0 +1,10 @@
+Capstan theme: tokyo-night
+
+Palette values are taken from Omarchy's themes/tokyo-night/colors.toml,
+which follows the Tokyo Night colorscheme by enkia and contributors:
+https://github.com/enkia/tokyo-night-vscode-theme
+Licensed under the MIT License.
+
+The panel wallpaper, boot splash, icon set and any other artwork in
+this directory were made for Capstan and are dedicated to the public
+domain under CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/).

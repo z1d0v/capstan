@@ -1,0 +1,113 @@
+# Bundled keys-only fallback for capstan_ui.theme (theme_default/): Modern, the
+# default theme (values copied from capstan-theme-modern 1:0.7.0-1). It is the LAST
+# key layer behind every theme (never files), so it carries only the keys the
+# earlier bundled default (midnight-gold) carried, with Modern's values (fonts:
+# DejaVu, see [fonts]). Modern's
+# own extras ([look], [modes], [layout] home / settings_style / player_navbar /
+# type_bump / text_size, [fonts] family and weights, [capstan] tile keys, the
+# newer [icons]) stay out, so they never leak into a theme that omits them.
+# Sync by hand when capstan-theme-modern changes.
+
+[theme]
+id = "modern"
+name = "Modern"
+description = "Pure black: thin Inter type, no boxes, a muted gold for small accents and a plain wallpaper that lets the cover art and the music do the work."
+author = "Capstan"
+version = "2"
+license = "CC0 1.0 (Capstan artwork) + SIL OFL 1.1 (Inter)"
+
+# Fonts stay the image's DejaVu here: Modern's Inter ships in its own fonts/
+# directory, which a keys-only layer never registers, so naming Inter here would
+# only send a theme without [fonts] to a fontconfig fallback.
+[fonts]
+ui = "DejaVu Sans"
+ui_size = 12
+ui_weight = 400
+mono = "DejaVu Sans Mono"
+mono_size = 11
+mono_weight = 400
+display = "DejaVu Sans"
+display_size = 18
+display_weight = 700
+
+# [type] documents the small base (pads add +4: body 24 / title 28 / display 68);
+# ignored when text_size is set.
+[type]
+caption = 16
+body = 20
+title = 24
+display = 64
+
+[layout]
+radius = 22
+radius_small = 14
+radius_large = 28
+gap = 8
+gap_tight = 4
+gap_loose = 18
+pad = 14
+pad_tight = 8
+border_size = 0
+button_style = "pill"
+button_height = 52
+icon_size = 24
+icon_size_sm = 16
+icon_size_lg = 32
+progress_height = 3
+tile_cols = 3
+tile_rows = 3
+min_touch = 48
+min_touch_px = 48
+[wallpaper]
+file = "backgrounds/01-panel"
+mode = "fill"
+
+[cursor]
+theme = "Adwaita"
+size = 24
+[icons]
+play = "icons/play.svg"
+pause = "icons/pause.svg"
+play_pause = "icons/play_pause.svg"
+stop = "icons/stop.svg"
+next = "icons/next.svg"
+previous = "icons/previous.svg"
+seek_forward = "icons/seek_forward.svg"
+seek_back = "icons/seek_back.svg"
+shuffle = "icons/shuffle.svg"
+repeat = "icons/repeat.svg"
+repeat_one = "icons/repeat_one.svg"
+volume = "icons/volume.svg"
+volume_low = "icons/volume_low.svg"
+volume_high = "icons/volume_high.svg"
+volume_mute = "icons/volume_mute.svg"
+battery = "icons/battery.svg"
+battery_charging = "icons/battery_charging.svg"
+battery_low = "icons/battery_low.svg"
+battery_full = "icons/battery_full.svg"
+hold = "icons/hold.svg"
+hold_off = "icons/hold_off.svg"
+power = "icons/power.svg"
+jack = "icons/jack.svg"
+jack_3_5 = "icons/jack_3_5.svg"
+jack_4_4 = "icons/jack_4_4.svg"
+jack_unplugged = "icons/jack_unplugged.svg"
+hires = "icons/hires.svg"
+dsd = "icons/dsd.svg"
+bitperfect = "icons/bitperfect.svg"
+back = "icons/back.svg"
+menu = "icons/menu.svg"
+settings = "icons/settings.svg"
+home = "icons/home.svg"
+search = "icons/search.svg"
+library = "icons/library.svg"
+eq = "icons/eq.svg"
+sound = "icons/sound.svg"
+folder = "icons/folder.svg"
+album = "icons/album.svg"
+artist = "icons/artist.svg"
+track = "icons/track.svg"
+playlist = "icons/playlist.svg"
+favorite = "icons/favorite.svg"
+favorite_off = "icons/favorite_off.svg"
+more = "icons/more.svg"

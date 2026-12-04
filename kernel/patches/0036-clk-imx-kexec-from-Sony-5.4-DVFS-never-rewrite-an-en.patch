@@ -1,0 +1,213 @@
+From 5b75643fbb19580bea04f4cecadc8ef399494042 Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 20:44:26 +0000
+Subject: [PATCH 36/60] clk: imx: kexec-from-Sony-5.4 DVFS: never rewrite an
+ enabled core-slice root gate; clk-cpu breadcrumbs
+
+Sony's 5.4 boots the M7, so imx_clk_hw_gate3() turns every root gate into a
+fixed factor and 5.4 never writes the A53 root register. After a kexec, the
+first write of 0x30388000 (same value, cores on the ARM PLL) stopped the SoC:
+the first cpufreq step (1.2 -> 1.6 GHz) killed bundle-618-8..10. Core-slice
+composites now only set the gate when it is clear and never clear it.
+clk-cpu: step clock enabled and ARM PLL output held across the core-mux move,
+CCM/ANATOP reads in the DVFS trace, device-memory breadcrumbs at 0x9433f080.
+---
+ drivers/clk/imx/clk-composite-8m.c |  34 +++++++++-
+ drivers/clk/imx/clk-cpu.c          | 102 +++++++++++++++++++++++++++--
+ 2 files changed, 129 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/clk/imx/clk-composite-8m.c b/drivers/clk/imx/clk-composite-8m.c
+index 1467d0a1b..42e820901 100644
+--- a/drivers/clk/imx/clk-composite-8m.c
++++ b/drivers/clk/imx/clk-composite-8m.c
+@@ -210,6 +210,36 @@ static void imx8m_clk_composite_gate_disable(struct clk_hw *hw)
+ 	/* composite clk requires the disable hook */
+ }
+ 
++/*
++ * Capstan (NW-WM1AM2): core slices (A53, M7, ML, GPU) keep their root gate as found and never write it
++ * when it is already on. Sony's 5.4 runs with the M7 booted, where imx_clk_hw_gate3() makes every root
++ * gate a fixed factor, so 5.4 never writes these registers. After a kexec from 5.4, the first write of the
++ * A53 root (0x30388000, even with the value it already holds) stopped the whole SoC with the cores on the
++ * ARM PLL (bundle-618-10 r10a breadcrumb: dead inside clk_enable(arm_a53_div), A53_ROOT 0x14000000,
++ * CORE_SEL 1): the first cpufreq step could never pass. Enable only sets the bit when it is clear; disable
++ * leaves the root running, as on 5.4.
++ */
++static int imx8m_clk_composite_core_gate_enable(struct clk_hw *hw)
++{
++	struct clk_gate *gate = to_clk_gate(hw);
++	unsigned long flags;
++	u32 val;
++
++	spin_lock_irqsave(gate->lock, flags);
++	val = readl(gate->reg);
++	if (!(val & BIT(gate->bit_idx)))
++		writel(val | BIT(gate->bit_idx), gate->reg);
++	spin_unlock_irqrestore(gate->lock, flags);
++
++	return 0;
++}
++
++static const struct clk_ops imx8m_clk_composite_core_gate_ops = {
++	.enable = imx8m_clk_composite_core_gate_enable,
++	.disable = imx8m_clk_composite_gate_disable,
++	.is_enabled = clk_gate_is_enabled,
++};
++
+ static const struct clk_ops imx8m_clk_composite_gate_ops = {
+ 	.enable = imx8m_clk_composite_gate_enable,
+ 	.disable = imx8m_clk_composite_gate_disable,
+@@ -278,7 +308,9 @@ struct clk_hw *__imx8m_clk_hw_composite(const char *name,
+ 	gate->reg = reg;
+ 	gate->bit_idx = PCG_CGC_SHIFT;
+ 	gate->lock = &imx_ccm_lock;
+-	if (!mcore_booted)
++	if (composite_flags & IMX_COMPOSITE_CORE)
++		gate_ops = &imx8m_clk_composite_core_gate_ops;
++	else if (!mcore_booted)
+ 		gate_ops = &clk_gate_ops;
+ 	else
+ 		gate_ops = &imx8m_clk_composite_gate_ops;
+diff --git a/drivers/clk/imx/clk-cpu.c b/drivers/clk/imx/clk-cpu.c
+index 9fb944893..dd7c8dd8f 100644
+--- a/drivers/clk/imx/clk-cpu.c
++++ b/drivers/clk/imx/clk-cpu.c
+@@ -5,6 +5,8 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/io.h>
+ #include <linux/export.h>
+ #include <linux/moduleparam.h>
+ #include <linux/capstan-trace.h>
+@@ -46,35 +48,123 @@ static int clk_cpu_determine_rate(struct clk_hw *hw,
+ 	return 0;
+ }
+ 
++/*
++ * Capstan (NW-WM1AM2, kexec from Sony 5.4): bundle-618-8 r8a died with every core stopped right after
++ * "mux -> step" (first DVFS step 1.2 -> 1.6 GHz): the glitchless A53 core mux was told to move to
++ * arm_a53_div, then clk_set_parent() gated the old parent (ARM PLL output) at once. If the mux had not
++ * moved yet (step clock not toggling), the cluster lost its clock. Raw CCM/ANATOP reads around each move
++ * go to the DVFS trace, the step clock is enabled (and its root gate checked) before the switch, and the
++ * ARM PLL output stays enabled until the core mux is back on it.
++ */
++#define CAPSTAN_CCM_BASE	0x30380000
++#define CAPSTAN_ANATOP_BASE	0x30360000
++static void __iomem *capstan_ccm, *capstan_anatop, *capstan_crumb_va;
++static u32 capstan_crumb_seq;
++
++/*
++ * Breadcrumb in the debug window (phys 0x9433f080, free space next to the head.S markers; 5.4's arm618
++ * zeroes the window). One device-memory write + dsb per sub-step, so the last sub-step reached survives
++ * a whole-cluster clock loss even when the printk lines for it never reach ramcon.
++ * Layout (u32 LE): 'DVFS' magic, seq, crumb id, target MHz, A53_ROOT, CORE_SEL, ARM_PLL GEN_CTRL.
++ */
++#define CAPSTAN_CRUMB_PA	0x9433f080
++static void capstan_crumb(u32 id, unsigned long rate)
++{
++	if (!capstan_cpufreq_trace)
++		return;
++	if (!capstan_crumb_va)
++		capstan_crumb_va = ioremap(CAPSTAN_CRUMB_PA, 0x20);
++	if (!capstan_crumb_va || !capstan_ccm || !capstan_anatop)
++		return;
++	writel_relaxed(0x53465644, capstan_crumb_va);
++	writel_relaxed(++capstan_crumb_seq, capstan_crumb_va + 4);
++	writel_relaxed(id, capstan_crumb_va + 8);
++	writel_relaxed(rate / 1000000, capstan_crumb_va + 12);
++	writel_relaxed(readl_relaxed(capstan_ccm + 0x8000), capstan_crumb_va + 16);
++	writel_relaxed(readl_relaxed(capstan_ccm + 0x9880), capstan_crumb_va + 20);
++	writel_relaxed(readl_relaxed(capstan_anatop + 0x84), capstan_crumb_va + 24);
++	dsb(sy);
++}
++
++static void capstan_clk_cpu_regs(const char *tag)
++{
++	if (!capstan_cpufreq_trace)
++		return;
++	if (!capstan_ccm)
++		capstan_ccm = ioremap(CAPSTAN_CCM_BASE, 0x10000);
++	if (!capstan_anatop)
++		capstan_anatop = ioremap(CAPSTAN_ANATOP_BASE, 0x1000);
++	if (!capstan_ccm || !capstan_anatop)
++		return;
++	capstan_dvfs_trace("clk-cpu regs %s: A53_ROOT %08x CORE_SEL %08x ARM_PLL %08x %08x %08x SYS_PLL1 %08x\n",
++			   tag, readl(capstan_ccm + 0x8000), readl(capstan_ccm + 0x9880),
++			   readl(capstan_anatop + 0x84), readl(capstan_anatop + 0x88), readl(capstan_anatop + 0x8c),
++			   readl(capstan_anatop + 0x94));
++}
++
+ static int clk_cpu_set_rate(struct clk_hw *hw, unsigned long rate,
+ 			    unsigned long parent_rate)
+ {
+ 	struct clk_cpu *cpu = to_clk_cpu(hw);
+ 	int ret;
+ 
+-	capstan_dvfs_trace("clk-cpu %lu: pll %lu step %lu, mux -> step\n", rate,
++	capstan_dvfs_trace("clk-cpu %lu: pll %lu step %lu, enable step + hold pll\n", rate,
+ 			   clk_get_rate(cpu->pll), clk_get_rate(cpu->step));
+-	/* switch to PLL bypass clock */
+-	ret = clk_set_parent(cpu->mux, cpu->step);
++	capstan_clk_cpu_regs("before");
++	capstan_crumb(1, rate);		/* 1: before enabling the step clock */
++	ret = clk_prepare(cpu->step);
++	capstan_crumb(0x11, rate);	/* 0x11: step clock prepared */
+ 	if (ret)
+ 		return ret;
++	ret = clk_enable(cpu->step);
++	capstan_crumb(2, rate);		/* 2: step clock enabled (A53 root gate written) */
++	if (ret) {
++		clk_unprepare(cpu->step);
++		return ret;
++	}
++	ret = clk_prepare_enable(cpu->pll);
++	capstan_crumb(3, rate);		/* 3: ARM PLL output held */
++	if (ret) {
++		clk_disable_unprepare(cpu->step);
++		return ret;
++	}
++	udelay(1);
++	capstan_clk_cpu_regs("step on");
++
++	/* switch to PLL bypass clock */
++	capstan_dvfs_trace("clk-cpu mux -> step\n");
++	capstan_crumb(4, rate);		/* 4: core mux -> step */
++	ret = clk_set_parent(cpu->mux, cpu->step);
++	capstan_crumb(5, rate);		/* 5: on step */
++	if (ret)
++		goto out;
++	udelay(1);
++	capstan_clk_cpu_regs("on step");
+ 
+ 	capstan_dvfs_trace("clk-cpu on step, pll -> %lu\n", rate);
+ 	/* reprogram PLL */
+ 	ret = clk_set_rate(cpu->pll, rate);
++	capstan_crumb(6, rate);		/* 6: ARM PLL reprogrammed */
+ 	if (ret) {
+ 		clk_set_parent(cpu->mux, cpu->pll);
+-		return ret;
++		goto out;
+ 	}
+ 	capstan_dvfs_trace("clk-cpu pll %lu locked, mux -> pll\n", clk_get_rate(cpu->pll));
++	capstan_clk_cpu_regs("pll set");
+ 	/* switch back to PLL clock */
+ 	clk_set_parent(cpu->mux, cpu->pll);
++	capstan_crumb(7, rate);		/* 7: core mux back on the PLL */
++	udelay(1);
++	capstan_clk_cpu_regs("on pll");
+ 
+ 	/* Ensure the divider is what we expect */
+ 	clk_set_rate(cpu->div, rate);
+ 	capstan_dvfs_trace("clk-cpu done %lu\n", clk_get_rate(cpu->div));
+-
+-	return 0;
++	capstan_crumb(8, rate);		/* 8: done */
++out:
++	clk_disable_unprepare(cpu->pll);
++	clk_disable_unprepare(cpu->step);
++	return ret;
+ }
+ 
+ static const struct clk_ops clk_cpu_ops = {

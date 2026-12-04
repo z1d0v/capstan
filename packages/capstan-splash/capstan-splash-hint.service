@@ -1,0 +1,13 @@
+[Unit]
+Description=Copy the Capstan splash hint to AM2FAT for the next boot
+Documentation=file:///usr/share/capstan/splash/README
+# perf/boot-tier1: part of the session, after the player UI's first frame (it only prepares the next boot).
+After=capstan-player-ui.service
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/lib/capstan/capstan-splash-hint
+Nice=10
+
+[Install]
+WantedBy=capstan-session.target

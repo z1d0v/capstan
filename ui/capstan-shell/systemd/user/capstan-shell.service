@@ -1,0 +1,18 @@
+[Unit]
+Description=Capstan system shell (status bar, shade, OSD, lock)
+After=graphical-session.target capstan-player-ui.service
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.capstan.Shell
+ExecStart=/usr/bin/capstan-shell
+Restart=on-failure
+RestartSec=2
+# Needs WAYLAND_DISPLAY (and a session bus). Do not enable this on
+# default.target. The session hook (hyprland.lua /
+# capstan-session.target) imports the compositor environment and
+# starts this unit. capstan-player.lua does not start the shell.
+
+[Install]
+WantedBy=capstan-session.target

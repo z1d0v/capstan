@@ -1,0 +1,350 @@
+From 22dcf6cd98e1abd230618df8f2c9a6e0da1783ea Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 19:04:06 +0000
+Subject: [PATCH 34/60] kexec/bring-up fixes for bundle-618-7: SDMA takeover
+ after kexec, spi-imx DMA->PIO fallback, QCA BT_EN reset, SNVS Trusty alarm
+ off, DVFS step trace, icx1298 PMIC/BUCK2/SDMA3 DT
+
+---
+ .../boot/dts/freescale/imx8mp-icx1298.dts     | 27 ++++++++++++++++---
+ drivers/bluetooth/hci_qca.c                   | 10 +++++++
+ drivers/clk/imx/clk-cpu.c                     | 11 ++++++++
+ drivers/cpufreq/cpufreq-dt.c                  |  9 ++++++-
+ drivers/dma/imx-sdma.c                        | 18 ++++++++++++-
+ drivers/regulator/pca9450-regulator.c         | 14 +++++++++-
+ drivers/rtc/rtc-snvs.c                        | 22 +++++++++++++++
+ drivers/spi/spi-imx.c                         |  9 ++++++-
+ include/linux/capstan-trace.h                 | 17 ++++++++++++
+ 9 files changed, 129 insertions(+), 8 deletions(-)
+ create mode 100644 include/linux/capstan-trace.h
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 02c7e2201..10a821e2d 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -381,6 +381,16 @@ pmic: pmic@25 {
+ 		 * which wipes DRAM and with it ramcon/ramoops). U-Boot SPL programs RESET_CTRL again on every boot.
+ 		 */
+ 		nxp,wdog_b-warm-reset;
++		/*
++		 * bundle-618-7: the 6.18 driver rewrites PWRCTRL/RESET_CTRL timings at probe; pin them to
++		 * what 5.4 runs with (PWRCTRL 0x4c, RESET_CTRL debounce 50 ms) instead of driver defaults.
++		 */
++		npx,pmic-rst-b-debounce-ms = <50>;
++		nxp,pmic-on-req-on-debounce-us = <20000>;
++		nxp,pmic-on-req-off-debounce-us = <120>;
++		nxp,power-on-step-ms = <2>;
++		nxp,power-down-step-ms = <8>;
++		nxp,restart-ms = <250>;
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&pinctrl_pmic>;
+ 		interrupt-parent = <&gpio1>;
+@@ -398,13 +408,17 @@ buck1_reg: BUCK1 {
+ 
+ 			buck2_reg: BUCK2 {
+ 				regulator-name = "BUCK2";
+-				regulator-min-microvolt = <600000>;
+-				regulator-max-microvolt = <2187500>;
++				regulator-min-microvolt = <800000>;
++				regulator-max-microvolt = <1000000>;
+ 				regulator-boot-on;
+ 				regulator-always-on;
+ 				regulator-ramp-delay = <3125>;
+-				nxp,dvs-run-voltage = <950000>;
+-				nxp,dvs-standby-voltage = <850000>;
++				/*
++				 * bundle-618-7: no nxp,dvs-run/standby-voltage. Writing DVS0 = 0.95 V at
++				 * probe under-volts the A53 if 5.4 left it at 1.8 GHz (1.0 V); the OPP
++				 * table sets the voltage. The PMIC caps BUCK2 at 1.0 V (BUCK2OUT_LIMIT
++				 * 0x20 on 5.4), so does the constraint.
++				 */
+ 			};
+ 
+ 			buck4_reg: BUCK4 {
+@@ -962,6 +976,11 @@ &uart2 {
+ 	status = "okay";
+ };
+ 
++/* bundle-618-7: SDMA3 (0x30e00000) stays off as on 5.4 (unused by Linux there) */
++&sdma3 {
++	status = "disabled";
++};
++
+ &uart3 {
+ 	/* QCA9377 Bluetooth (H4/QCA over UART3, RTS/CTS) */
+ 	pinctrl-names = "default";
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index d37a51101..0c32faee3 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -2506,6 +2506,16 @@ static int qca_serdev_probe(struct serdev_device *serdev)
+ 
+ 		if (!qcadev->bt_en)
+ 			power_ctrl_enabled = false;
++		else
++			/*
++			 * Hold the chip in reset long enough to really restart it:
++			 * after a kexec the previous kernel left BT_EN high with the
++			 * controller running at its operating baud rate, and the
++			 * microseconds until qca_power_on() raised BT_EN again were
++			 * not a reset (version read -110). Sony's lf-5.4 rfkill uses
++			 * 100 ms for the same forced reset.
++			 */
++			msleep(100);
+ 
+ 		qcadev->susclk = devm_clk_get_optional_enabled_with_rate(
+ 					&serdev->dev, NULL, SUSCLK_RATE_32KHZ);
+diff --git a/drivers/clk/imx/clk-cpu.c b/drivers/clk/imx/clk-cpu.c
+index 43637cb61..9fb944893 100644
+--- a/drivers/clk/imx/clk-cpu.c
++++ b/drivers/clk/imx/clk-cpu.c
+@@ -6,9 +6,15 @@
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
+ #include <linux/export.h>
++#include <linux/moduleparam.h>
++#include <linux/capstan-trace.h>
+ #include <linux/slab.h>
+ #include "clk.h"
+ 
++bool capstan_cpufreq_trace;
++EXPORT_SYMBOL_GPL(capstan_cpufreq_trace);
++core_param(capstan_cpufreq_trace, capstan_cpufreq_trace, bool, 0644);
++
+ struct clk_cpu {
+ 	struct clk_hw	hw;
+ 	struct clk	*div;
+@@ -46,22 +52,27 @@ static int clk_cpu_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	struct clk_cpu *cpu = to_clk_cpu(hw);
+ 	int ret;
+ 
++	capstan_dvfs_trace("clk-cpu %lu: pll %lu step %lu, mux -> step\n", rate,
++			   clk_get_rate(cpu->pll), clk_get_rate(cpu->step));
+ 	/* switch to PLL bypass clock */
+ 	ret = clk_set_parent(cpu->mux, cpu->step);
+ 	if (ret)
+ 		return ret;
+ 
++	capstan_dvfs_trace("clk-cpu on step, pll -> %lu\n", rate);
+ 	/* reprogram PLL */
+ 	ret = clk_set_rate(cpu->pll, rate);
+ 	if (ret) {
+ 		clk_set_parent(cpu->mux, cpu->pll);
+ 		return ret;
+ 	}
++	capstan_dvfs_trace("clk-cpu pll %lu locked, mux -> pll\n", clk_get_rate(cpu->pll));
+ 	/* switch back to PLL clock */
+ 	clk_set_parent(cpu->mux, cpu->pll);
+ 
+ 	/* Ensure the divider is what we expect */
+ 	clk_set_rate(cpu->div, rate);
++	capstan_dvfs_trace("clk-cpu done %lu\n", clk_get_rate(cpu->div));
+ 
+ 	return 0;
+ }
+diff --git a/drivers/cpufreq/cpufreq-dt.c b/drivers/cpufreq/cpufreq-dt.c
+index 7d5079fd1..190f44172 100644
+--- a/drivers/cpufreq/cpufreq-dt.c
++++ b/drivers/cpufreq/cpufreq-dt.c
+@@ -21,6 +21,7 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/thermal.h>
++#include <linux/capstan-trace.h>
+ 
+ #include "cpufreq-dt.h"
+ 
+@@ -53,7 +54,13 @@ static int set_target(struct cpufreq_policy *policy, unsigned int index)
+ 	struct private_data *priv = policy->driver_data;
+ 	unsigned long freq = policy->freq_table[index].frequency;
+ 
+-	return dev_pm_opp_set_rate(priv->cpu_dev, freq * 1000);
++	int ret;
++
++	capstan_dvfs_trace("cpufreq-dt cpu%u %u -> %lu kHz\n", policy->cpu, policy->cur, freq);
++	ret = dev_pm_opp_set_rate(priv->cpu_dev, freq * 1000);
++	capstan_dvfs_trace("cpufreq-dt cpu%u now %lu kHz ret %d\n", policy->cpu,
++			   clk_get_rate(policy->clk) / 1000, ret);
++	return ret;
+ }
+ 
+ /*
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+index b189aab8d..a939a919a 100644
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -563,6 +563,8 @@ struct sdma_engine {
+ 	/* clock ratio for AHB:SDMA core. 1:1 is 1, 2:1 is 0*/
+ 	bool				clk_ratio;
+ 	bool                            fw_loaded;
++	/* set once this kernel has fully initialised the engine (kexec) */
++	bool				hw_inited;
+ 	struct gen_pool			*iram_pool;
+ 	u32				fw_fail;
+ 	u8				*fw_data;
+@@ -1697,7 +1699,7 @@ static int sdma_runtime_resume(struct device *dev)
+ 	/* Do nothing at HW level if audiomix which shared with audio driver
+ 	 * not off indeed.
+ 	 */
+-	if (readl_relaxed(sdma->regs + SDMA_H_C0PTR)) {
++	if (sdma->hw_inited && readl_relaxed(sdma->regs + SDMA_H_C0PTR)) {
+ 		if (sdma->iram_pool)
+ 			sdma->bd0 = gen_pool_dma_alloc(sdma->iram_pool,
+ 					sizeof(struct sdma_buffer_descriptor),
+@@ -1718,6 +1720,19 @@ static int sdma_runtime_resume(struct device *dev)
+ 		return ret;
+ 	}
+ 
++	/*
++	 * First init by this kernel: after a kexec the engine may still run
++	 * the previous kernel's channels with a C0PTR/CCB in memory that is
++	 * now ours, and its RAM script addresses were never added here. Stop
++	 * every channel and ack its interrupts before taking it over.
++	 */
++	if (!sdma->hw_inited && readl_relaxed(sdma->regs + SDMA_H_C0PTR)) {
++		dev_info(sdma->dev, "engine left running (kexec?): stopping it, full init\n");
++		writel_relaxed(~0U, sdma->regs + SDMA_H_STATSTOP);
++		writel_relaxed(~0U, sdma->regs + SDMA_H_INTR);
++		udelay(10);
++	}
++
+ 	/* Be sure SDMA has not started yet */
+ 	writel_relaxed(0, sdma->regs + SDMA_H_C0PTR);
+ 
+@@ -1754,6 +1769,7 @@ static int sdma_runtime_resume(struct device *dev)
+ 	else if (sdma_load_script(sdma))
+ 		dev_warn(sdma->dev, "failed to load script.\n");
+ 	sdma->is_on = true;
++	sdma->hw_inited = true;
+ 
+ 	return 0;
+ 
+diff --git a/drivers/regulator/pca9450-regulator.c b/drivers/regulator/pca9450-regulator.c
+index d82db111b..c23aaf906 100644
+--- a/drivers/regulator/pca9450-regulator.c
++++ b/drivers/regulator/pca9450-regulator.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/err.h>
++#include <linux/capstan-trace.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
+@@ -76,12 +77,23 @@ static const unsigned int pca9450_dvs_buck_ramp_table[] = {
+ 	25000, 12500, 6250, 3125
+ };
+ 
++static int pca9450_dvs_buck_set_voltage_sel(struct regulator_dev *rdev, unsigned int sel)
++{
++	int ret;
++
++	capstan_dvfs_trace("pca9450 %s sel 0x%02x (%d uV)\n", rdev->desc->name, sel,
++			   regulator_list_voltage_linear_range(rdev, sel));
++	ret = regulator_set_voltage_sel_regmap(rdev, sel);
++	capstan_dvfs_trace("pca9450 %s written ret %d\n", rdev->desc->name, ret);
++	return ret;
++}
++
+ static const struct regulator_ops pca9450_dvs_buck_regulator_ops = {
+ 	.enable = regulator_enable_regmap,
+ 	.disable = regulator_disable_regmap,
+ 	.is_enabled = regulator_is_enabled_regmap,
+ 	.list_voltage = regulator_list_voltage_linear_range,
+-	.set_voltage_sel = regulator_set_voltage_sel_regmap,
++	.set_voltage_sel = pca9450_dvs_buck_set_voltage_sel,
+ 	.get_voltage_sel = regulator_get_voltage_sel_regmap,
+ 	.set_voltage_time_sel = regulator_set_voltage_time_sel,
+ 	.set_ramp_delay	= regulator_set_ramp_delay_regmap,
+diff --git a/drivers/rtc/rtc-snvs.c b/drivers/rtc/rtc-snvs.c
+index b19f0a0b1..59fb131dc 100644
+--- a/drivers/rtc/rtc-snvs.c
++++ b/drivers/rtc/rtc-snvs.c
+@@ -297,6 +297,16 @@ static int snvs_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
+ 	return snvs_rtc_alarm_irq_enable(dev, alrm->enabled);
+ }
+ 
++/*
++ * Trusty mode: the SNVS alarm (and the UIE emulation built on it, which
++ * `hwclock -r` uses) goes through secure-world SMCs that the lf-5.4 kernel
++ * never exercised (rtc alarm IRQ count 0 on 5.4) and that froze userspace
++ * on the first 6.18 test right after `hwclock -r`. Off unless asked for.
++ */
++static bool trusty_alarm;
++module_param(trusty_alarm, bool, 0444);
++MODULE_PARM_DESC(trusty_alarm, "Trusty mode: offer the SNVS alarm/UIE (default off)");
++
+ static const struct rtc_class_ops snvs_rtc_ops = {
+ 	.read_time = snvs_rtc_read_time,
+ 	.set_time = snvs_rtc_set_time,
+@@ -416,6 +426,18 @@ static int snvs_rtc_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	if (data->trusty && !trusty_alarm) {
++		/* make sure no alarm/wake-up interrupt is armed, offer no alarm */
++		snvs_trusty_update_lpcr(SNVS_LPCR_LPWUI_EN, 0);	/* one bit per SMC, as lf-5.4 */
++		snvs_trusty_update_lpcr(SNVS_LPCR_LPTA_EN, 0);
++		clear_bit(RTC_FEATURE_ALARM, data->rtc->features);
++		clear_bit(RTC_FEATURE_UPDATE_INTERRUPT, data->rtc->features);
++		dev_info(&pdev->dev, "Trusty mode: alarm/UIE disabled (snvs_rtc.trusty_alarm=1 to enable)\n");
++		data->rtc->ops = &snvs_rtc_ops;
++		data->rtc->range_max = U32_MAX;
++		return devm_rtc_register_device(data->rtc);
++	}
++
+ 	device_init_wakeup(&pdev->dev, true);
+ 	ret = dev_pm_set_wake_irq(&pdev->dev, data->irq);
+ 	if (ret)
+diff --git a/drivers/spi/spi-imx.c b/drivers/spi/spi-imx.c
+index 186a6602f..262538f46 100644
+--- a/drivers/spi/spi-imx.c
++++ b/drivers/spi/spi-imx.c
+@@ -1591,6 +1591,7 @@ static int spi_imx_dma_transfer(struct spi_imx_data *spi_imx,
+ 				rx->sgl, rx->nents, DMA_DEV_TO_MEM,
+ 				DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+ 	if (!desc_rx) {
++		dev_err_ratelimited(spi_imx->dev, "RX DMA prep failed, falling back to PIO\n");
+ 		ret = -EINVAL;
+ 		goto dma_failure_no_start;
+ 	}
+@@ -1605,9 +1606,15 @@ static int spi_imx_dma_transfer(struct spi_imx_data *spi_imx,
+ 				tx->sgl, tx->nents, DMA_MEM_TO_DEV,
+ 				DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+ 	if (!desc_tx) {
++		/*
++		 * Nothing went on the wire yet (TX starts the transfer), so let
++		 * the SPI core redo it in PIO instead of failing the message.
++		 */
++		dev_err_ratelimited(spi_imx->dev, "TX DMA prep failed, falling back to PIO\n");
+ 		dmaengine_terminate_all(controller->dma_tx);
+ 		dmaengine_terminate_all(controller->dma_rx);
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto dma_failure_no_start;
+ 	}
+ 
+ 	desc_tx->callback = spi_imx_dma_tx_callback;
+diff --git a/include/linux/capstan-trace.h b/include/linux/capstan-trace.h
+new file mode 100644
+index 000000000..0369c65a2
+--- /dev/null
++++ b/include/linux/capstan-trace.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Capstan 6.18 bring-up: step trace of the CPU DVFS path (cpufreq-dt ->
++ * PCA9450 BUCK2 -> clk-cpu ARM PLL switch), printed at KERN_EMERG so the
++ * RAM console has every step up to a hang. Off by default; enable with
++ * capstan_cpufreq_trace=1 on the command line or at runtime in
++ * /sys/module/kernel/parameters/capstan_cpufreq_trace.
++ */
++#ifndef __LINUX_CAPSTAN_TRACE_H
++#define __LINUX_CAPSTAN_TRACE_H
++#include <linux/printk.h>
++extern bool capstan_cpufreq_trace;
++#define capstan_dvfs_trace(fmt, ...) do {				\
++	if (capstan_cpufreq_trace)					\
++		pr_emerg("dvfs: " fmt, ##__VA_ARGS__);			\
++} while (0)
++#endif

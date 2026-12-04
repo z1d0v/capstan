@@ -1,0 +1,23 @@
+[Unit]
+Description=Capstan clock: restore the time at boot, correct it on USB/Wi-Fi connect
+Documentation=file:///usr/share/doc/capstan-clock/README.md
+After=systemd-timesyncd.service systemd-networkd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/capstan-clock watch
+Restart=on-failure
+RestartSec=30
+Nice=10
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+MemoryHigh=24M
+Environment=PYTHONOPTIMIZE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+StateDirectory=capstan-clock
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

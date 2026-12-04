@@ -1,0 +1,63 @@
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Subject: [PATCH] power: bq25898_icx_charger: opt-in Direct DC mode (direct_dc sysfs)
+
+Adds a read/write sysfs attribute `direct_dc` (default 0 = off) on the Sony
+BQ25898 ICX charger device. While `direct_dc` is 1, CHG_CONFIG is masked
+(`chg_config_mask_new = 0`, using the exact same mechanism Sony uses for
+cold-temperature charge inhibit): VBUS continues powering the player through
+the charger's power path while battery charging stays off and the battery
+remains connected as backup.
+
+Designed for desktop / USB-DAC listening without holding the Li-ion cell at
+high float voltage. Default off preserves 100% stock charging behavior.
+---
+--- a/drivers/power/supply/bq25898_icx_charger.c
++++ b/drivers/power/supply/bq25898_icx_charger.c
+@@ -1229,12 +1229,17 @@
+ 	}
+ }
+ 
++/* Capstan: Direct DC mode. While enabled, charging is inhibited via CHG_CONFIG
++ * mask while VBUS continues powering VSYS; the battery stays connected as backup. */
++static bool capstan_direct_dc;
++
+ static void bq25898_charge_config_mask_work(struct bq25898_device *bq)
+ {	int	soft_cold_state;
+ 
+ 	soft_cold_state = bq->soft_cold_state;
+ 
+-	bq->chg_config_mask_new = 1;
++	bq->chg_config_mask_new = capstan_direct_dc ? 0 : 1;
+ 
+ 	switch (soft_cold_state) {
+ 	case SOFT_COLD_STATE_LOW:
+@@ -4928,6 +4933,25 @@
+ 	bq25898_care_mode_store
+ 	);
+ 
++static ssize_t direct_dc_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	return snprintf(buf, PAGE_SIZE, "%d\n", capstan_direct_dc ? 1 : 0);
++}
++static ssize_t direct_dc_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t size)
++{
++	struct bq25898_device *bq = dev_get_drvdata(dev);
++	long v;
++	if (kstrtol(buf, 0, &v))
++		return -EINVAL;
++	down(&(bq->sem_this));
++	capstan_direct_dc = (v != 0);
++	up(&(bq->sem_this));
++	set_bit(CHARGER_EVENT_CARE_MODE, &(bq->charger_event));
++	bq25898_charger_thread_wake(bq);
++	return size;
++}
++static DEVICE_ATTR(direct_dc, 0644, direct_dc_show, direct_dc_store);
++
+ static struct attribute *bq25898_attributes[] = {
+ 	&dev_attr_soft_warm_temp_high.attr,
+ 	&dev_attr_soft_cold_temp.attr,
+ 	&dev_attr_care_mode.attr,
++	&dev_attr_direct_dc.attr,
+ 	NULL,
+ };

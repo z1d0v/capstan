@@ -1,0 +1,11 @@
+#!/bin/sh
+# Copy this boot's journal + dmesg + audio/display state to the FAT partition, so a headless boot can be debugged
+# by putting the card in the Mac (volume AM2FAT, folder logs/).
+D=/mnt/am2fat/logs; mountpoint -q /mnt/am2fat || exit 0; mkdir -p $D
+T=$(date +%Y%m%d-%H%M%S)-b$(journalctl --list-boots -q 2>/dev/null | wc -l)
+{ uname -a; cat /proc/cmdline; echo; cat /proc/asound/cards; aplay -l; echo; ls -l /dev/dri /sys/class/udc;
+  ip -br addr; systemctl --failed --no-pager; } > $D/$T-state.txt 2>&1
+journalctl -b --no-pager -o short-monotonic > $D/$T-journal.txt 2>&1
+dmesg > $D/$T-dmesg.txt 2>&1
+ls -1t $D | tail -n +31 | while read f; do rm -f "$D/$f"; done
+sync

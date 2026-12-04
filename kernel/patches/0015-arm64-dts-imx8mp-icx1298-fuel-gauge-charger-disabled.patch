@@ -1,0 +1,272 @@
+From a3c25709e7f1d4df9dde2abde90a5ed131c56098 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:37:36 +0000
+Subject: [PATCH 15/60] arm64: dts: imx8mp-icx1298: fuel gauge, charger
+ (disabled), SNVS power key/RTC
+
+- i2c2 @375 kHz with only the LC709204 gauge (Sony's initializer and
+  intervals); the Type-C chips on that bus stay without nodes
+- i2c4: Sony's BQ25898 node with all charge profiles, status disabled,
+  extcon links left as a comment until the Type-C port
+- SNVS enabled again: power key (power-off-time-sec 0 = 5.4
+  btn-press-disable) and RTC, with a trusty node that selects the
+  Trusty SMC register access
+---
+ .../boot/dts/freescale/imx8mp-icx1298.dts     | 227 ++++++++++++++++--
+ 1 file changed, 213 insertions(+), 14 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 9b41695b8..23a7f8681 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -408,12 +408,45 @@ ldo5_reg: LDO5 {
+ };
+ 
+ &i2c2 {
++	/* I2C clock is limited to 375kHz for imx8m-plus errata */
++	clock-frequency = <375000>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_i2c2>;
++	status = "okay";
++
+ 	/*
+-	 * USB-C (FUSB307 TCPC @0x50 per Sony, FUSB251 protector), LC709204
+-	 * fuel gauge: no mainline drivers. Bus left off in phase 1 so nothing
+-	 * touches the Type-C/charging path; 5.4's settings stay latched.
++	 * Only the fuel gauge is described. FUSB307 TCPC, FUSB251 protector
++	 * and the CBTU02043 mux on this bus stay untouched (no nodes) until
++	 * the Type-C port; 5.4's settings stay latched.
++	 * lc709204_icx runs read_only=1 by default (no writes to the gauge).
+ 	 */
+-	status = "disabled";
++	gauge: fuel-gauge@b {
++		compatible = "shes,lc709204";
++		reg = <0x0b>;
++		/* IRQ: GPIO3_IO1, falling edge (no pinctrl, as in Sony's DT) */
++		interrupt-parent = <&gpio3>;
++		interrupts = <1 IRQ_TYPE_EDGE_FALLING>;
++		initializer = <
++			0x0B 0x2125 /* APA */
++			0x12 0x0003 /* Change Of The Parameter */
++			0x1C 0x000E /* Termination current rate (0.14C) */
++			0x1E 0x000A /* ITE Offset (1.0%) */
++			0x06 0x0D6B /* TSENSE Thermistor B (3435K) */
++			0x0C 0x001E /* APT */
++			0x16 0x0001 /* Status Bit (Controls TSENSE thermistor=1) */
++			0x07 0xAA55 /* Initial RSOC */
++			0x13 0x0001 /* Alarm Low RSOC (1%) */
++			0x14 0x0D16 /* Alarm Low Cell Voltage (3.350V) */
++			0x0A 0x0000 /* Current Direction (Auto mode */
++			0x15 0x0001 /* IC Power Mode (Operational mode) */
++		>;
++		adjust_interval = <60>; /* sec */
++		shutdown_voltage = <3350000>; /* uV */
++		startup_guard_time = <90>; /* sec */
++		startup_guard_voltage = <3200000>; /* uV */
++		status_interval = <1800>; /* sec */
++		full_battery_capacity = <3000000>; /* uAh */
++	};
+ };
+ 
+ &i2c3 {
+@@ -492,10 +525,164 @@ led@0 {
+ 	};
+ 
+ 	/*
+-	 * Not described (no mainline driver): BMA422 accelerometer @0x19
+-	 * (Bosch bma4xy), BQ25898 charger @0x6b (bq25890_charger lacks the
+-	 * 25898 id; must not be probed with defaults - phase 3, read-only first).
++	 * Not described: BMA422 accelerometer @0x19 (Bosch bma4xy).
++	 * BQ25898 charger @0x6b: Sony's node as on 5.4 (PVT2 boards use the
++	 * dmp1 values), driver ported, status disabled until the Type-C
++	 * extcon sources exist and the probe-time writes are reviewed.
+ 	 */
++
++	charger1: charger@6b {
++		/* Charger/Boost controller. */
++		reg = <0x6b>;
++		compatible = "ti,bq25898-icx";
++		pinctrl-0 = <&pinctrl_charger1>;
++		/* IRQ: GPIO3_IO0, Fall edge sense. */
++		interrupt-parent = <&gpio3>;
++		interrupts = <0 IRQ_TYPE_EDGE_FALLING>;	/* IO0, EDGE_FALLING */
++		/* otg-en-gpios = <&gpio4 19 GPIO_ACTIVE_HIGH>; */
++		/* Link from extcon sources USB AC detector,
++		 *	Type-C detector, and USB PHY (USB state).
++		 */
++		/*
++		 * 5.4: extcon = <&usb3_phy0>, <&fusb307>, <&usbphynop1>;
++		 * (USB3 PHY extcon, FUSB307 Type-C, Sony nop PHY). None of them
++		 * exists on 6.18 yet; restore it together with the Type-C port.
++		 */
++		ti,charge-current = <(1984 * 1000)>;
++		ti,charge-current-warm = <(1377 * 1000)>;
++		ti,precharge-current = <(256 * 1000)>;
++		ti,battery-regulation-voltage = <4320000>; /* 4.320V */
++		ti,battery-regulation-voltage-care = <4208000>; /* 4.208V */
++		ti,battery-regulation-voltage-warm = <4176000>; /* 4.176V */
++		ti,jeita-high-temp-voltage = <0>; /* 0mV */
++		ti,boost-max-current = <(1000 * 1000)>;
++		ti,fast-charge-timer = <12>;
++		/* driver ported (bq25898_icx_charger), kept off: see STUBBED.md */
++		status = "disabled";
++		svs,dead-battery = <3500000>; /* 3.5V */
++		svs,dead-battery-time = <3600000>; /* 3600s */
++		svs,dead-battery-prepare = <3400000>; /* 3.4V */
++		svs,soft-warm-temp-low = <440>;
++		svs,soft-warm-temp-high = <450>;
++		svs,irq-wake;
++
++		svs,charge {
++			/* @note chg-config
++			 * Don't power off when CHG_CONFIG==0.
++			 * If you power off with CHG_CONFIG==0 and dead
++			 * battery condition. BQ25898 doesn't charge
++			 * battery until battery completely discharged.
++			 * Very low voltage on Vbat can retain BQ25898
++			 * register states and states may prevent charging
++			 * battery.
++			 */
++			none {
++				en-hiz =	<0>;
++				iinlim =	<(500 * 1000)>;
++				chg-config =	<1>;
++			};
++			sdp {
++				en-hiz =	<0>;
++				iinlim =	<(100 * 1000)>;
++				chg-config =	<1>;
++			};
++			suspend-pc {
++				en-hiz =	<0>;
++				iinlim =	<(100 * 1000)>;
++				chg-config =	<1>;
++			};
++			unconfig {
++				en-hiz =	<0>;
++				iinlim =	<(100 * 1000)>;
++				chg-config =	<1>;
++			};
++			config {
++				en-hiz =	<0>;
++				iinlim =	<(500 * 1000)>;
++				chg-config =	<1>;
++			};
++			config-900 {
++				en-hiz =	<0>;
++				iinlim =	<(900 * 1000)>;
++				chg-config =	<1>;
++			};
++			dead-battery {
++				en-hiz =	<0>;
++				iinlim =	<(500 * 1000)>;
++				chg-config =	<1>;
++			};
++			cdp {
++				en-hiz =	<0>;
++				iinlim =	<(1500 * 1000)>;
++				chg-config =	<1>;
++			};
++			dcp {
++				en-hiz =	<0>;
++				iinlim =	<(1500 * 1000)>;
++				chg-config =	<1>;
++			};
++			typec-100 {
++				en-hiz =	<0>;
++				iinlim =	<(100 * 1000)>;
++				chg-config =	<1>;
++			};
++			typec-500 {
++				en-hiz =	<0>;
++				iinlim =	<(500 * 1000)>;
++				chg-config =	<1>;
++			};
++			typec-1500 {
++				en-hiz =	<0>;
++				iinlim =	<(1500 * 1000)>;
++				chg-config =	<1>;
++			};
++			typec-3000 {
++				en-hiz =	<0>;
++				iinlim =	<(2600 * 1000)>;
++				chg-config =	<1>;
++			};
++			typec-suspend {
++				en-hiz =	<0>;
++				iinlim =	<(100 * 1000)>;
++				chg-config =	<1>;
++			};
++			usb-misc {
++				en-hiz =	<0>;
++				iinlim =	<(500 * 1000)>;
++				chg-config =	<1>;
++			};
++			usb-apple {
++				en-hiz =	<0>;
++				iinlim =	<(500 * 1000)>;
++				chg-config =	<1>;
++			};
++			full-suspend {
++				en-hiz =	<0>;
++				iinlim =	<(100 * 1000)>;
++				chg-config =	<1>;
++			};
++			chrg-fault {
++				en-hiz =	<0>;
++				iinlim =	<(~0U)>; /* keep */
++				chg-config =	<1>;
++			};
++			bat-fault {
++				en-hiz =	<0>;
++				iinlim =	<(~0U)>; /* keep */
++				chg-config =	<1>;
++			};
++			no-power {
++				en-hiz =	<0>;
++				iinlim =	<(100 * 1000)>;
++				chg-config =	<1>;
++			};
++			no-power-low {
++				en-hiz =	<0>;
++				iinlim =	<(500 * 1000)>;
++				chg-config =	<1>;
++			};
++		};
++	};
+ };
+ 
+ /* LIF-MD6000 configuration port: loads dsd_rme_fw.bit (SPI burst, needs SDMA RAM scripts) */
+@@ -588,13 +775,25 @@ &gpu2d {
+ 	status = "okay";
+ };
+ 
+-&snvs {
+-	/*
+-	 * Sony routes SNVS (power key, RTC) through Trusty SMCs on 5.4. Whether
+-	 * the normal world may touch SNVS MMIO is unknown, so the whole block is
+-	 * off until it is probed (phase 2). Power key = no input in phase 1.
+-	 */
+-	status = "disabled";
++/*
++ * SNVS power key + RTC. Sony's firmware runs Trusty in the secure world and
++ * its 5.4 drivers reach SNVS through Trusty SMC fast calls (entity 53:
++ * PROBE / REGS_OP / LPCR_OP) instead of MMIO. 6.18 has no Trusty driver;
++ * snvs_pwrkey and rtc-snvs issue the same SMCs directly when an available
++ * "android,trusty-smc-v1" node exists and SMC_SNVS_PROBE answers (lf-5.4
++ * rule; otherwise they fall back to MMIO like 5.4 did). This node only
++ * selects that mode; nothing binds to it on 6.18.
++ */
++/ {
++	trusty {
++		compatible = "android,trusty-smc-v1";
++	};
++};
++
++&snvs_pwrkey {
++	/* 5.4 "btn-press-disable": LPCR BPT = 3 (no long-press power-off), MMIO as on 5.4 */
++	power-off-time-sec = <0>;
++	status = "okay";
+ };
+ 
+ &uart2 {

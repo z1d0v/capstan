@@ -1,0 +1,64 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# 0.5.0-9 (review/emmc-root-readiness): 0.5.0-8 plus 60-capstan-no-emmc-units.rules lets the eMMC `userdata`
+#          partition through for an optional internal eMMC root.
+# 0.5.0-8 (perf/boot-tier1): capstan-display v4 switches DRM fbdev emulation off (6.18) and then loads the display
+#          chain and etnaviv itself, after systemd-tmpfiles-setup-dev-early: the panel lights without waiting for udev
+#          coldplug and without the fbcon takeover that made 0.5.0-6 slower. modules-load unchanged.
+# 0.5.0-7: same files as 0.5.0-5. 0.5.0-6 (a test build, never released) loaded the 6.18 display modules (samsung-dsim,
+#          imx-lcdif, pwm-bl) from systemd-modules-load and capstan-display: the panel lit ~3 s sooner, but the early DRM
+#          bind and fbcon takeover held up sysinit ~1.2 s and the first UI came 0.5-0.8 s later (3 boots on the player).
+# 0.5.0-5 (integ/features-20261129): 0.5.0-2 (SD read-ahead, on the player) plus hold/usb-dac-bridge (1.1 test build;
+#          there 0.5.0-2..4, notes below). arch is aarch64 now (capstan-uac2-bridge is C).
+# 0.5.0-2 (test/sh23-sd-readahead, SH-23 item 6): 61-capstan-sd-readahead.rules, microSD read_ahead_kb 512 (was 128;
+#          measured 29 Nov: 1024 is no faster than 512).
+# 0.5.0-4: capstan-uac2-bridge applies capstan-audio-route before opening the DAC (honours route, mute and
+# safe-start; never opens above the stored user volume). MPD pause is fail-safe: if contacted but not confirmed
+# paused or stopped, the DAC is not opened.
+# 0.5.0-3: capstan-usb-mode starts capstan-uac2-bridge on uac2/uac2-dsp and stops it before unbinding on revert.
+# 0.5.0-2: capstan-uac2-bridge: low-latency C ALSA bridge from USB UAC2 gadget capture to hw:imxaudiocxd3778,0 (or capstan-dsp).
+# 0.7.0-2: USB product string updated to "Capstan Audio Player".
+# 0.5.0-1 (Capstan 0.5.0; was going to be 0.1.0-3): USB gadget product name and capstan-usb-mode (on demand, auto-revert):
+# adds USB audio input (UAC2, every string "Capstan"; the macOS name needs the f_uac2 alt-name kernel patch) and/or MTP
+# (umtprd, not packaged here; config from /usr/share/capstan/umtprd.conf.in for CAPSTAN_USER's ~/Music/Library).
+# 0.1.0-2: USB gadget manufacturer string "Capstan" (was a leftover scaffold name).
+# 0.7.0-1 (Capstan 0.7.0): release version, was 0.5.0-9; same files as 0.5.0-9.
+pkgname=capstan-platform
+pkgver=0.7.0
+pkgrel=2
+pkgdesc="Capstan platform plumbing: panel bind (capstan-display), USB-C gadget network (capstan-usb-gadget), on-demand USB audio/MTP (capstan-usb-mode + capstan-uac2-bridge), no units for the internal eMMC"
+arch=('aarch64')
+license=('MIT')
+depends=('glibc' 'alsa-lib' 'systemd' 'kmod' 'iproute2' 'capstan-base')
+makedepends=('gcc')
+optdepends=('umtprd: MTP for capstan-usb-mode apply mtp'
+            'capstan-audio: capstan-audio-route, used by capstan-uac2-bridge before opening the DAC'
+            'capstan-dsp: DSP chain for capstan-uac2-bridge --dsp')
+source=('capstan-display' 'capstan-display.service' 'capstan-display.modules-load'
+        'capstan-usb-gadget' 'capstan-usb-gadget.service' 'capstan-usb-mode' 'capstan-uac2-bridge.c'
+        'umtprd.conf.in' '60-capstan-no-emmc-units.rules' '61-capstan-sd-readahead.rules' 'LICENSE')
+sha256sums=('ee5a6d353f363a3d2c74a480515d168737752eed5d684e1e304c9c0a03b404be'
+            'a4cb728c07075309131d0f7fb23fa1512035d9ff4aa457470c8d242355bd88b4'
+            '97ca50301247117ba38dc20f36e738a854e91d419e3ac3efdc71ba248cd43e40'
+            '79bee1a82fae442fea5e7a04126ad476af60cdbd7b7c304fa311371bc09bfa46'
+            'ead227b3537b3a96525db44c0ef355d1390a5a2eb94b5a23185fb83c31120e52'
+            '0a8f7d6da9997ed68981d996098d3dacb1b13344ab25a8a3e47df304c571c9db'
+            '4852faf0004a9c2645f1d17701d24782a19168b3e472b7cd9ae2da1ee4f68994'
+            '8db9132d8071a4017ae102f5b50702d1a28bb73620f7c3ae3141623bcdff3062'
+            'a593b69340cd7c01f40c2a5c5eeb26e7479a2f7f318579d9ce93c4d991d16b0a'
+            'fa07f231db3e81abdc0772908054056b386a5f4dce9a66d8d82b05def77fa11e'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+build() {
+  gcc $CFLAGS -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffp-contract=off $LDFLAGS \
+    -o capstan-uac2-bridge capstan-uac2-bridge.c -lasound
+}
+
+package() {
+  install -Dm755 capstan-display capstan-usb-gadget capstan-usb-mode capstan-uac2-bridge -t "$pkgdir/usr/bin/"
+  install -Dm644 umtprd.conf.in -t "$pkgdir/usr/share/capstan/"
+  install -Dm644 capstan-display.service capstan-usb-gadget.service -t "$pkgdir/usr/lib/systemd/system/"
+  install -Dm644 capstan-display.modules-load "$pkgdir/usr/lib/modules-load.d/capstan-display.conf"
+  install -Dm644 60-capstan-no-emmc-units.rules 61-capstan-sd-readahead.rules -t "$pkgdir/usr/lib/udev/rules.d/"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

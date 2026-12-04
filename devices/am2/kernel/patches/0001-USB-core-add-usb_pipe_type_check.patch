@@ -1,0 +1,56 @@
+From: Capstan <capstan@localhost>
+Subject: [PATCH 1/3] USB: core: add usb_pipe_type_check()
+
+Backport of the usb_pipe_type_check() helper as it is in linux-5.4.302
+(upstream "USB: move snd_usb_pipe_sanity_check into the USB core"),
+needed by the 5.4.234..5.4.302 sound/usb fixes in patch 2.
+
+Only the new exported helper is added; usb_urb_ep_type_check() and
+usb_submit_urb() are left exactly as in Sony's 5.4.233 tree, so no
+existing symbol or structure changes (modversions CRCs are unchanged).
+
+SPDX-License-Identifier: GPL-2.0
+---
+diff -ru a/drivers/usb/core/urb.c b/drivers/usb/core/urb.c
+--- a/drivers/usb/core/urb.c
++++ b/drivers/usb/core/urb.c
+@@ -192,6 +192,28 @@
+ };
+ 
+ /**
++ * usb_pipe_type_check - sanity check of a specific pipe for a usb device
++ * @dev: struct usb_device to be checked
++ * @pipe: pipe to check
++ *
++ * This performs a light-weight sanity check for the endpoint in the
++ * given usb device.  It returns 0 if the pipe is valid for the specific usb
++ * device, otherwise a negative error code.
++ */
++int usb_pipe_type_check(struct usb_device *dev, unsigned int pipe)
++{
++	const struct usb_host_endpoint *ep;
++
++	ep = usb_pipe_endpoint(dev, pipe);
++	if (!ep)
++		return -EINVAL;
++	if (usb_pipetype(pipe) != pipetypes[usb_endpoint_type(&ep->desc)])
++		return -EINVAL;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(usb_pipe_type_check);
++
++/**
+  * usb_urb_ep_type_check - sanity check of endpoint in the given urb
+  * @urb: urb to be checked
+  *
+diff -ru a/include/linux/usb.h b/include/linux/usb.h
+--- a/include/linux/usb.h
++++ b/include/linux/usb.h
+@@ -1786,6 +1786,7 @@
+ 	return (urb->transfer_flags & URB_DIR_MASK) == URB_DIR_OUT;
+ }
+ 
++int usb_pipe_type_check(struct usb_device *dev, unsigned int pipe);
+ int usb_urb_ep_type_check(const struct urb *urb);
+ 
+ void *usb_alloc_coherent(struct usb_device *dev, size_t size,

@@ -1,0 +1,22 @@
+# Test fixture: a theme that ships three wallpapers ([wallpaper] options,
+# 0.8.0) on top of the modern default. Fixture only: never shipped. The
+# wallpapers are original CC0 drawings (backgrounds/*.png, made by
+# tests/fixtures/themes/wallpaper-trio/make_wallpapers.py).
+[theme]
+id = "wallpaper-trio"
+name = "Wallpaper trio"
+description = "Test fixture for the per-theme wallpaper picker."
+author = "Capstan (test fixture)"
+version = "1"
+license = "CC0"
+inherits = "modern"
+
+[wallpaper]
+default = "dusk"
+file = "backgrounds/dusk"          # what tools without options support use
+mode = "fill"
+options = [
+  { id = "dawn", name = "Dawn", file = "backgrounds/dawn" },
+  { id = "dusk", name = "Dusk", file = "backgrounds/dusk" },
+  { id = "night", name = "Night", file = "backgrounds/night" },
+]

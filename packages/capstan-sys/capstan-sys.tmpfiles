@@ -1,0 +1,4 @@
+# capstan-sys: generic playback hook (see the capstan-sys header). Any player that plays without MPD keeps one
+# entry here (file named after the player, first line = its PID) while it plays; capstan-sys then holds off
+# auto-suspend. Group "capstan" = the session user; sticky, so a player can only remove its own entry.
+d /run/capstan/playback.d 1770 root capstan -

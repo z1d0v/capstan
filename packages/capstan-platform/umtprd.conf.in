@@ -1,0 +1,15 @@
+# Capstan MTP (capstan-usb-mode apply mtp): the music library only. capstan-usb-mode fills in @MUSIC@, @UID@ and
+# @GID@ for CAPSTAN_USER (/etc/capstan/user.conf) and writes the result to /run/capstan-usb-mode/umtprd.conf.
+loop_on_disconnect 1
+storage "@MUSIC@" "Music" "rw,uid=@UID@,gid=@GID@"
+manufacturer "Capstan"
+product "Capstan Audio Player"
+serial "capstan-mtp"
+firmware_version "0.1"
+interface "MTP"
+usb_functionfs_mode 0x1
+usb_dev_path   "/dev/ffs-mtp/ep0"
+usb_epin_path  "/dev/ffs-mtp/ep1"
+usb_epout_path "/dev/ffs-mtp/ep2"
+usb_epint_path "/dev/ffs-mtp/ep3"
+usb_max_packet_size 0x200

@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: MIT
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to v<VERSION>)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark release as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  lint:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/lint.yml
+
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+
+  packages:
+    needs: [lint, test]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/packages.yml
+
+  publish:
+    needs: [lint, test, packages]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and verify release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          version=$(tr -d '[:space:]' < VERSION)
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="v${version}"
+          fi
+          if [ "${tag}" != "v${version}" ]; then
+            echo "error: tag '${tag}' does not match VERSION ('${version}')" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download built aarch64 package repository
+        uses: actions/download-artifact@v4
+        with:
+          name: capstan-repo-aarch64
+          path: dist
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum capstan-repo-aarch64.tar > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY' > dist/NOTES.md
+          import os, re
+          from pathlib import Path
+
+          ver = os.environ["VERSION"]
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(
+              rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              text,
+              flags=re.M | re.S,
+          )
+          if m:
+              print(m.group(1).strip())
+          else:
+              print(f"Capstan {ver} release.")
+          print()
+          print("### Release Assets")
+          print("- `capstan-repo-aarch64.tar` — all 44 prebuilt `aarch64` Arch Linux ARM packages and pacman repository database (zero proprietary vendor blobs).")
+          print("- `SHA256SUMS` — SHA-256 checksum for verifying the archive.")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/capstan-repo-aarch64.tar dist/SHA256SUMS --clobber
+          else
+            args=(
+              "${TAG}"
+              dist/capstan-repo-aarch64.tar
+              dist/SHA256SUMS
+              --title "Capstan ${VERSION}"
+              --notes-file dist/NOTES.md
+              --target "${GITHUB_SHA}"
+            )
+            if [ "${PRERELEASE}" = "true" ]; then
+              args+=(--prerelease)
+            else
+              args+=(--latest)
+            fi
+            gh release create "${args[@]}"
+          fi

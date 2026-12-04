@@ -1,0 +1,143 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# capstan-usb-mode: add USB audio input (UAC2, the Walkman as a USB DAC for the host) and/or MTP (FunctionFS +
+# umtprd) to the running Capstan gadget WITHOUT touching ncm.usb0 / acm.GS0, with a deterministic auto-revert.
+# On demand only: nothing runs it at boot, and a reboot is back to the capstan-usb-gadget config (ncm+acm).
+#   capstan-usb-mode apply [uac2|uac2-dsp] [mtp] -> schedules a revert in ${REVERT_S:-120}s, then rebinds with the extras
+#   capstan-usb-mode confirm             -> cancels the pending revert (keep the extra functions)
+#   capstan-usb-mode revert              -> back to exactly ncm.usb0 + acm.GS0
+#   capstan-usb-mode status
+# Transient systemd units, so an ssh drop during the rebind can't kill it. State lives in /run (RAM).
+# When uac2 or uac2-dsp is applied, starts capstan-uac2-bridge (transient unit capstan-usb-mode-uac2-bridge)
+# to route UAC2 capture PCM to hw:imxaudiocxd3778,0 (or through capstan-dsp for uac2-dsp), and stops it before
+# unbinding on revert. Set CAPSTAN_UAC2_BRIDGE_ENABLED=0 to skip starting the bridge.
+# Host-visible names: product "Capstan Audio Player" (capstan-usb-gadget), UAC2 strings "Capstan" (uac2_names below).
+# macOS names a UAC2 sink after the streaming interface's alt 0 string; the kernel hard-codes it as
+# "Playback Inactive" unless it has the c_alt0_name attribute (Capstan kernel patch "f_uac2: make the streaming
+# interface alt setting names configurable"). Attributes the running kernel lacks are skipped.
+set -u
+SELF=$(readlink -f "$0")
+G=${CAPSTAN_GADGET_DIR:-/sys/kernel/config/usb_gadget/capstan}; C=$G/configs/c.1
+LOG=${CAPSTAN_USB_MODE_LOG:-/run/capstan-usb-mode.log}
+UMTPRD=${UMTPRD:-/usr/bin/umtprd}; UMTPRD_TEMPLATE=${UMTPRD_TEMPLATE:-/usr/share/capstan/umtprd.conf.in}
+UMTPRD_CONF=${UMTPRD_CONF:-/run/capstan-usb-mode/umtprd.conf}
+UAC2_BRIDGE=${CAPSTAN_UAC2_BRIDGE:-/usr/bin/capstan-uac2-bridge}
+UAC2_STATUS=${CAPSTAN_UAC2_STATUS:-/run/capstan/usb-dac.json}
+log() { echo "$(date '+%T') $*" >> "$LOG"; logger -t capstan-usb-mode "$*" 2>/dev/null || true; }
+udc() { ls /sys/class/udc | head -1; }
+unbind() { [ -n "$(cat $G/UDC 2>/dev/null)" ] && echo "" > $G/UDC; sleep 0.3; }
+bind() { i=0; while [ $i -lt 10 ]; do echo "$(udc)" > $G/UDC 2>>"$LOG" && return 0; i=$((i+1)); sleep 0.5; done; return 1; }
+# set ATTR VALUE in the function dir $U, only when the kernel has that attribute
+put() { [ -e "$U/$1" ] && echo "$2" > "$U/$1" 2>>"$LOG"; return 0; }
+
+bridge_stop() {
+  systemctl stop capstan-usb-mode-uac2-bridge 2>/dev/null || true
+}
+
+bridge_start() { # $1 = uac2 or uac2-dsp
+  [ "${CAPSTAN_UAC2_BRIDGE_ENABLED:-1}" = 0 ] && return 0
+  [ -x "$UAC2_BRIDGE" ] || { log "uac2-bridge: $UAC2_BRIDGE not installed"; return 0; }
+  bridge_stop
+  if [ "$1" = uac2-dsp ]; then
+    systemd-run --quiet --unit=capstan-usb-mode-uac2-bridge "$UAC2_BRIDGE" --dsp --status "$UAC2_STATUS"
+    log "uac2-bridge started (dsp)"
+  else
+    systemd-run --quiet --unit=capstan-usb-mode-uac2-bridge "$UAC2_BRIDGE" --status "$UAC2_STATUS"
+    log "uac2-bridge started (bitperfect)"
+  fi
+}
+
+uac2_names() {   # U = the uac2 function dir. Capture-only: the host plays into the Walkman (USB OUT -> ALSA capture).
+  put function_name   "Capstan"          # IAD iFunction (Linux/Windows hosts)
+  put if_ctrl_name    "Capstan"          # AudioControl interface
+  put clksrc_in_name  "Capstan Clock"
+  put clksrc_out_name "Capstan Clock"
+  put c_it_name       "Capstan"          # USB streaming input terminal
+  put c_it_ch_name    "Capstan"
+  put c_ot_name       "Capstan Audio Player"  # output terminal (ALSA capture side)
+  put c_fu_vol_name   "Capstan Volume"
+  put c_alt0_name     "Capstan"          # macOS device name (needs the kernel patch)
+  put c_alt1_name     "Capstan"
+  put p_alt0_name     "Capstan Capture"  # unused while p_chmask is 0
+  put p_alt1_name     "Capstan Capture"
+}
+
+mtp_conf() {     # umtprd.conf for CAPSTAN_USER's ~/Music/Library (the MPD music_directory) from the template
+  [ -n "${CAPSTAN_USER:-}" ] || CAPSTAN_USER=$(sed -n 's/^CAPSTAN_USER=//p' /etc/capstan/user.conf 2>/dev/null)
+  home=$(getent passwd "${CAPSTAN_USER:-}" | cut -d: -f6); uid=$(id -u "${CAPSTAN_USER:-}" 2>/dev/null); gid=$(id -g "${CAPSTAN_USER:-}" 2>/dev/null)
+  [ -n "$home" ] && [ -n "$uid" ] || { log "mtp: no CAPSTAN_USER"; return 1; }
+  mkdir -p "$(dirname "$UMTPRD_CONF")"
+  sed -e "s|@MUSIC@|$home/Music/Library|" -e "s|@UID@|$uid|" -e "s|@GID@|$gid|" "$UMTPRD_TEMPLATE" > "$UMTPRD_CONF"
+}
+
+uac2_setup() {   # U = the uac2 function dir
+  echo 0 > $U/p_chmask                               # no device->host stream
+  echo 3 > $U/c_chmask; echo 4 > $U/c_ssize          # host->device stereo, 32-bit slots
+  echo adaptive > $U/c_sync                          # no feedback IN endpoint (dwc3 runs out of IN eps with ncm+acm+mtp)
+  echo 44100,48000,88200,96000,176400,192000 > $U/c_srate 2>>"$LOG" || echo 48000 > $U/c_srate
+  uac2_names
+}
+
+case "${1:-status}" in
+apply)
+  shift
+  [ -d $C/ncm.usb0 ] || { log "no base gadget"; exit 1; }
+  uac2_mode=
+  for f in "$@"; do case $f in
+    uac2|uac2-dsp) uac2_mode=$f ;;
+    mtp) [ -x "$UMTPRD" ] || { echo "capstan-usb-mode: $UMTPRD not installed" >&2; exit 1; } ;;
+    *) echo "capstan-usb-mode: unknown function '$f' (uac2, uac2-dsp, mtp)" >&2; exit 2 ;;
+  esac; done
+  cat "/sys/class/udc/$(udc)/state" > /run/capstan-usb-mode.prestate
+  systemctl stop capstan-usb-mode-revert.timer 2>/dev/null
+  systemd-run --quiet --unit=capstan-usb-mode-revert --on-active=${REVERT_S:-120} "$SELF" revert
+  log "apply $* (revert in ${REVERT_S:-120}s; pre-state $(cat /run/capstan-usb-mode.prestate))"
+  bridge_stop
+  unbind
+  for f in "$@"; do case $f in
+    mtp)
+      mtp_conf || continue
+      mkdir -p $G/functions/ffs.mtp /dev/ffs-mtp
+      mountpoint -q /dev/ffs-mtp || mount -t functionfs mtp /dev/ffs-mtp
+      systemd-run --quiet --unit=capstan-usb-mode-umtprd "$UMTPRD" -conf "$UMTPRD_CONF"
+      i=0; while [ ! -e /dev/ffs-mtp/ep1 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+      [ -e /dev/ffs-mtp/ep1 ] && log "umtprd ready" || log "umtprd did not write descriptors"
+      [ -e $C/ffs.mtp ] || ln -s $G/functions/ffs.mtp $C/ ;;
+    uac2|uac2-dsp)
+      U=$G/functions/uac2.usb0; mkdir -p $U
+      uac2_setup
+      [ -e $C/uac2.usb0 ] || ln -s $U $C/ ;;
+  esac; done
+  if bind; then
+    log "bound $(cat $G/UDC); functions: $(ls $C | tr '\n' ' ')"
+    [ -n "$uac2_mode" ] && bridge_start "$uac2_mode"
+  else
+    log "bind FAILED: reverting now"; systemctl stop capstan-usb-mode-revert.timer; exec "$SELF" revert
+  fi
+  ;;
+confirm) systemctl stop capstan-usb-mode-revert.timer capstan-usb-mode-revert.service 2>/dev/null; log "confirmed (revert cancelled)";;
+revert)
+  log "revert start"
+  bridge_stop
+  unbind
+  for l in ffs.mtp uac2.usb0; do [ -L $C/$l ] && rm $C/$l; done
+  systemctl stop capstan-usb-mode-umtprd 2>/dev/null
+  mountpoint -q /dev/ffs-mtp && umount /dev/ffs-mtp; rmdir /dev/ffs-mtp 2>/dev/null
+  for f in ffs.mtp uac2.usb0; do [ -d $G/functions/$f ] && rmdir $G/functions/$f; done
+  bind && log "reverted: $(ls $C | tr '\n' ' ') on $(cat $G/UDC)" || log "revert bind FAILED"
+  # last resort: the link was up before apply and is not back in 60 s -> clean reboot
+  if [ "$(cat /run/capstan-usb-mode.prestate 2>/dev/null)" = configured ]; then
+    i=0; while [ $i -lt 60 ]; do [ "$(cat "/sys/class/udc/$(udc)/state")" = configured ] && { log "link configured again"; exit 0; }; sleep 1; i=$((i+1)); done
+    log "link not configured 60 s after revert: rebooting"; systemctl reboot
+  fi ;;
+status)
+  echo "UDC=$(cat $G/UDC) state=$(cat "/sys/class/udc/$(udc)/state")"; ls $C
+  echo "bridge=$(systemctl is-active capstan-usb-mode-uac2-bridge 2>/dev/null || echo inactive)"
+  [ -r "$UAC2_STATUS" ] && cat "$UAC2_STATUS"
+  systemctl list-timers --no-pager capstan-usb-mode-revert.timer 2>/dev/null | head -3; tail -5 "$LOG" 2>/dev/null ;;
+_mtp-conf)     # tests: write the umtprd.conf only
+  mtp_conf ;;
+_uac2-setup)   # tests: write the UAC2 attributes into an existing (fake) function dir
+  U=$2; uac2_setup ;;
+*) echo "usage: capstan-usb-mode apply [uac2|uac2-dsp] [mtp] | confirm | revert | status" >&2; exit 2 ;;
+esac

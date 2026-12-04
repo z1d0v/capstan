@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# GLES2 via Mesa etnaviv on the GC7000, instead of the default pixman renderer.
+#
+#   sudo install -Dm644 /usr/share/doc/capstan-session-sway/50-capstan-gles.conf.example \
+#     /etc/systemd/system/capstan-sway.service.d/50-capstan-gles.conf
+#   sudo systemctl daemon-reload
+#   sudo systemctl restart capstan-sway
+#
+# Remove that file and restart to go back to pixman.
+#
+# Keep ExecStart as /usr/bin/capstan-start-sway (do not set ExecStart= here). That script drops
+# CAP_SYS_ADMIN on Linux 6+ before it execs sway. A separate start script that execs sway
+# directly (the old /usr/local/bin/capstan-start-sway-gles) would leave the capability in place.
+[Service]
+Environment=WLR_RENDERER=gles2

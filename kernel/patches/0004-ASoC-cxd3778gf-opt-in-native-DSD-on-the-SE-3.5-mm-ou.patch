@@ -1,0 +1,581 @@
+From 24e5e70a095038665e67d38f3f171876a5bee97d Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:04:08 +0000
+Subject: [PATCH 04/60] ASoC: cxd3778gf: opt-in native DSD on the SE (3.5 mm)
+ output (v2)
+
+Capstan patch 0004 v2, unchanged from the 5.4 tree (default off:
+dsd_se_native=0 keeps the stock behaviour). Module parameters
+dsd_se_native, dsd_se_mute_ms, dsd_se_thru, dsd_se_phv_max,
+dsd_se_phv_fade, dsd_se_hp2ctrl3 and the read-only dsd_se_table_loaded,
+plus /proc/icx_audio_cxd3778gf_data/ovt_se_dsd, behave as on 5.4.
+No table data is included.
+---
+ .../soc/codecs/cxd3778gf/cxd3778gf_control.c  | 120 ++++++++-
+ sound/soc/codecs/cxd3778gf/cxd3778gf_table.c  |   6 +
+ sound/soc/codecs/cxd3778gf/cxd3778gf_table.h  |  14 +
+ sound/soc/codecs/cxd3778gf/cxd3778gf_volume.c | 252 +++++++++++++++++-
+ sound/soc/codecs/cxd3778gf/cxd3778gf_volume.h |   6 +
+ 5 files changed, 390 insertions(+), 8 deletions(-)
+
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c b/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
+index db70294d3..8a2f6e7f7 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
+@@ -165,6 +165,8 @@ static int show_device_id(void);
+ static int dsdif_fs_change(void);
+ static int dsdif_pass_change(void);
+ static int pcmif_pass_change(void);
++static int se_dsd_wanted(void);
++static void se_dsd_hw_mute(int on);
+ static void disable_dnc1_block(void);
+ static void disable_dnc2_block(void);
+ static void enable_dnc1_block(void);
+@@ -1167,9 +1169,15 @@ int cxd3778gf_set_icx_playback_dai_format(unsigned int format)
+ 
+ 	if(present.format==DSD_MODE) {
+ 		if(!(dsd_enable&0x01)){
++			int se_native = se_dsd_wanted();
++
++			if (se_native)
++				se_dsd_hw_mute(ON);
+ 			cxd3778gf_set_output_device_mute(&present,ON,TRUE);
+ 			dsdif_pass_change();
+ 			cxd3778gf_set_output_device_mute(&present,OFF,TRUE);
++			if (se_native)
++				se_dsd_hw_mute(OFF);
+                 }
+ 
+ 		rv = dsdif_fs_change();
+@@ -3985,6 +3993,14 @@ int cxd3778gf_apply_table_change(int id)
+ {
+ 	print_trace("%s(%d)\n",__FUNCTION__,id);
+ 
++	/* Capstan: validate the SE native DSD table even while the core is off */
++	if(id==TABLE_ID_SE_DSD){
++		cxd3778gf_se_dsd_table_check();
++		if(core_active && present.format==DSD_MODE)
++			cxd3778gf_set_master_volume(&present,present.master_volume);
++		return(0);
++	}
++
+ 	if(!core_active)
+ 		return(0);
+ 
+@@ -6475,9 +6491,81 @@ static int dsdif_fs_change(void)
+ 	return 0;
+ }
+ 
++/* Capstan: SE native DSD helpers */
++static unsigned int dsd_se_mute_ms = 300;
++module_param(dsd_se_mute_ms, uint, 0644);
++MODULE_PARM_DESC(dsd_se_mute_ms, "SE native DSD: soft-mute held after a DSD start, ms (min 300)");
++
++/*
++ * SMS_DSD_CTRL[6:4] during SE native DSD. 0x00 = what Sony's dsdif_pass_change() leaves on every DSD start, on
++ * the M1 too (where SE native DSD plays with it); 0x20 = the value switch_hpout2() sets for SE ("DSD THRU").
++ */
++static unsigned int dsd_se_thru = 0x00;
++static int set_param_dsd_se_thru(const char *value, const struct kernel_param *kp)
++{
++	unsigned int v;
++	int ret = kstrtouint(value, 0, &v);
++
++	if (ret)
++		return ret;
++	if (v != 0x00 && v != 0x20)
++		return -EINVAL;
++	dsd_se_thru = v;
++	return 0;
++}
++static const struct kernel_param_ops param_ops_dsd_se_thru = {
++	.set = set_param_dsd_se_thru,
++	.get = param_get_uint,
++};
++module_param_cb(dsd_se_thru, &param_ops_dsd_se_thru, &dsd_se_thru, 0644);
++MODULE_PARM_DESC(dsd_se_thru, "SE native DSD: SMS_DSD_CTRL[6:4], 0x00 (Sony/M1, default) or 0x20 (switch_hpout2 value)");
++
++static int se_dsd_wanted(void)
++{
++	return cxd3778gf_dsd_se_native &&
++	       present.board_type == TYPE_Z &&
++	       present.headphone_amp == HEADPHONE_AMP_SMASTER_SE;
++}
++
++/*
++ * SE hardware mute (GPIO hp_se_xmute) around the SE native DSD start/stop, with the M1 stock driver's SE timing:
++ * its cxd3778gf_set_output_device_mute() puts the switch in front of the PHV mute on SE (mute: switch, 130 ms
++ * (80 ms low latency), then PHV 0; unmute: PHV back, 50 ms, switch off, 50 ms (20 ms low latency)).
++ * The M2 output mute has no switch stage, so it is added here, only for SE native DSD.
++ */
++static void se_dsd_hw_mute(int on)
++{
++	int low = present.playback_latency == PLAYBACK_LATENCY_LOW;
++
++	if (present.board_type != TYPE_Z ||
++	    present.headphone_amp != HEADPHONE_AMP_SMASTER_SE)
++		return;
++
++	if (on) {
++		cxd3778gf_switch_smaster_mute(ON, HEADPHONE_AMP_SMASTER_SE);
++		msleep(low ? 80 : 130);
++	} else if (!cxd3778gf_get_hw_mute_state() &&
++		   present.output_device == OUTPUT_DEVICE_HEADPHONE) {
++		/* only release it if nobody else holds the hardware mute */
++		msleep(50);
++		cxd3778gf_switch_smaster_mute(OFF, HEADPHONE_AMP_SMASTER_SE);
++		msleep(low ? 20 : 50);
++	}
++}
++
++static void do_se_dsd_arm_work(struct work_struct *work)
++{
++	unsigned int ms = dsd_se_mute_ms < 300 ? 300 : dsd_se_mute_ms;
++
++	/* takes timed_mute_mutex + global_mutex itself: must not run under global_mutex */
++	cxd3778gf_put_dsd_timed_mute(ms);
++}
++static DECLARE_WORK(se_dsd_arm_work, do_se_dsd_arm_work);
++
+ static int dsdif_pass_change(void)
+ {
+ 	int rv;
++	int se_native = se_dsd_wanted();
+ 
+ 	cxd3778gf_register_modify(CXD3778GF_SMS_NS_PMUTE,0x80,0x80);
+ 	cxd3778gf_register_modify(CXD3778GF_CLK_EN1,0xC4,0xD4);
+@@ -6487,11 +6575,28 @@ static int dsdif_pass_change(void)
+ 
+ 	cxd3778gf_register_modify(CXD3778GF_SMS_PWM_CTRL1,0x80,0x80);
+ 
+-	/* DSD THRU */
+-	cxd3778gf_register_modify(CXD3778GF_SMS_DSD_CTRL,0x0F,0x7F);
++	if (se_native) {
++		/*
++		 * DSD THRU with [6:4] = dsd_se_thru (default 0x00, as Sony's code on the M1 and M2);
++		 * [3:0] = 0: start soft-muted, PDM output held muted (SMS_DSD_PMUTE).
++		 */
++		cxd3778gf_register_modify(CXD3778GF_SMS_DSD_CTRL,dsd_se_thru,0x7F);
++		cxd3778gf_register_write(CXD3778GF_SMS_DSD_PMUTE,0x80);
++		cxd3778gf_set_se_dsd_active(1);
++		/*
++		 * Arm "dsd timed mute" for >= 300 ms from a work item (set_timed_mute takes
++		 * global_mutex, which we hold). Its expiry runs Sony's SE fade-in branch
++		 * (PMUTE off, fade SMS_DSD_CTRL[3:0] 0 -> 0x0F).
++		 */
++		schedule_work(&se_dsd_arm_work);
++	} else {
++		/* DSD THRU */
++		cxd3778gf_register_modify(CXD3778GF_SMS_DSD_CTRL,0x0F,0x7F);
++		cxd3778gf_set_se_dsd_active(0);
+ 
+-	if(present.headphone_amp==HEADPHONE_AMP_SMASTER_SE)
+-		print_error("Cannot use DSD native by SE because of cxd3778gf's hardware limitation\n");
++		if(present.headphone_amp==HEADPHONE_AMP_SMASTER_SE)
++			print_error("Cannot use DSD native by SE because of cxd3778gf's hardware limitation\n");
++	}
+ 
+ 	rv = dsdif_fs_change();
+ 	if (rv < 0)
+@@ -6511,6 +6616,10 @@ static int pcmif_pass_change(void)
+ 
+ 	/* avoid pop-noise by disable dsd-path before clk-change */
+ 	if (dsd_enable & 0x01) {
++		int se_native = cxd3778gf_get_se_dsd_active();
++
++		if (se_native)
++			se_dsd_hw_mute(ON);
+ 		cxd3778gf_set_output_device_mute(&present, ON, TRUE);
+ 		cxd3778gf_register_write(CXD3778GF_SMS_DSD_PMUTE, 0x80);
+ 		cxd3778gf_register_modify(CXD3778GF_DSD_ENABLE, 0x00, 0x01);
+@@ -6523,7 +6632,10 @@ static int pcmif_pass_change(void)
+ 		if (present.playback_latency == PLAYBACK_LATENCY_LOW)
+ 			change_external_osc(OFF);
+ #endif
++		cxd3778gf_set_se_dsd_active(0);
+ 		cxd3778gf_set_output_device_mute(&present, OFF, TRUE);
++		if (se_native)
++			se_dsd_hw_mute(OFF);
+ 	}
+ 
+ 	return 0;
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf_table.c b/sound/soc/codecs/cxd3778gf/cxd3778gf_table.c
+index 48a02e6d6..0c0c6ac7c 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf_table.c
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf_table.c
+@@ -84,6 +84,10 @@ unsigned int cxd3778gf_master_volume_dsd_table[MASTER_VOLUME_TABLE_MAX+1][MASTER
+ 							{{0x00}};
+ 
+ 
++/* Capstan: SE native DSD table, empty (and not valid) until capstan-dac-tables loads se_dsd_1298.tbl */
++unsigned char cxd3778gf_se_dsd_table[CXD_SE_DSD_TABLE_SIZE];
++int cxd3778gf_se_dsd_table_valid;
++
+ unsigned char cxd3778gf_master_gain_table[MASTER_GAIN_MAX+1] =
+ {
+ 	/* 00 */ 0xC0,
+@@ -142,6 +146,8 @@ static struct port_info port_info_table[] =
+ 	{ "tct_nh", NULL, -1, CODEC_RAM_SIZE,  (unsigned char *)cxd3778gf_tone_control_table[TONE_CONTROL_TABLE_NO_HP],  20,  6, 1 },
+ 	{ "tct_sg", NULL, -1, CODEC_RAM_SIZE,  (unsigned char *)cxd3778gf_tone_control_table[TONE_CONTROL_TABLE_SAMP_GENERAL_HP],  20,  6, 1 },
+ 	{ "tct_snw510", NULL, -1, CODEC_RAM_SIZE,  (unsigned char *)cxd3778gf_tone_control_table[TONE_CONTROL_TABLE_SAMP_NW510N_NCHP],  20,  6, 1 },
++	/* Capstan: must stay at index TABLE_ID_SE_DSD (7) */
++	{ "ovt_se_dsd", NULL, -1, CXD_SE_DSD_TABLE_SIZE, (unsigned char *)cxd3778gf_se_dsd_table, 5, 121, 1 },
+ 	{ NULL,  NULL, -1, 0,                                         NULL,                           0,  0, 0 }
+ };
+ 
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf_table.h b/sound/soc/codecs/cxd3778gf/cxd3778gf_table.h
+index c25ce29c6..68298bcd0 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf_table.h
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf_table.h
+@@ -72,6 +72,20 @@ extern struct cxd3778gf_device_gain   cxd3778gf_device_gain_table[INPUT_DEVICE_M
+ extern unsigned char cxd3778gf_tone_control_table[(TONE_CONTROL_TABLE_MAX+1)][CODEC_RAM_SIZE];
+ extern unsigned int cxd3778gf_master_volume_dsd_table[MASTER_VOLUME_TABLE_MAX+1][MASTER_VOLUME_MAX+1];
+ 
++/*
++ * Capstan: SE native DSD table (/proc/icx_audio_cxd3778gf_data/ovt_se_dsd), the M1 SE DSD rows in the M2
++ * record layout: [6][121] x {sdin1, sdin2, play, hpout, hpout2_ctrl3}, then [6][121] u32le MD6000 fader.
++ * Slots: DSD64_LG, DSD64_HG, DSD128_LG, DSD128_HG, DSD256_LG, DSD256_HG. Not part of ovt / ovt_dsd.
++ */
++#define TABLE_ID_SE_DSD          7	/* index of "ovt_se_dsd" in port_info_table */
++#define CXD_SE_DSD_SLOTS         6
++#define CXD_SE_DSD_REC_SIZE      5
++#define CXD_SE_DSD_FADER_OFFSET  (CXD_SE_DSD_SLOTS*(MASTER_VOLUME_MAX+1)*CXD_SE_DSD_REC_SIZE)
++#define CXD_SE_DSD_TABLE_SIZE    (CXD_SE_DSD_FADER_OFFSET+CXD_SE_DSD_SLOTS*(MASTER_VOLUME_MAX+1)*4)
++extern unsigned char cxd3778gf_se_dsd_table[CXD_SE_DSD_TABLE_SIZE];
++extern int cxd3778gf_se_dsd_table_valid;
++int cxd3778gf_se_dsd_table_check(void);
++
+ int cxd3778gf_table_initialize(struct mutex * mutex);
+ int cxd3778gf_table_finalize(void);
+ 
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf_volume.c b/sound/soc/codecs/cxd3778gf/cxd3778gf_volume.c
+index e960af3e7..906b74b53 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf_volume.c
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf_volume.c
+@@ -77,6 +77,222 @@ static const struct kernel_param_ops	param_ops_fade_amount = {
+ 
+ module_param_cb(fade_amount, &param_ops_fade_amount, &cxd3778gf_fade_amount, 0644);
+ 
++/*
++ * Capstan: experimental native DSD on the 3.5 mm (S-Master SE, HPOUT2) jack, v2.
++ * dsd_se_native=0 (default) keeps Sony's behaviour (SE + DSD -> volume table OFF, silent).
++ * The parameter is latched when a DSD stream starts (dsdif_pass_change), so changing it
++ * mid-stream has no effect until the next DSD start.
++ *
++ * Volume: Sony's NW-WM1A/Z (M1) driver has its own SE DSD tables (SMASTER_SE_DSD{64,128,256}_{LG,HG}):
++ * fader (DSD gain) first, then PHV, plus HPOUT2_CTRL3[1:0] per step. Those rows are loaded at runtime, in the
++ * M2 record layout, into /proc/icx_audio_cxd3778gf_data/ovt_se_dsd (capstan-dac-tables, se_dsd_1298.tbl):
++ *   part A [6][121] x {sdin1, sdin2, play, hpout (PHV), hpout2_ctrl3}, part B [6][121] u32 MD6000 fader,
++ *   order DSD64_LG, DSD64_HG, DSD128_LG, DSD128_HG, DSD256_LG, DSD256_HG; + u32 sum + u32 xor like ovt.
++ * Until a valid table is loaded SE DSD stays silent (fader 0, PHV floor), as in the stock driver.
++ */
++bool cxd3778gf_dsd_se_native;
++module_param_named(dsd_se_native, cxd3778gf_dsd_se_native, bool, 0644);
++MODULE_PARM_DESC(dsd_se_native, "Experimental: native DSD on the SE (3.5 mm) output (default 0 = off)");
++
++#define DSD_SE_PHV_LIMIT 0xE4	/* highest PHV in any SE PCM table (SE_PCM_HG) */
++#ifndef PHV_MIN_LIMIT
++#define PHV_MIN_LIMIT 0x04	/* PHV floor used by the table rows / later Sony drivers */
++#endif
++static unsigned int cxd3778gf_dsd_se_phv_max = 0xBC;	/* = SE_PCM_LG maximum */
++
++static int set_param_dsd_se_phv_max(const char *value, const struct kernel_param *kp)
++{
++	unsigned int v;
++	int ret = kstrtouint(value, 0, &v);
++
++	if (ret)
++		return ret;
++	if (v < PHV_MIN_LIMIT || v > DSD_SE_PHV_LIMIT)
++		return -EINVAL;
++	cxd3778gf_dsd_se_phv_max = v;
++	return 0;
++}
++
++static const struct kernel_param_ops param_ops_dsd_se_phv_max = {
++	.set = set_param_dsd_se_phv_max,
++	.get = param_get_uint,
++};
++module_param_cb(dsd_se_phv_max, &param_ops_dsd_se_phv_max, &cxd3778gf_dsd_se_phv_max, 0644);
++MODULE_PARM_DESC(dsd_se_phv_max, "PHV ceiling for SE native DSD, 0x04..0xE4 (default 0xBC); never above the loaded SE PCM table of the same gain mode");
++
++static bool cxd3778gf_dsd_se_hp2ctrl3 = true;
++module_param_named(dsd_se_hp2ctrl3, cxd3778gf_dsd_se_hp2ctrl3, bool, 0644);
++MODULE_PARM_DESC(dsd_se_hp2ctrl3, "SE native DSD: write the table's HPOUT2_CTRL3[1:0] per volume step as the M1 driver does (default 1; 0 = keep 0x01)");
++
++static bool cxd3778gf_dsd_se_phv_fade;
++module_param_named(dsd_se_phv_fade, cxd3778gf_dsd_se_phv_fade, bool, 0644);
++MODULE_PARM_DESC(dsd_se_phv_fade, "SE native DSD: fade SMS_DSD_CTRL[3:0] down around PHV/HPOUT2_CTRL3 changes (default 0 = direct writes, as the M1 driver)");
++
++/* Read-only: 1 once a valid ovt_se_dsd table is loaded (capstan-sys only routes native DSD to SE then). */
++module_param_named(dsd_se_table_loaded, cxd3778gf_se_dsd_table_valid, int, 0444);
++MODULE_PARM_DESC(dsd_se_table_loaded, "1 = a valid SE native DSD table (ovt_se_dsd) is loaded");
++
++/* Set by the control layer when a DSD stream starts on SE with dsd_se_native=1. */
++static int se_dsd_active;
++static int se_hp2ctrl3_dirty;
++static int se_dsd_warned;
++
++int cxd3778gf_get_se_dsd_active(void)
++{
++	return se_dsd_active;
++}
++
++static int is_se_dsd(struct cxd3778gf_status *s)
++{
++	return se_dsd_active && s->format == DSD_MODE &&
++	       s->output_device == OUTPUT_DEVICE_HEADPHONE &&
++	       s->headphone_amp == HEADPHONE_AMP_SMASTER_SE;
++}
++
++/* 0..5 = DSD64_LG, DSD64_HG, DSD128_LG, DSD128_HG, DSD256_LG, DSD256_HG (same rule as Sony's M1 get_table_index) */
++static int se_dsd_slot(struct cxd3778gf_status *s)
++{
++	int hg = !(s->headphone_smaster_se_gain_mode == HEADPHONE_SMASTER_SE_GAIN_MODE_NORMAL &&
++		   s->board_type == TYPE_Z);
++
++	if (s->sample_rate == 88200)
++		return 0 + hg;
++	if (s->sample_rate == 176400)
++		return 2 + hg;
++	return 4 + hg;
++}
++
++static const unsigned char *se_dsd_rec(int slot, int volume)
++{
++	return &cxd3778gf_se_dsd_table[(slot * (MASTER_VOLUME_MAX + 1) + volume) * CXD_SE_DSD_REC_SIZE];
++}
++
++static unsigned int se_dsd_fader(int slot, int volume)
++{
++	const unsigned char *p = &cxd3778gf_se_dsd_table[CXD_SE_DSD_FADER_OFFSET +
++		(slot * (MASTER_VOLUME_MAX + 1) + volume) * 4];
++
++	return p[0] | (p[1] << 8) | (p[2] << 16) | ((unsigned int)p[3] << 24);
++}
++
++/* Called (under global_mutex) after a write to ovt_se_dsd: accept only a sane table. */
++int cxd3778gf_se_dsd_table_check(void)
++{
++	int slot, v;
++	unsigned int prev_f, prev_p, prev_c;
++
++	cxd3778gf_se_dsd_table_valid = 0;
++	for (slot = 0; slot < CXD_SE_DSD_SLOTS; slot++) {
++		prev_f = 0; prev_p = 0; prev_c = 0;
++		for (v = 0; v <= MASTER_VOLUME_MAX; v++) {
++			const unsigned char *r = se_dsd_rec(slot, v);
++			unsigned int f = se_dsd_fader(slot, v);
++
++			if ((v == 0 && (f != 0 || r[3] > PHV_MIN_LIMIT)) ||
++			    f > 32768 || r[3] > DSD_SE_PHV_LIMIT || r[4] > 3 ||
++			    f < prev_f || r[3] < prev_p || r[4] < prev_c) {
++				pr_err("cxd3778gf: ovt_se_dsd rejected (slot %d vol %d)\n", slot, v);
++				memset(cxd3778gf_se_dsd_table, 0, sizeof(cxd3778gf_se_dsd_table));
++				return -EINVAL;
++			}
++			prev_f = f; prev_p = r[3]; prev_c = r[4];
++		}
++	}
++	cxd3778gf_se_dsd_table_valid = 1;
++	se_dsd_warned = 0;
++	pr_info("cxd3778gf: ovt_se_dsd loaded (SE native DSD table)\n");
++	return 0;
++}
++
++/* Highest PHV Sony's M2 lets SE PCM reach in this gain mode (from the loaded ovt): 0xBC LG, 0xE4 HG. */
++static unsigned int se_pcm_phv_max(struct cxd3778gf_status *s, int effect)
++{
++	int t = (s->headphone_smaster_se_gain_mode == HEADPHONE_SMASTER_SE_GAIN_MODE_NORMAL &&
++		 s->board_type == TYPE_Z) ? MASTER_VOLUME_TABLE_SE_PCM_LG : MASTER_VOLUME_TABLE_SE_PCM_HG;
++	unsigned int m = PHV_MIN_LIMIT;
++	int v;
++
++	for (v = 0; v <= MASTER_VOLUME_MAX; v++)
++		if (cxd3778gf_master_volume_table[effect][t][v].hpout > m)
++			m = cxd3778gf_master_volume_table[effect][t][v].hpout;
++	return m;
++}
++
++/* The MD6000 fader for this status: Sony's table, or the SE DSD table on SE native DSD (0 until loaded). */
++static unsigned int dsd_fader_value(struct cxd3778gf_status *now, int table, int volume)
++{
++	if (!is_se_dsd(now))
++		return cxd3778gf_master_volume_dsd_table[table][volume];
++	if (!cxd3778gf_se_dsd_table_valid) {
++		if (!se_dsd_warned)
++			pr_warn("cxd3778gf: SE native DSD on, but ovt_se_dsd is not loaded: silent\n");
++		se_dsd_warned = 1;
++		return 0;
++	}
++	return se_dsd_fader(se_dsd_slot(now), volume);
++}
++
++static void se_dsd_write_stage(struct cxd3778gf_status *now, int effect, int volume)
++{
++	unsigned int phv = PHV_MIN_LIMIT, c3 = 0x01, cap, cur_l = 0, cur_r = 0, cur_c3 = 0, dsd_ctrl = 0;
++	int fade;
++
++	if (cxd3778gf_se_dsd_table_valid) {
++		const unsigned char *r = se_dsd_rec(se_dsd_slot(now), volume);
++
++		phv = r[3];
++		if (cxd3778gf_dsd_se_hp2ctrl3)
++			c3 = r[4];
++	}
++	cap = se_pcm_phv_max(now, effect);
++	if (cap > cxd3778gf_dsd_se_phv_max)
++		cap = cxd3778gf_dsd_se_phv_max;
++	if (phv > cap)
++		phv = cap;
++	if (phv < PHV_MIN_LIMIT)
++		phv = PHV_MIN_LIMIT;
++
++	cxd3778gf_register_read(CXD3778GF_PHV_L, &cur_l);
++	cxd3778gf_register_read(CXD3778GF_PHV_R, &cur_r);
++	cxd3778gf_register_read(CXD3778GF_HPOUT2_CTRL3, &cur_c3);
++	if (cur_l == phv && cur_r == phv && (cur_c3 & 0x03) == c3)
++		return;
++
++	cxd3778gf_register_read(CXD3778GF_SMS_DSD_CTRL, &dsd_ctrl);
++	fade = cxd3778gf_dsd_se_phv_fade && (dsd_ctrl & 0x0F);
++	if (fade)
++		fade_sms_dsd_volume(CXD3778GF_SMS_DSD_CTRL, 0x00, 0x0F);
++	cxd3778gf_register_write(CXD3778GF_PHV_L, phv);
++	cxd3778gf_register_write(CXD3778GF_PHV_R, phv);
++	if ((cur_c3 & 0x03) != c3) {
++		cxd3778gf_register_modify(CXD3778GF_HPOUT2_CTRL3, c3, 0x03);
++		se_hp2ctrl3_dirty = (c3 != 0x01);
++	}
++	if (fade) {
++		msleep(5);
++		fade_sms_dsd_volume(CXD3778GF_SMS_DSD_CTRL, dsd_ctrl & 0x0F, 0x0F);
++	}
++}
++
++/* Put HPOUT2_CTRL3[1:0] back to the value switch_hpout2() and Sony's M2 use (0x01). Caller holds the output muted. */
++static void se_dsd_restore_hp2ctrl3(void)
++{
++	if (se_hp2ctrl3_dirty) {
++		cxd3778gf_register_modify(CXD3778GF_HPOUT2_CTRL3, 0x01, 0x03);
++		se_hp2ctrl3_dirty = 0;
++	}
++}
++
++void cxd3778gf_set_se_dsd_active(int active)
++{
++	if (se_dsd_active != !!active)
++		pr_info("cxd3778gf: native DSD on SE %s%s\n", active ? "ON (experimental)" : "off",
++			active && !cxd3778gf_se_dsd_table_valid ? ", no ovt_se_dsd table: silent" : "");
++	se_dsd_active = !!active;
++	if (!se_dsd_active)
++		se_dsd_restore_hp2ctrl3();
++}
++
+ #define OUTPUT_MUTE    0x00000001
+ #define INPUT_MUTE     0x00000002
+ #define PLAYBACK_MUTE  0x00000004
+@@ -159,7 +375,7 @@ int cxd3778gf_set_master_volume(struct cxd3778gf_status * now, int volume)
+ 			cxd3778gf_register_write(CXD3778GF_CODEC_PLAYVOL, cxd3778gf_master_volume_table[effect][table][volume].play);
+ 	} else {
+ 		if (!dsdenc_vol_mute)
+-			md6000_fader(cxd3778gf_master_volume_dsd_table[table][volume]);
++			md6000_fader(dsd_fader_value(now, table, volume));
+ 	}
+ 
+ 	if(hpout_vol_mute){
+@@ -167,7 +383,12 @@ int cxd3778gf_set_master_volume(struct cxd3778gf_status * now, int volume)
+ 		cxd3778gf_register_write(CXD3778GF_PHV_R, 0x00);
+ 	} else {
+ 		set_phv_volume_adjust(now, effect, table, volume);
+-		cxd3778gf_register_modify(CXD3778GF_HPOUT3_CTRL3, cxd3778gf_master_volume_table[effect][table][volume].hpout3_ctrl3, 0x03);
++		/* SE native DSD: HPOUT3 (BTL) keeps the SE PCM value; its own stage is set in set_phv_volume_adjust() */
++		cxd3778gf_register_modify(CXD3778GF_HPOUT3_CTRL3,
++			cxd3778gf_master_volume_table[effect][is_se_dsd(now) ? MASTER_VOLUME_TABLE_SE_PCM_LG : table][volume].hpout3_ctrl3,
++			0x03);
++		if (!is_se_dsd(now) && now->headphone_amp == HEADPHONE_AMP_SMASTER_SE)
++			se_dsd_restore_hp2ctrl3();
+ 	}
+ 
+ 	if(lout_vol_mute)
+@@ -552,6 +773,8 @@ int cxd3778gf_set_dsd_timed_mute(struct cxd3778gf_status * now, int mute)
+ 				cxd3778gf_set_phv_mute(now, FALSE, TRUE);
+ 			}
+ 			else{
++				if (is_se_dsd(now))
++					md6000_fader(dsd_fader_value(now, table, now->master_volume));
+ 				fade_sms_dsd_volume(CXD3778GF_SMS_DSD_CTRL,0x0F,0x0F);
+ 				msleep(20);
+ 			}
+@@ -854,9 +1077,15 @@ static int set_pwm_out_mute(int mute)
+ 	return(0);
+ }
+ 
++static unsigned int hw_mute = 0;
++
++int cxd3778gf_get_hw_mute_state(void)
++{
++	return hw_mute;
++}
++
+ int set_hardware_mute(int output_device, int headphone_amp, int mute)
+ {
+-	static unsigned int hw_mute = 0;
+ 
+ 	print_trace("%s(%d,%d,%d)\n",
+ 		    __FUNCTION__, output_device, headphone_amp, mute);
+@@ -913,7 +1142,7 @@ int cxd3778gf_set_dsd_remastering_mute(struct cxd3778gf_status * now, int mute)
+ 			if(now->headphone_amp == HEADPHONE_AMP_SMASTER_BTL)
+ 				cxd3778gf_set_phv_mute(now, TRUE, TRUE);
+ 				cxd3778gf_register_write(CXD3778GF_SMS_DSD_PMUTE,0x00);
+-				md6000_fader(cxd3778gf_master_volume_dsd_table[table][now->master_volume]);
++				md6000_fader(dsd_fader_value(now, table, now->master_volume));
+ 			if (now->headphone_amp == HEADPHONE_AMP_SMASTER_BTL){
+ 				cxd3778gf_register_modify(CXD3778GF_SMS_DSD_CTRL,0x0F,0x0F);
+ 				cxd3778gf_set_phv_mute(now, FALSE, TRUE);
+@@ -984,6 +1213,18 @@ static int get_table_index(struct cxd3778gf_status *status)
+ 					else
+ 						table = MASTER_VOLUME_TABLE_BTL_DSD256_LG;
+ 				}
++			} else if (is_se_dsd(status)) {
++				/*
++				 * SE native DSD (opt-in). The values come from the SE DSD table (dsd_fader_value(),
++				 * se_dsd_write_stage()); this index only keeps the other users of the row (mute
++				 * paths, sdin/play bytes) on a valid DSD row of the same rate.
++				 */
++				if (status->sample_rate == 88200)
++					table = MASTER_VOLUME_TABLE_BTL_DSD64_LG;
++				else if (status->sample_rate == 176400)
++					table = MASTER_VOLUME_TABLE_BTL_DSD128_LG;
++				else
++					table = MASTER_VOLUME_TABLE_BTL_DSD256_LG;
+ 			} else {
+ 				table = MASTER_VOLUME_TABLE_OFF;
+ 			}
+@@ -1020,6 +1261,9 @@ static void set_phv_volume_adjust(struct cxd3778gf_status *now, int effect, int
+ 			else
+ 				cxd3778gf_register_write(CXD3778GF_PHV_R, cxd3778gf_master_volume_table[effect][table][volume].hpout - (now->balance_volume_r * 4));
+ 		}
++	} else if (is_se_dsd(now)) {
++		/* SE native DSD: M1 SE DSD rows (PHV + HPOUT2_CTRL3), PHV capped at the SE PCM maximum */
++		se_dsd_write_stage(now, effect, volume);
+ 	} else {
+ 		cxd3778gf_register_write(CXD3778GF_PHV_L, cxd3778gf_master_volume_table[effect][table][volume].hpout);
+ 		cxd3778gf_register_write(CXD3778GF_PHV_R, cxd3778gf_master_volume_table[effect][table][volume].hpout);
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf_volume.h b/sound/soc/codecs/cxd3778gf/cxd3778gf_volume.h
+index d141b3daf..f573a476e 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf_volume.h
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf_volume.h
+@@ -25,6 +25,12 @@
+ int cxd3778gf_volume_initialize(void);
+ int cxd3778gf_volume_finalize(void);
+ 
++/* Capstan: experimental native DSD on SE */
++extern bool cxd3778gf_dsd_se_native;
++void cxd3778gf_set_se_dsd_active(int active);
++int cxd3778gf_get_se_dsd_active(void);
++int cxd3778gf_get_hw_mute_state(void);
++
+ /* master volume */
+ int cxd3778gf_set_master_volume(struct cxd3778gf_status * now, int volume);
+ 

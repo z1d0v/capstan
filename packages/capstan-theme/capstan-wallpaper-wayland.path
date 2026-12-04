@@ -1,0 +1,10 @@
+[Unit]
+Description=Start Capstan wallpaper when the Wayland socket appears
+PartOf=graphical-session.target
+
+[Path]
+PathExistsGlob=%t/wayland-[0-9]
+Unit=capstan-wallpaper.service
+
+[Install]
+WantedBy=default.target

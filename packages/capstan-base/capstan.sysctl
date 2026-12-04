@@ -1,0 +1,3 @@
+vm.swappiness=10
+vm.dirty_writeback_centisecs=1500
+kernel.printk=4 4 1 7

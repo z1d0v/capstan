@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+# Capstan: addressing for Wi-Fi once iwd has joined a network (iwd's own network configuration is off).
+[Match]
+Name=wlan0
+
+[Network]
+DHCP=yes
+IPv6PrivacyExtensions=yes
+
+[DHCPv4]
+RouteMetric=600

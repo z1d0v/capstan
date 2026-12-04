@@ -1,0 +1,850 @@
+diff -ruN a/capstan.c b/capstan.c
+--- a/capstan.c	1970-01-01 01:00:00.000000000 +0100
++++ b/capstan.c	2026-11-16 19:18:28.997498481 +0000
+@@ -0,0 +1,135 @@
++#include "capstan.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++int
++capstan_hide_swipe(int x0, int y0, int x1, int y1, int height, double scale)
++{
++	if (height <= 0)
++		return 0;
++	double s = (scale > 1.0) ? scale : 1.0;
++	int band = (int)(CAPSTAN_EDGE_BAND_PX / s + 0.5);
++	int min_dy = (int)(CAPSTAN_HIDE_SWIPE_MIN_PX / s + 0.5);
++	if (band < 1)
++		band = 1;
++	if (min_dy < 1)
++		min_dy = 1;
++	if (y0 >= height - band)
++		return 0;
++	int dy = y1 - y0;
++	int dx = x1 - x0;
++	if (dx < 0)
++		dx = -dx;
++	if (dy < min_dy)
++		return 0;
++	if (dy <= dx)
++		return 0;
++	return 1;
++}
++
++/* Latin-1 / Latin Extended accents used in PT, ES, FR, DE. */
++static const uint32_t wanted[] = {
++	0x00E0, /* à */ 0x00E1, /* á */ 0x00E2, /* â */ 0x00E3, /* ã */
++	0x00E4, /* ä */ 0x00E5, /* å */ 0x00E6, /* æ */
++	0x00E7, /* ç */
++	0x00E8, /* è */ 0x00E9, /* é */ 0x00EA, /* ê */ 0x00EB, /* ë */
++	0x00EC, /* ì */ 0x00ED, /* í */ 0x00EE, /* î */ 0x00EF, /* ï */
++	0x00F1, /* ñ */
++	0x00F2, /* ò */ 0x00F3, /* ó */ 0x00F4, /* ô */ 0x00F5, /* õ */
++	0x00F6, /* ö */ 0x0153, /* œ */
++	0x00F9, /* ù */ 0x00FA, /* ú */ 0x00FB, /* û */ 0x00FC, /* ü */
++	0x00FF, /* ÿ */
++	0x00DF, /* ß */
++	0,
++};
++
++int
++capstan_accent_wanted(uint32_t cp)
++{
++	/* Accept uppercase by folding the common Latin-1 range and ẞ/Œ. */
++	if (cp == 0x1E9E)
++		cp = 0x00DF;
++	if (cp == 0x0152)
++		cp = 0x0153;
++	if (cp >= 0x00C0 && cp <= 0x00D6)
++		cp += 0x20;
++	else if (cp >= 0x00D8 && cp <= 0x00DE)
++		cp += 0x20;
++	for (int i = 0; wanted[i]; i++) {
++		if (wanted[i] == cp)
++			return 1;
++	}
++	return 0;
++}
++
++int
++capstan_accent_order(int base, uint32_t *out, int max)
++{
++	/* Lowercase base letter. Order matches a typical phone keyboard,
++	 * with PT/ES/FR/DE letters first where they differ. */
++	const uint32_t *seq = NULL;
++	static const uint32_t seq_a[] = { 0x00E0, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0 };
++	static const uint32_t seq_e[] = { 0x00E8, 0x00E9, 0x00EA, 0x00EB, 0 };
++	static const uint32_t seq_i[] = { 0x00EC, 0x00ED, 0x00EE, 0x00EF, 0 };
++	static const uint32_t seq_o[] = { 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x0153, 0 };
++	static const uint32_t seq_u[] = { 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0 };
++	static const uint32_t seq_c[] = { 0x00E7, 0 };
++	static const uint32_t seq_n[] = { 0x00F1, 0 };
++	static const uint32_t seq_y[] = { 0x00FF, 0 };
++	static const uint32_t seq_s[] = { 0x00DF, 0 };
++
++	if (base >= 'A' && base <= 'Z')
++		base += 32;
++	switch (base) {
++	case 'a': seq = seq_a; break;
++	case 'e': seq = seq_e; break;
++	case 'i': seq = seq_i; break;
++	case 'o': seq = seq_o; break;
++	case 'u': seq = seq_u; break;
++	case 'c': seq = seq_c; break;
++	case 'n': seq = seq_n; break;
++	case 'y': seq = seq_y; break;
++	case 's': seq = seq_s; break;
++	default: return 0;
++	}
++	int count = 0;
++	for (; seq[count] && count < max; count++)
++		out[count] = seq[count];
++	return count;
++}
++
++int
++capstan_accent_sort(int base, uint32_t *cps, int n, int max)
++{
++	uint32_t prefer[CAPSTAN_ACCENT_MAX];
++	uint32_t tmp[CAPSTAN_ACCENT_MAX];
++	int pn = capstan_accent_order(base, prefer, CAPSTAN_ACCENT_MAX);
++	int outn = 0;
++	/* First the preferred ones that are actually present. */
++	for (int i = 0; i < pn && outn < max; i++) {
++		for (int j = 0; j < n; j++) {
++			uint32_t cp = cps[j];
++			if (cp == 0x1E9E)
++				cp = 0x00DF;
++			if (cp == 0x0152)
++				cp = 0x0153;
++			if (cp >= 0x00C0 && cp <= 0x00D6)
++				cp += 0x20;
++			else if (cp >= 0x00D8 && cp <= 0x00DE)
++				cp += 0x20;
++			if (cp == prefer[i]) {
++				tmp[outn++] = cps[j];
++				cps[j] = 0; /* consumed */
++				break;
++			}
++		}
++	}
++	/* Then any other wanted accents, in the order they arrived. */
++	for (int j = 0; j < n && outn < max; j++) {
++		if (cps[j] && capstan_accent_wanted(cps[j]))
++			tmp[outn++] = cps[j];
++	}
++	memcpy(cps, tmp, (size_t)outn * sizeof(uint32_t));
++	return outn;
++}
+diff -ruN a/capstan.h b/capstan.h
+--- a/capstan.h	1970-01-01 01:00:00.000000000 +0100
++++ b/capstan.h	2026-11-16 19:18:13.865534613 +0000
+@@ -0,0 +1,35 @@
++/* Capstan additions to wvkbd: hide-swipe math and accent filtering.
++ * No Wayland dependency; unit-tested from tests/test_capstan.c.
++ */
++#ifndef CAPSTAN_WVKBD_H
++#define CAPSTAN_WVKBD_H
++
++#include <stdint.h>
++
++/* System edge band and hide-swipe thresholds, in design / framebuffer px
++ * (same units as capstan_ui.edges.EDGE_BAND_PX). Converted to the keyboard
++ * surface's logical px with the buffer scale. */
++#define CAPSTAN_EDGE_BAND_PX 28
++#define CAPSTAN_HIDE_SWIPE_MIN_PX 80
++#define CAPSTAN_LONGPRESS_MS 450
++#define CAPSTAN_ACCENT_MAX 10
++
++/* 1 if a downward swipe from (x0,y0) to (x1,y1) should hide the keyboard.
++ * height and the coordinates are in the same space (surface-local px).
++ * scale is the buffer scale (2 on sway); 0 or 1 is treated as 1.
++ * Swipes that start in the bottom edge band are ignored. */
++int capstan_hide_swipe(int x0, int y0, int x1, int y1, int height, double scale);
++
++/* 1 if this lowercase codepoint belongs on the long-press accent bar
++ * (Portuguese, Spanish, French, German, plus a few close Latin letters). */
++int capstan_accent_wanted(uint32_t cp);
++
++/* Preferred popup order for a base letter 'a'..'z' (or 0 if none).
++ * Fills out[] with lowercase codepoints, returns the count. */
++int capstan_accent_order(int base, uint32_t *out, int max);
++
++/* Sort `n` codepoints into preferred order for `base`, dropping any that
++ * are not wanted. Returns the new count (written back into cps[0..]). */
++int capstan_accent_sort(int base, uint32_t *cps, int n, int max);
++
++#endif
+diff -ruN a/keyboard.c b/keyboard.c
+--- a/keyboard.c	2026-10-27 19:41:07.000000000 +0000
++++ b/keyboard.c	2026-11-16 19:28:22.519563143 +0000
+@@ -6,6 +6,7 @@
+ #include <ctype.h>
+ #include <time.h>
+ #include "keyboard.h"
++#include "capstan.h"
+ #include <linux/input-event-codes.h>
+ 
+ #include "drw.h"
+@@ -23,6 +24,12 @@
+ #endif
+ #include KEYMAP
+ 
++static int kbd_accent_at(struct kbd *kb, int x, int y);
++static void kbd_close_accents(struct kbd *kb);
++static void kbd_emit_copy_chr(struct kbd *kb, uint32_t code, uint32_t shift_code, uint32_t time);
++static void kbd_emit_pending_base(struct kbd *kb, uint32_t time);
++static void kbd_draw_accents(struct kbd *kb);
++
+ void
+ kbd_switch_layout(struct kbd *kb, struct layout *l, size_t layer_index)
+ {
+@@ -200,6 +207,15 @@
+     kb->layout = &kb->layouts[layer];
+     kb->last_abc_layout = &kb->layouts[layer];
+ 
++    kb->request_hide = NULL;
++    kb->pending_key = NULL;
++    kb->accent_src = NULL;
++    kb->press_start_ms = 0;
++    kb->emitting = 0;
++    kb->accent_open = 0;
++    kb->accent_n = 0;
++    kb->accent_hover = -1;
++
+     /* upload keymap */
+     create_and_upload_keymap(kb, kb->layout->keymap_name, 0);
+ }
+@@ -369,6 +385,30 @@
+ void
+ kbd_release_key(struct kbd *kb, uint32_t time)
+ {
++    if (kb->accent_open) {
++        int i = kb->accent_hover;
++        struct key *src = kb->pending_key;
++        if (i >= 0 && i < kb->accent_n) {
++            kbd_emit_copy_chr(kb, kb->accents[i].code, kb->accents[i].shift_code, time);
++            kb->pending_key = NULL;
++            kbd_close_accents(kb);
++            kbd_draw_layout(kb);
++            return;
++        }
++        /* Released on the original key (or nowhere on the bar): type the base letter. */
++        kbd_close_accents(kb);
++        if (src) {
++            kb->pending_key = src;
++            kbd_emit_pending_base(kb, time);
++        } else {
++            kbd_draw_layout(kb);
++        }
++        return;
++    }
++    if (kb->pending_key) {
++        kbd_emit_pending_base(kb, time);
++        return;
++    }
+     kbd_unpress_key(kb, time);
+     if (kb->print_intersect && kb->last_swipe) {
+         printf("\n");
+@@ -385,6 +425,20 @@
+ kbd_motion_key(struct kbd *kb, uint32_t time, uint32_t x, uint32_t y)
+ {
+     struct key *intersect_key;
++
++    if (kb->accent_open) {
++        int i = kbd_accent_at(kb, (int)x, (int)y);
++        if (i != kb->accent_hover) {
++            kb->accent_hover = i;
++            kbd_draw_layout(kb);
++        }
++        return;
++    }
++    if (kb->pending_key) {
++        /* Letter is not yet emitted; keep the press until release, long-press or hide. */
++        return;
++    }
++
+     intersect_key = kbd_get_key(kb, x, y);
+ 
+     // Ignore keyboard motion until a new key is reached.
+@@ -414,6 +468,185 @@
+     kbd_clear_last_popup(kb);
+ }
+ 
++
++int
++kbd_collect_accents(struct kbd *kb, struct key *src)
++{
++    uint32_t cps[CAPSTAN_ACCENT_MAX];
++    int n = 0, base = 0;
++    struct key *k;
++
++    kb->accent_n = 0;
++    if (!src || !src->layout)
++        return 0;
++    if (src->label && src->label[0] && (unsigned char)src->label[0] < 128)
++        base = (int)(unsigned char)src->label[0];
++    for (k = src->layout->keys; k->type != Last; k++) {
++        if (k->type != Copy || !capstan_accent_wanted(k->code))
++            continue;
++        if (n < CAPSTAN_ACCENT_MAX)
++            cps[n++] = k->code;
++    }
++    n = capstan_accent_sort(base, cps, n, CAPSTAN_ACCENT_MAX);
++    for (int i = 0; i < n; i++) {
++        struct key *hit = NULL;
++        for (k = src->layout->keys; k->type != Last; k++) {
++            if (k->type == Copy && k->code == cps[i]) {
++                hit = k;
++                break;
++            }
++        }
++        if (!hit)
++            continue;
++        kb->accents[kb->accent_n].label = hit->label;
++        kb->accents[kb->accent_n].shift_label = hit->shift_label;
++        kb->accents[kb->accent_n].code = hit->code;
++        kb->accents[kb->accent_n].shift_code = hit->code_mod;
++        kb->accent_n++;
++    }
++    return kb->accent_n;
++}
++
++static void
++kbd_layout_accent_bar(struct kbd *kb)
++{
++    struct key *src = kb->accent_src;
++    int n, pad, gap, kw, kh, pw, ph, px, py, i;
++
++    if (!src || kb->accent_n <= 0)
++        return;
++    n = kb->accent_n;
++    pad = 6;
++    gap = 4;
++    kh = (int)src->h;
++    kw = (int)src->w;
++    if (kw < (int)src->h)
++        kw = (int)src->h;
++    pw = pad * 2 + n * kw + (n - 1) * gap;
++    ph = pad * 2 + kh;
++    px = (int)src->x + (int)src->w / 2 - pw / 2;
++    if (px < 4)
++        px = 4;
++    if (px + pw > (int)kb->w - 4)
++        px = (int)kb->w - 4 - pw;
++    if (px < 4)
++        px = 4;
++    py = (int)src->y - ph - 6;
++    if (py < 4)
++        py = 4;
++    for (i = 0; i < n; i++) {
++        kb->accents[i].x = px + pad + i * (kw + gap);
++        kb->accents[i].y = py + pad;
++        kb->accents[i].w = kw;
++        kb->accents[i].h = kh;
++    }
++}
++
++static void
++kbd_draw_accents(struct kbd *kb)
++{
++    struct clr_scheme *scheme;
++    int i, x, y, w, h, pad = 6;
++    const char *label;
++    int shifted;
++
++    if (!kb->accent_open || kb->accent_n <= 0)
++        return;
++    scheme = &kb->schemes[0];
++    x = kb->accents[0].x - pad;
++    y = kb->accents[0].y - pad;
++    w = kb->accents[kb->accent_n - 1].x + kb->accents[kb->accent_n - 1].w + pad - x;
++    h = kb->accents[0].h + pad * 2;
++    drw_fill_rectangle(kb->surf, scheme->bg, x, y, w, h, scheme->rounding ? scheme->rounding + 2 : 8);
++    shifted = (kb->mods & Shift) || (kb->mods & CapsLock);
++    for (i = 0; i < kb->accent_n; i++) {
++        Color fill = (i == kb->accent_hover) ? (kb->show_highlight ? scheme->high : scheme->fg) : scheme->fg;
++        Color text = (i == kb->accent_hover && kb->show_highlight) ? scheme->text_press : scheme->text;
++        draw_inset(kb->surf, kb->accents[i].x, kb->accents[i].y,
++                   kb->accents[i].w, kb->accents[i].h, KBD_KEY_BORDER,
++                   fill, scheme->rounding);
++        label = shifted && kb->accents[i].shift_label ? kb->accents[i].shift_label : kb->accents[i].label;
++        drw_draw_text(kb->surf, text, kb->accents[i].x, kb->accents[i].y,
++                      kb->accents[i].w, kb->accents[i].h, KBD_KEY_BORDER, label,
++                      scheme->font_description);
++    }
++}
++
++static int
++kbd_accent_at(struct kbd *kb, int x, int y)
++{
++    int i;
++    if (!kb->accent_open)
++        return -1;
++    for (i = 0; i < kb->accent_n; i++) {
++        if (x >= kb->accents[i].x && x < kb->accents[i].x + kb->accents[i].w
++            && y >= kb->accents[i].y && y < kb->accents[i].y + kb->accents[i].h)
++            return i;
++    }
++    return -1;
++}
++
++void
++kbd_open_accents(struct kbd *kb)
++{
++    if (!kb->pending_key)
++        return;
++    if (kb->accent_n <= 0 && kbd_collect_accents(kb, kb->pending_key) <= 0)
++        return;
++    kb->accent_src = kb->pending_key;
++    kb->accent_open = 1;
++    kb->accent_hover = -1;
++    kbd_layout_accent_bar(kb);
++    kbd_draw_layout(kb);
++}
++
++static void
++kbd_close_accents(struct kbd *kb)
++{
++    kb->accent_open = 0;
++    kb->accent_src = NULL;
++    kb->accent_hover = -1;
++}
++
++void
++kbd_cancel_pending(struct kbd *kb)
++{
++    int redraw = (kb->pending_key != NULL) || kb->accent_open;
++    kb->pending_key = NULL;
++    kbd_close_accents(kb);
++    if (redraw)
++        kbd_draw_layout(kb);
++}
++
++static void
++kbd_emit_copy_chr(struct kbd *kb, uint32_t code, uint32_t shift_code, uint32_t time)
++{
++    uint32_t ch = (kb->mods & Shift) && shift_code ? shift_code : code;
++    const char *keymap = kb->layout && kb->layout->keymap_name ? kb->layout->keymap_name : "latin";
++
++    if (!ch || !kb->vkbd)
++        return;
++    create_and_upload_keymap(kb, keymap, ch);
++    zwp_virtual_keyboard_v1_modifiers(kb->vkbd, kb->mods, 0, 0, 0);
++    zwp_virtual_keyboard_v1_key(kb->vkbd, time, 127, WL_KEYBOARD_KEY_STATE_PRESSED);
++    zwp_virtual_keyboard_v1_key(kb->vkbd, time, 127, WL_KEYBOARD_KEY_STATE_RELEASED);
++    create_and_upload_keymap(kb, keymap, 0);
++}
++
++static void
++kbd_emit_pending_base(struct kbd *kb, uint32_t time)
++{
++    struct key *k = kb->pending_key;
++    kb->pending_key = NULL;
++    kbd_close_accents(kb);
++    if (!k)
++        return;
++    kb->emitting = 1;
++    kbd_press_key(kb, k, time);
++    kbd_unpress_key(kb, time);
++    kb->emitting = 0;
++}
++
+ void
+ kbd_press_key(struct kbd *kb, struct key *k, uint32_t time)
+ {
+@@ -437,6 +670,21 @@
+         }
+     }
+ 
++    if (k->type == Hide) {
++        if (kb->request_hide)
++            kb->request_hide(kb, time);
++        return;
++    }
++    if (k->type == Code && k->layout && !kb->emitting
++        && kbd_collect_accents(kb, k) > 0) {
++        kb->pending_key = k;
++        kb->press_start_ms = monotime();
++        kb->accent_open = 0;
++        kb->accent_hover = -1;
++        kbd_draw_key(kb, k, Press);
++        return;
++    }
++
+     switch (k->type) {
+     case Code:
+         if (k->code_mod) {
+@@ -721,13 +969,15 @@
+             continue;
+         }
+         if ((next_key->type == Mod && kb->mods & next_key->code) ||
+-            (next_key->type == Compose && kb->compose)) {
++            (next_key->type == Compose && kb->compose) ||
++            next_key == kb->pending_key || next_key == kb->accent_src) {
+             kbd_draw_key(kb, next_key, Press);
+         } else {
+             kbd_draw_key(kb, next_key, None);
+         }
+         next_key++;
+     }
++    kbd_draw_accents(kb);
+ }
+ 
+ void
+diff -ruN a/keyboard.h b/keyboard.h
+--- a/keyboard.h	2026-10-27 19:41:07.000000000 +0000
++++ b/keyboard.h	2026-11-16 19:19:17.433380713 +0000
+@@ -24,6 +24,7 @@
+ 	NextLayer, // Layout switch to the next layout in the layers sequence
+ 	Compose,   // Compose modifier key, switches to a specific associated layout
+ 	           // upon next keypress
++	Hide,      // Capstan: hide the keyboard (down-chevron)
+ 	EndRow,    // Incidates the end of a key row
+ 	Last,      // Indicated the end of a layout
+ };
+@@ -121,6 +122,22 @@
+ 	int64_t last_press_offset; // Delta between processor and compositor time during `last_press`
+ 
+ 	struct layout *layouts;
++	/* Capstan: hide callback, delayed long-press, accent popup. */
++	void (*request_hide)(struct kbd *kb, uint32_t time);
++	struct key *pending_key;
++	struct key *accent_src;
++	int64_t press_start_ms;
++	int emitting;
++	int accent_open;
++	int accent_n;
++	int accent_hover;
++	struct {
++		const char *label;
++		const char *shift_label;
++		uint32_t code;
++		uint32_t shift_code;
++		int x, y, w, h;
++	} accents[10];
+ 	struct Output *output; //only used to keep track of landscape flipping, never dereferenced
+ 	enum layout_id *layers;
+ 	enum layout_id *landscape_layers;
+@@ -156,6 +173,9 @@
+ double kbd_get_row_length(struct key *k);
+ void kbd_next_layer(struct kbd *kb, struct key *k, bool invert);
+ void kbd_switch_layout(struct kbd *kb, struct layout *l, size_t layer_index);
++void kbd_cancel_pending(struct kbd *kb);
++void kbd_open_accents(struct kbd *kb);
++int kbd_collect_accents(struct kbd *kb, struct key *k);
+ void create_and_upload_keymap(struct kbd *kb, const char *name, uint32_t comp_unichr);
+ int64_t monotime();
+ 
+diff -ruN a/layout.mobintl.h b/layout.mobintl.h
+--- a/layout.mobintl.h	2026-10-27 19:41:07.000000000 +0000
++++ b/layout.mobintl.h	2026-11-16 19:19:17.433380713 +0000
+@@ -234,7 +234,7 @@
+   {"", "", 0.0, EndRow},
+ 
+   {"⌨͕", "⌨͔", 1.5, NextLayer, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
++  {"⌄", "⌄", 1.0, Hide, .scheme = 1},
+   {",", "'", 1.0, Code, KEY_COMMA, &layouts[ComposeMath]},
+   {"", "Tab", 4.0, Code, KEY_SPACE},
+   {".", "?", 1.0, Code, KEY_DOT, &layouts[ComposePunctuation]},
+@@ -308,7 +308,7 @@
+   {"", "", 0.0, EndRow},
+ 
+   {"⌨͕", "⌨͔", 1.5, NextLayer, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
++  {"⌄", "⌄", 1.0, Hide, .scheme = 1},
+   {",", "'", 1.0, Code, KEY_COMMA, &layouts[ComposeMath]},
+   {"", "Tab", 4.0, Code, KEY_SPACE},
+   {".", "?", 1.0, Code, KEY_DOT, &layouts[ComposePunctuation]},
+@@ -467,7 +467,7 @@
+   {"", "", 0.0, EndRow},
+ 
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
++  {"⌄", "⌄", 1.0, Hide, .scheme = 1},
+   {"Ctr", "Ctr", 1.0, Mod, Ctrl, .scheme = 1},
+   {"-", "_", 0.75, Code, KEY_MINUS, &layouts[ComposeMath]},
+   {",", "'", 0.75, Code, KEY_COMMA, &layouts[ComposeBracket]},
+@@ -563,7 +563,7 @@
+   {"", "", 0.0, EndRow},
+ 
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
++  {"⌄", "⌄", 1.0, Hide, .scheme = 1},
+   {",", "'", 1.0, Code, KEY_EQUAL, &layouts[ComposeMath]},
+   {"", "Tab", 4.0, Code, KEY_SPACE},
+   {".", "?", 1.0, Code, KEY_SLASH, &layouts[ComposePunctuation]},
+@@ -628,7 +628,7 @@
+ 
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
+   {"⇧", "⇫", 1.0, Mod, Shift, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
++  {"⌄", "⌄", 1.0, Hide, .scheme = 1},
+   {"", "Tab", 5.0, Code, KEY_SPACE},
+   {"Enter", "Enter", 2.0, Code, KEY_ENTER, .scheme = 1},
+ 
+@@ -688,7 +688,7 @@
+ 
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
+   {"⇧", "⇫", 1.0, Mod, Shift, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
++  {"⌄", "⌄", 1.0, Hide, .scheme = 1},
+   {"", "Tab", 5.0, Code, KEY_SPACE},
+   {"Enter", "Enter", 2.0, Code, KEY_ENTER, .scheme = 1},
+ 
+@@ -752,7 +752,7 @@
+   {"", "", 0.0, EndRow},
+ 
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
++  {"⌄", "⌄", 1.0, Hide, .scheme = 1},
+   {".", "،", 1.0, Code, KEY_DOT, &layouts[ComposePunctuation]},
+   {"", "Tab", 4.0, Code, KEY_SPACE},
+   {"⥣", "↥", 1.0, Code, KEY_GRAVE},
+@@ -863,7 +863,7 @@
+   {"", "", 0.0, EndRow},
+ 
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
++  {"⌄", "⌄", 1.0, Hide, .scheme = 1},
+   {",", "\"", 1.0, Code, KEY_APOSTROPHE, &layouts[ComposeMath]},
+   {"", "Tab", 3.5, Code, KEY_SPACE},
+   {".", "?", 1.0, Code, KEY_SLASH, &layouts[ComposePunctuation]},
+@@ -1150,7 +1150,7 @@
+   {"", "", 0.0, EndRow},
+ 
+   {"⌨͕", "⌨͔", 1.0, NextLayer, .scheme = 1},
+-  {"Cmp", "Cmp", 1.0, Compose, .scheme = 1},
++  {"⌄", "⌄", 1.0, Hide, .scheme = 1},
+   {"Ctr", "Ctr", 1.0, Mod, Ctrl, .scheme = 1},
+   {",", "'", 1.0, Code, KEY_COMMA, &layouts[ComposeMath]},
+   {"", "Tab", 5.0, Code, KEY_SPACE},
+diff -ruN a/main.c b/main.c
+--- a/main.c	2026-10-27 19:41:07.000000000 +0000
++++ b/main.c	2026-11-16 19:30:06.192420459 +0000
+@@ -18,6 +18,7 @@
+ #include <wchar.h>
+ 
+ #include "keyboard.h"
++#include "capstan.h"
+ #include "config.h"
+ 
+ /* lazy die macro */
+@@ -83,6 +84,52 @@
+ 
+ 
+ 
++static int cap_x0 = -1, cap_y0 = -1, cap_tracking;
++
++static void hide(void);
++
++static void
++capstan_request_hide(struct kbd *kb, uint32_t time)
++{
++    if (kb && kb->vkbd) {
++        zwp_virtual_keyboard_v1_key(kb->vkbd, time, KEY_ESC,
++                                    WL_KEYBOARD_KEY_STATE_PRESSED);
++        zwp_virtual_keyboard_v1_key(kb->vkbd, time, KEY_ESC,
++                                    WL_KEYBOARD_KEY_STATE_RELEASED);
++        if (display)
++            wl_display_flush(display);
++    }
++    hide();
++}
++
++static void
++cap_press_xy(int x, int y)
++{
++    cap_x0 = x;
++    cap_y0 = y;
++    cap_tracking = 1;
++}
++
++static int
++cap_maybe_hide(uint32_t time, int x, int y)
++{
++    if (!cap_tracking)
++        return 0;
++    if (capstan_hide_swipe(cap_x0, cap_y0, x, y, (int)keyboard.h, keyboard.scale)) {
++        cap_tracking = 0;
++        kbd_cancel_pending(&keyboard);
++        capstan_request_hide(&keyboard, time);
++        return 1;
++    }
++    return 0;
++}
++
++static void
++cap_release(void)
++{
++    cap_tracking = 0;
++}
++
+ /* event handler prototypes */
+ static void wl_pointer_enter(void *data, struct wl_pointer *wl_pointer,
+                              uint32_t serial, struct wl_surface *surface,
+@@ -265,6 +312,7 @@
+ 
+     touch_x = wl_fixed_to_int(x);
+     touch_y = wl_fixed_to_int(y);
++    cap_press_xy((int)touch_x, (int)touch_y);
+ 
+     kbd_unpress_key(&keyboard, time);
+ 
+@@ -286,6 +334,7 @@
+         return;
+     }
+ 
++    cap_release();
+     kbd_release_key(&keyboard, time);
+ }
+ 
+@@ -302,6 +351,8 @@
+     touch_x = wl_fixed_to_int(x);
+     touch_y = wl_fixed_to_int(y);
+ 
++    if (cap_maybe_hide(time, (int)touch_x, (int)touch_y))
++        return;
+     kbd_motion_key(&keyboard, time, touch_x, touch_y);
+ }
+ 
+@@ -353,6 +404,8 @@
+     cur_y = wl_fixed_to_int(surface_y);
+ 
+     if (cur_press) {
++        if (cap_maybe_hide(time, cur_x, cur_y))
++            return;
+         kbd_motion_key(&keyboard, time, cur_x, cur_y);
+     }
+ }
+@@ -370,7 +423,10 @@
+ 
+     if (cur_press) {
+         kbd_unpress_key(&keyboard, time);
++        if (cur_x >= 0 && cur_y >= 0)
++            cap_press_xy(cur_x, cur_y);
+     } else {
++        cap_release();
+         kbd_release_key(&keyboard, time);
+     }
+ 
+@@ -1256,6 +1312,7 @@
+ 
+     kbd_init(&keyboard, (struct layout *)&layouts, layer_names_list,
+              landscape_layer_names_list);
++    keyboard.request_hide = capstan_request_hide;
+ 
+     if (im_mgr != NULL) {
+         struct zwp_input_method_v2 *input_method =
+@@ -1298,8 +1355,22 @@
+     }
+ 
+     while (run_display) {
++        int timeout = -1;
++
+         wl_display_flush(display);
+-        poll(fds, 2, -1);
++        if (keyboard.pending_key && !keyboard.accent_open) {
++            int64_t left = keyboard.press_start_ms + CAPSTAN_LONGPRESS_MS - monotime();
++            if (left < 0)
++                left = 0;
++            if (left > 2000)
++                left = 2000;
++            timeout = (int)left;
++        }
++        poll(fds, 2, timeout);
++        if (keyboard.pending_key && !keyboard.accent_open
++            && monotime() >= keyboard.press_start_ms + CAPSTAN_LONGPRESS_MS) {
++            kbd_open_accents(&keyboard);
++        }
+ 
+         if (fds[WAYLAND_FD].revents & POLLIN)
+             wl_display_dispatch(display);
+diff -ruN a/tests/test_capstan.c b/tests/test_capstan.c
+--- a/tests/test_capstan.c	1970-01-01 01:00:00.000000000 +0100
++++ b/tests/test_capstan.c	2026-11-16 19:18:13.869534603 +0000
+@@ -0,0 +1,82 @@
++#include "../capstan.h"
++#include <stdio.h>
++#include <string.h>
++
++static int failed;
++
++static void
++ok(int cond, const char *msg)
++{
++	if (!cond) {
++		fprintf(stderr, "FAIL: %s\n", msg);
++		failed++;
++	}
++}
++
++int
++main(void)
++{
++	/* Scale 2 (sway): 28 design px -> 14 logical, 80 design -> 40 logical. */
++	ok(!capstan_hide_swipe(100, 200, 100, 230, 260, 2.0),
++	   "short downward swipe is not a hide");
++	ok(capstan_hide_swipe(100, 100, 100, 160, 260, 2.0),
++	   "clear downward swipe hides");
++	ok(!capstan_hide_swipe(100, 100, 200, 160, 260, 2.0),
++	   "mostly-horizontal swipe is not a hide");
++	ok(!capstan_hide_swipe(100, 250, 100, 259, 260, 2.0),
++	   "start in the bottom 14-px band is ignored (scale 2)");
++	/* 250 >= 260-14=246, so in band. */
++	ok(!capstan_hide_swipe(100, 246, 100, 259, 260, 2.0),
++	   "exactly in the bottom band is ignored");
++	ok(capstan_hide_swipe(100, 245, 100, 245 + 40, 260, 2.0),
++	   "just above the band with min travel hides");
++	ok(!capstan_hide_swipe(100, 100, 100, 50, 260, 2.0),
++	   "upward swipe is not a hide");
++
++	/* Scale 1: band 28, min 80. */
++	ok(!capstan_hide_swipe(10, 400, 10, 500, 416, 1.0),
++	   "start in bottom 28 px (scale 1) is ignored");
++	ok(capstan_hide_swipe(10, 300, 10, 400, 416, 1.0),
++	   "100 px down from above the band hides at scale 1");
++
++	ok(capstan_accent_wanted(0x00E3), "ã is wanted");
++	ok(capstan_accent_wanted(0x00F5), "õ is wanted");
++	ok(capstan_accent_wanted(0x00E7), "ç is wanted");
++	ok(capstan_accent_wanted(0x00F1), "ñ is wanted");
++	ok(capstan_accent_wanted(0x00FC), "ü is wanted");
++	ok(capstan_accent_wanted(0x00E0), "à is wanted");
++	ok(capstan_accent_wanted(0x00DF), "ß is wanted");
++	ok(capstan_accent_wanted(0x00C1), "Á folds to wanted");
++	ok(!capstan_accent_wanted(0x03B1), "Greek alpha is not wanted");
++	ok(!capstan_accent_wanted('a'), "plain a is not an accent");
++
++	uint32_t order[10];
++	int n = capstan_accent_order('a', order, 10);
++	ok(n >= 5, "letter a has several accents");
++	ok(order[0] == 0x00E0 && order[1] == 0x00E1 && order[2] == 0x00E2
++	       && order[3] == 0x00E3 && order[4] == 0x00E4,
++	   "a order is à á â ã ä");
++	ok(capstan_accent_order('q', order, 10) == 0, "q has no accents");
++
++	/* Sort a scrambled compose row into preferred order, drop Greek. */
++	uint32_t cps[] = { 0x03B1, 0x00E4, 0x00E0, 0x00E3, 0x00E1, 0x00E2 };
++	int sn = capstan_accent_sort('a', cps, 6, 10);
++	ok(sn == 5, "Greek dropped from a-list");
++	ok(cps[0] == 0x00E0 && cps[1] == 0x00E1 && cps[2] == 0x00E2
++	       && cps[3] == 0x00E3 && cps[4] == 0x00E4,
++	   "sorted à á â ã ä");
++
++	uint32_t oc[8];
++	ok(capstan_accent_order('c', oc, 8) == 1 && oc[0] == 0x00E7, "c is ç");
++	ok(capstan_accent_order('n', oc, 8) == 1 && oc[0] == 0x00F1, "n is ñ");
++	ok(capstan_accent_order('s', oc, 8) == 1 && oc[0] == 0x00DF, "s is ß");
++	n = capstan_accent_order('o', oc, 8);
++	ok(n >= 5 && oc[3] == 0x00F5 && oc[4] == 0x00F6, "o includes õ ö");
++
++	if (failed) {
++		fprintf(stderr, "%d test(s) failed\n", failed);
++		return 1;
++	}
++	puts("test_capstan: ok");
++	return 0;
++}

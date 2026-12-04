@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# systemd-networkd reads .network files only at start or reload: without this, a wlan0 that appears after an
+# install or upgrade stays "unmanaged" (no DHCP) until the next boot. Nothing here starts a radio.
+_capstan_radio_reload() {
+  if systemctl is-active --quiet systemd-networkd 2>/dev/null; then
+    networkctl reload 2>/dev/null || true
+  fi
+}
+
+post_install() {
+  _capstan_radio_reload
+}
+
+post_upgrade() {
+  _capstan_radio_reload
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Bind the NW-WM1AM2 ST7703 panel to imx-drm and link it as /run/capstan/panel-card
+DefaultDependencies=no
+After=systemd-tmpfiles-setup-dev-early.service systemd-modules-load.service
+Before=capstan-sway.service capstan-hyprland.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/capstan-display
+[Install]
+WantedBy=multi-user.target

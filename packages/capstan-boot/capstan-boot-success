@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+# Mark the current A/B slot as successfully booted (Android bootloader_control in misc).
+# Touches only the 32-byte struct at offset 2048 of misc; refuses on bad magic/CRC.
+import os
+import re
+import struct
+import sys
+import zlib
+import time
+MISC = "/dev/disk/by-partlabel/misc"
+OFF, LEN = 2048, 32
+BACKUP_DIR = "/var/lib/capstan/boot-success"
+cmd = open("/proc/cmdline").read()
+m = re.search(r"androidboot\.slot_suffix=_([ab])", cmd)
+if not m:
+    print("no androidboot.slot_suffix on the kernel command line; doing nothing"); sys.exit(0)
+idx = "ab".index(m.group(1))
+with open(MISC, "rb") as f:
+    f.seek(OFF); buf = bytearray(f.read(LEN))
+if buf[4:8] != b"BCAB" or buf[8] != 1:
+    print("bootloader_control magic/version mismatch; doing nothing", buf[4:9].hex()); sys.exit(1)
+if struct.unpack("<I", buf[28:32])[0] != zlib.crc32(bytes(buf[:28])):
+    print("bootloader_control CRC mismatch; doing nothing"); sys.exit(1)
+p = 12 + 2 * idx
+b = buf[p]
+prio, tries, ok = b & 0xF, (b >> 4) & 7, b >> 7
+print(f"slot {'ab'[idx]}: priority {prio} tries {tries} successful {ok}")
+if ok and tries >= 1:
+    print("already marked successful"); sys.exit(0)
+os.makedirs(BACKUP_DIR, exist_ok=True)
+with open(f"{BACKUP_DIR}/bootctrl-{time.strftime('%Y%m%d-%H%M%S')}.bin", "wb") as f:
+    f.write(buf)
+buf[p] = prio | (1 << 4) | 0x80  # tries_remaining=1, successful_boot=1 (what AOSP markBootSuccessful does)
+buf[28:32] = struct.pack("<I", zlib.crc32(bytes(buf[:28])))
+fd = os.open(MISC, os.O_WRONLY | os.O_SYNC)
+try:
+    os.lseek(fd, OFF, 0); assert os.write(fd, bytes(buf)) == LEN; os.fsync(fd)
+finally:
+    os.close(fd)
+with open(MISC, "rb") as f:
+    f.seek(OFF); chk = f.read(LEN)
+print("written and verified" if chk == bytes(buf) else "VERIFY FAILED", chk.hex())
+sys.exit(0 if chk == bytes(buf) else 1)

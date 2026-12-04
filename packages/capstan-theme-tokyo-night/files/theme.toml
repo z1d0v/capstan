@@ -1,0 +1,41 @@
+# Capstan theme manifest for Tokyo Night.
+# Icons in icons/ are auto-discovered; layout template comes from Modern / capstan_ui.template.
+[theme]
+id = "tokyo-night"
+name = "Tokyo Night"
+description = "The Tokyo Night palette from Omarchy: indigo night, soft neon accents and painted rainy Tokyo scenes, from a neon skyline to a lamplit listening bar; full width like Modern."
+author = "Capstan (palette from Omarchy / Tokyo Night)"
+version = "3"
+license = "MIT (palette) + CC0 (Capstan artwork)"
+
+[fonts]
+family = "IBM Plex Sans"
+body_weight = 400
+title_weight = 500
+content_weight = 400
+ui = "IBM Plex Sans"
+ui_weight = 400
+mono = "DejaVu Sans Mono"
+mono_weight = 400
+display = "IBM Plex Sans"
+display_weight = 500
+
+[layout]
+radius = 8
+radius_small = 4
+border_size = 2
+button_style = "rounded"
+control_style = "pads"
+progress_height = 3
+
+[wallpaper]
+default = "halation"
+file = "backgrounds/halation"
+mode = "fill"
+options = [
+  { id = "halation",      name = "Halation",      file = "backgrounds/halation" },
+  { id = "spectrum-city", name = "Spectrum city", file = "backgrounds/spectrum-city" },
+  { id = "last-train",    name = "Last train",    file = "backgrounds/last-train" },
+  { id = "snow-canal",    name = "Snow canal",    file = "backgrounds/snow-canal" },
+  { id = "listening-bar", name = "Listening bar", file = "backgrounds/listening-bar" },
+]

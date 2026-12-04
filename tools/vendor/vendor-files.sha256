@@ -1,0 +1,55 @@
+# Sony files Capstan needs but can't redistribute. Hashes for firmware 1.09.00 (NW-WM1AM2). Format: sha256  install-path
+# Initramfs + rootfs: MD6000 (DSD/RME FPGA) bitstream
+6a07c7080c85e0fcf694fe86faf99ec44293379276708b0b05fefc2d5e2cf652  usr/lib/firmware/dsd_rme_fw.bit
+# CXD3778GF volume/tone tables (capstan-dac-tables)
+5625566edaaa4d6d27b1e7ccf4393e86f9d3de0dbeefd8a7047a59b9364931dd  var/lib/capstan/dac/ov_1298.tbl
+74b8daff0a737047b1f8cbfe73c897eabfed6b2271670881283278c8320f049a  var/lib/capstan/dac/ov_1298_cew.tbl
+74240025eda90e790d6a0b7c0ab8325957ee5d90f13bcdcaef4d7242a13cc6b8  var/lib/capstan/dac/ov_dsd_1298.tbl
+422b84e408a257f34c4673aeaa51f1b3a051b8b945a4d9103a62cb0acb762d7f  var/lib/capstan/dac/ov_dsd_1298_cew.tbl
+9f4ab75b28c31d038972c179d3e9a0a6069b53c4809395df897dd370b260089a  var/lib/capstan/dac/tc_1298.tbl
+# Touch controller (cyttsp5)
+26c7b6d5825bd1cb74b7a0d0d8269ff564c1c77c5537943ffe169b0d5b9bd4fc  usr/lib/firmware/cyttsp5_fw.bin
+# Wi-Fi (QCA9377, qcacld) and Bluetooth
+8d37c32dc605258cebc86e2de61f5b0ac0ac143bbcbb7c6489f255d1f31b4382  usr/lib/firmware/qwlan30.bin
+269d9d3d2db0926b3a80fa1ae46404d80c7a5842a2c97d3451aa5774b4bb675d  usr/lib/firmware/otp30.bin
+df7330b9e4cc81d847c39a4abb739b8de252583e5891655bfbf43c4586e1636a  usr/lib/firmware/utf30.bin
+5db8f2d26246905c1bc26d917dcbe23243844987be8bfa10a4ba72f49fa1ba90  usr/lib/firmware/utfbd30.bin
+5db8f2d26246905c1bc26d917dcbe23243844987be8bfa10a4ba72f49fa1ba90  usr/lib/firmware/bdwlan30.bin
+c775816ffe52f0ebf0ed5089f75bd92ad258e56ef4a234bca420d0cf8fe83ede  usr/lib/firmware/bdwlan30_0100.bin
+825bdbfcd1d6fdc3a84b8759b0188830fda76a607914f9a08165f0fd39438c11  usr/lib/firmware/bdwlan30_0101.bin
+a36bc8541269f6b3a8f40060ccb7e23771a238ec1d6c53dbf6a5a50fe7b4776c  usr/lib/firmware/bdwlan30_0102.bin
+87e538ad2ead3617bd26495094bd10b4e5e554801a0352e8ce1ccb7237c99045  usr/lib/firmware/bdwlan30_0103.bin
+26c30912672a8c63d85803e000409c33ed7ed5b4bd6ece186428ed878a134b17  usr/lib/firmware/bdwlan30_0104.bin
+7c616212dcc4d1a0804432897d67cb162d21009b9d146a25ea3acbfe4f67fa8b  usr/lib/firmware/bdwlan30_0105.bin
+c775816ffe52f0ebf0ed5089f75bd92ad258e56ef4a234bca420d0cf8fe83ede  usr/lib/firmware/bdwlan30_0200.bin
+825bdbfcd1d6fdc3a84b8759b0188830fda76a607914f9a08165f0fd39438c11  usr/lib/firmware/bdwlan30_0201.bin
+a36bc8541269f6b3a8f40060ccb7e23771a238ec1d6c53dbf6a5a50fe7b4776c  usr/lib/firmware/bdwlan30_0202.bin
+87e538ad2ead3617bd26495094bd10b4e5e554801a0352e8ce1ccb7237c99045  usr/lib/firmware/bdwlan30_0203.bin
+26c30912672a8c63d85803e000409c33ed7ed5b4bd6ece186428ed878a134b17  usr/lib/firmware/bdwlan30_0204.bin
+7c616212dcc4d1a0804432897d67cb162d21009b9d146a25ea3acbfe4f67fa8b  usr/lib/firmware/bdwlan30_0205.bin
+5c0e7fb83b2f1e88f195b81834c183f78a424e81d575bbf64a621db006716b32  usr/lib/firmware/nvm_tlv_3.2.bin
+42a0be9adfa3d7d43742c93e84e309ff716871a89093c44e2175e75606882e00  usr/lib/firmware/rampatch_tlv_3.2.tlv
+# Wi-Fi driver settings (qcacld reads wlan/qcom_cfg_0<model>0<n>.ini; all board variants are the same file)
+a2a99a3256ce0aa7958fadb5c63b4294d10e0afa2d63a1c9da731db61c887caa  usr/lib/firmware/wlan/qcom_cfg.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0100.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0101.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0102.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0103.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0104.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0105.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0200.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0201.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0202.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0203.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0204.ini
+1a025e0e1916b6bf62d0535462c73d55c31abe7d4e003ea45feb16129bf16ffd  usr/lib/firmware/wlan/qcom_cfg_0205.ini
+#@optional
+# DSEE Ultimate (capstan-effects-am2's dsee-am2 plugin): the library from the system partition, the model and
+# its config from the vendor partition. Optional: without them the plugin reports itself unavailable.
+e3687b34eb7e5b7dcfe70387a8b02f0fdcb483b6d5cad71b6be6716c434b70f8  var/lib/capstan/vendor/dsee/libIzmEffectProcessor.so
+dfc87d4b071c8b6a295690daefc2df889e827c393ae0411d54bcd14d5d3956f4  var/lib/capstan/vendor/dsee/DseeAi_ICX1293.bin
+ab7841e844f83d9a7dc5dc63c757b8d3d4a43940a20bf061e39a4b3d73cce4f7  var/lib/capstan/vendor/dsee/DseeAi_ICX1293.dcfg
+# Vinyl (capstan-effects-am2's vinyl-am2 plugin, the Vinyl Processor sound adjustment): the Vinyl Processor's settings
+# from the vendor partition (/vendor/etc/vinylcoeff.csv). Optional: without it Vinyl isn't offered.
+3817b64c64c71c7e356b4fcdf9f988a1875ddcb898cd2f7e2704b3b10fe851c6  var/lib/capstan/vendor/vinyl/vinylcoeff.csv
+#@required

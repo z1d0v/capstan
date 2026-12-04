@@ -1,0 +1,16 @@
+# Local lint config for the Capstan UI tree.
+# This is not a CI gate; do not mass-fix to satisfy the default rule set.
+
+target-version = "py313"
+line-length = 120
+extend-exclude = ["tests/Music", "tools/library"]
+
+[lint]
+# Keep ruff's default selection for anyone who wants a report.
+# Blind excepts and quoted dbus-next annotations are common here.
+
+
+[lint.per-file-ignores]
+# dbus-next reads D-Bus signatures (b, s, as, a{sv}, ...) from annotations.
+# Those are not Python types; even quoted they trip F821/F722.
+"capstan-player/capstan_player/mpris.py" = ["F821", "F722"]

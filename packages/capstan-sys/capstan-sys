@@ -1,0 +1,3121 @@
+#!/usr/bin/env python3
+# capstan-sys -- battery, brightness, screen-timeout and power helper
+# for the Sony NW-WM1AM2 / NW-WM1ZM2 on Capstan.
+#
+# No dependencies beyond the Python standard library and systemd (systemctl).
+#
+# Status is written atomically to /run/capstan/system.json (tmp + rename)
+# on power_supply uevents and every 30 s. Unprivileged access is via
+# /run/capstan/sys.sock (0660 root:audio), the same group as
+# capstan-audio-route. the session user is already in audio.
+#
+# Sysfs (NW-WM1AM2, live 14 Nov 2026):
+#   battery:  /sys/class/power_supply/battery
+#             ON Semi LC709204 at i2c-1 0x0b (shes,lc709204)
+#             capacity, status, voltage_now (uV), temp (0.1 C),
+#             charge_full / charge_counter (uAh). No current_now.
+#   charger:  /sys/class/power_supply/bq25898-charger
+#             TI BQ25898 (ti,bq25898-icx), type=USB, online, status
+#   care:     /sys/bus/i2c/devices/3-006b/care_mode (bq25898-icx-charger, 0644, read 0 on 16 Nov 2026)
+#             1 = Sony's battery care: charge regulation 4.208 V instead of 4.320 V
+#   USB-C:    /sys/class/power_supply/tcpm-source-psy-1-0050  (online)
+#   backlight:/sys/class/backlight/pwm_backlight
+#             brightness, actual_brightness, max_brightness=255, bl_power
+#   suspend:  /sys/power/state = "freeze mem"
+#             /sys/power/mem_sleep = "s2idle [deep]"
+#             capstan-sys never writes these; suspend goes through systemctl.
+#
+# Brightness is never set fully black: the floor is about 5% of max.
+# The last level is persisted in /var/lib/capstan/brightness and restored
+# at daemon start. bl_power is left alone (capstan-input owns screen on/off).
+#
+# Screen timeout (idle): the daemon reads the gpio-keys, power-key and
+# touchscreen evdev nodes (read-only, never grabbed) and the DSI-1 DPMS
+# state. After timeout - dim-before seconds (default 15) without input it dims the backlight
+# to the dim level (not persisted); any input restores the level. At the
+# timeout it asks capstan-input to turn the screen off (SIGRTMIN+1, fallback
+# `capstan-input off`). Screen on (`display mode active`, resume) signals the resident capstan-input daemon
+# (SIGRTMIN+2, 0.1.0-28) when its /run/capstan/input.pid names a process that catches that signal (capstan-input
+# 0.1.0-8+, checked in /proc/<pid>/status SigCgt, so an older capstan-input is never sent a signal it would die of);
+# otherwise, or if DRM DPMS is not On within 1.5 s, `capstan-input on` as before. Measured on 6.18 (23 Nov 2026):
+# DPMS On ~0.06 s after the request instead of ~0.42 s (the CLI launch). That idle path is DPMS-only: capstan-input
+# must not write bl_power=4 if the compositor's DPMS call times out. The saved brightness is put back once
+# the panel is off (DRM DPMS Off, or bl_power blanked), so the next wake
+# is not dim. capstan-sys itself does not call the compositor except on
+# resume, when a first capstan-input 'on' has left DRM DPMS Off: it retries
+# once with `capstan-compositor dpms on`. `session compositor` still runs
+# capstan-compositor session. Hold ON is free: capstan-input grabs keys +
+# touch under hold, so they never count as activity.
+# Timeout 0 = never. `timeout disable` pauses it (persisted in
+# /var/lib/capstan/screen_timeout_enabled; missing file = enabled), and
+# /run/capstan/idle-inhibit (any process may create it) pauses it too.
+#
+# Playback outside MPD (generic hook, 0.6.0-9.4): /run/capstan/playback.d/ (tmpfiles: 1770 root:capstan, so the
+# session user can write it). A player that plays audio without MPD creates one regular file there, named after
+# itself (e.g. "capstan-stream"), whose first line is its PID. While at least one entry names a live process,
+# auto-suspend treats playback as active, exactly like MPD "play" (reason "playing: <names>"). The screen timeout
+# is not affected. Entries whose PID is gone (crash) are ignored, never deleted here. The player removes its own
+# entry when it stops; it may keep it for a short grace after a pause. capstan-sys knows no player by name.
+# Default timeout is 120 s (dim at 110 s); an existing stored value is never overwritten.
+#
+# Resume: the daemon notices any suspend it slept through, including one it
+# did not start (logind PrepareForSleep(false) when sleep went through
+# systemd, and always a CLOCK_BOOTTIME vs CLOCK_MONOTONIC jump, which also
+# catches rtcwake). It then re-reads DRM DPMS and bl_power and syncs its
+# cached screen state. Policy, kept simple and deterministic: a power-key
+# or other user-input wake (snvs-powerkey, gpio-keys, touch) turns the
+# panel on; an RTC, USB-C, or unknown wake turns it on only if it was on
+# before sleep. A screen-on attempt that still sees DPMS Off retries once
+# via capstan-compositor. After any resume, and on the first screen-on
+# following a resume (whoever turned the panel on), once DRM DPMS is On it
+# re-applies each powered-on output's scale through `capstan-compositor
+# output-rescale` at about 0.5 s and again at about 2 s, so GTK layer-shell
+# clients that attached at scale 1 get notify::scale-factor. Auto-suspend is
+# unchanged: after a suspend it initiated, a full idle period with the panel
+# off is required again.
+#
+# Display modes (`display mode active|dim|off`, for the session's idle
+# policy): active puts the saved brightness back (and turns the panel on
+# through capstan-input, which never re-sends DPMS on to a panel that is
+# already on: on Hyprland 0.57 that blanks it); dim applies the dim level;
+# off asks capstan-input for DPMS off. Each is idempotent. The dim level
+# (`display idle-dim N`, percent of the user's brightness, default 30) is
+# stored in /var/lib/capstan/idle_dim and used by the idle dim too; the
+# resulting backlight never goes below the brightness floor. 0 means no
+# dimming: the idle dim stage is skipped and `display mode dim` turns the
+# panel off (DPMS), like the normal timeout.
+#
+# DSP (`dsp ...`, capstan_dsp.py): ReplayGain mode and preamps, the effect chain run by capstan-dsp (EQ,
+# DC Phase Linearizer, Dynamic Normalizer) and MPD's bitperfect/dsp output selection. Exit 3 = busy (the
+# change would cut playback), exit 4 = the effect's plugin isn't installed. The daemon also follows MPD so
+# DSD always plays on the bit-perfect output (converted to 352.8 kHz/32 PCM by default; native on 4.4 mm
+# with `dsp dsd-native btl` and a BTL jack, native on 3.5 mm with `dsp dsd-native se` and the SE route, once the
+# codec module (0004 v2) reports its SE DSD table loaded).
+#
+# Battery care (`battery care on|off|get`): Sony's charge limit through the charger's care_mode. The choice is
+# persisted in /var/lib/capstan/battery_care (missing file = the default, ON) and re-applied at daemon start and
+# on power_supply uevents (only written when the charger disagrees). system.json `battery_care` is what the
+# charger reports (null when there is no care_mode node).
+#
+# system.json is rewritten right after every successful write verb (brightness, timeout, display, battery care),
+# so a file watcher sees the change at once; it also carries charge_full_uah / charge_uah from the fuel gauge.
+#
+# Device (`device [--json]`, capstan_device.py): sysfs names, backlight range and battery limits come from
+# /usr/share/capstan/device.json (the device package), with the NW-WM1AM2 values above as fallbacks. The
+# AM2-only verbs (battery care, display mode, dsp dsd-native|dsd-gain|dsd-apply) are refused with exit 5 when
+# /proc/device-tree says this is other hardware.
+#
+# Power actions (suspend, reboot, poweroff) are refused unless the caller
+# passes --confirm (or confirm:true on the socket). --dry-run reports the
+# command that would run and does not execute it. confirm is still required
+# with --dry-run.
+import json
+import os
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+# capstan_dsp (the `dsp` verbs) lives next to this script in the tree and in /usr/lib/capstan-sys when installed
+sys.path[:0] = [os.path.dirname(os.path.realpath(__file__)), "/usr/lib/capstan-sys"]
+import capstan_device  # noqa: E402
+import capstan_dsp  # noqa: E402
+import capstan_quiet  # noqa: E402
+import capstan_radio  # noqa: E402
+
+# Device description (/usr/share/capstan/device.json from the device package, docs/device.md). Every value below
+# that comes from it falls back to the NW-WM1AM2's, so without a device package nothing changes.
+DEVICE = capstan_device.load()
+
+SOCK = "/run/capstan/sys.sock"
+RADIO_JSON = "/run/capstan/radio.json"
+RADIO_CMDS = ("wifi", "bluetooth")
+# Socket commands this capstan-sys answers, published as system.json "capabilities". The settings app checks the
+# list before probing optional verbs (`usb` is not one of ours: Settings > USB stays hidden without a second
+# "unknown cmd 'usb'" in the journal at every start).
+SOCKET_CMDS = ("status", "brightness", "timeout", "display", "battery", "dsp") + RADIO_CMDS + ("power",)
+RUN_DIR = "/run/capstan"
+STATE_DIR = "/var/lib/capstan"
+STATUS_FILE = RUN_DIR + "/system.json"
+BRIGHT_FILE = STATE_DIR + "/brightness"
+TIMEOUT_FILE = STATE_DIR + "/screen_timeout"
+TIMEOUT_ENABLED_FILE = STATE_DIR + "/screen_timeout_enabled"
+DIM_LEVEL_FILE = STATE_DIR + "/idle_dim"
+CARE_FILE = STATE_DIR + "/battery_care"
+CARE_MODE_PATH = capstan_device.value(DEVICE, "battery", "care_mode_path")
+BATTERY_CARE_DEFAULT = bool(capstan_device.value(DEVICE, "battery", "care_default"))  # 16 Nov 2026: on (fresh install)
+DIRECT_DC_FILE = STATE_DIR + "/direct_dc"
+DIRECT_DC_PATH = os.path.join(os.path.dirname(CARE_MODE_PATH), "direct_dc")
+DIRECT_DC_TOPUP_LOW_PCT = 40
+DIRECT_DC_TOPUP_HIGH_PCT = 60
+IDLE_INHIBIT_FILE = RUN_DIR + "/idle-inhibit"
+PLAYBACK_DIR = RUN_DIR + "/playback.d"   # generic "a non-MPD player is playing" hook (see the header)
+INPUT_NAMES = capstan_device.input_names(DEVICE)  # AM2: gpio-keys, 30370000.snvs:snvs-powerkey, cyttsp5_mt
+DIM_S = 15            # default: dim this many seconds before the timeout (at most half of it); was a fixed 10
+DIM_BEFORE_FILE = STATE_DIR + "/idle_dim_before"   # `display idle-dim-before N` (0 = no dim stage, max 300)
+DIM_BEFORE_MAX = 300
+DIM_LEVEL_DEFAULT = 30  # dim level, percent of the user's brightness; never below the floor
+CAPSTAN_INPUT = "/usr/bin/capstan-input"
+
+PSY_CLASS = "/sys/class/power_supply"
+BACKLIGHT_CLASS = "/sys/class/backlight"
+BATTERY_DIR = PSY_CLASS + "/" + capstan_device.value(DEVICE, "battery", "supply")
+CHARGER_DIR = PSY_CLASS + "/" + capstan_device.value(DEVICE, "battery", "charger")
+BACKLIGHT_DIR = BACKLIGHT_CLASS + "/" + capstan_device.value(DEVICE, "backlight", "device")
+BACKLIGHT_MAX_DEFAULT = int(capstan_device.value(DEVICE, "backlight", "max"))      # when sysfs can't say
+BRIGHT_FLOOR_PCT = int(capstan_device.value(DEVICE, "backlight", "floor_pct"))    # never fully black
+BRIGHT_STEP_PCT = int(capstan_device.value(DEVICE, "backlight", "step_pct"))      # up/down step
+DRM_DPMS_GLOB = "/sys/class/drm/card*-" + capstan_device.value(DEVICE, "display", "connector") + "/dpms"
+
+POLL_S = 30.0
+UEVENT_DEBOUNCE_S = 0.15
+TIMEOUT_DEFAULT = 60   # fresh installs (SH-23 item 7, was 120); a stored value is kept
+TIMEOUT_MAX = 24 * 60 * 60
+# Don't publish a time estimate outside a week, or from a trickle of a few mA.
+RATE_MIN_UAH_S = 20.0          # 20 uAh/s = 72 mA
+MINUTES_MAX = 7 * 24 * 60
+RATE_EMA = 0.25
+MIN_DT_S = 20.0
+
+DISPLAY_MODES = ("active", "dim", "off")
+DISPLAY_KEYS = ("mode", "level", "dim_level", "dim_before_s")
+
+# Auto-suspend policy (/etc/capstan/power.conf, [suspend]). Off by default: suspend/resume has not been tested on
+# this 5.4 kernel yet (docs/SYSTEM.md). When on, the player suspends only when ALL hold for auto_suspend_min:
+# the panel is off, MPD is paused or stopped (never while playing; unknown = don't), no idle-inhibit file, and
+# not on USB power unless when_plugged = yes (on USB, suspending would also drop the usb0 network).
+POWER_CONF = "/etc/capstan/power.conf"
+AUTO_SUSPEND_CHECK_S = 30.0
+# Wi-Fi off for suspend ([suspend] wifi_off_in_suspend, default yes): with the QCA9377 left associated, its SDIO
+# out-of-band IRQ (oob_irq, wake-enabled by the vendor driver) wakes the player within seconds of every suspend.
+# Before sleep the daemon runs the `wifi off` path (iwd stopped, wlan unloaded, chip unpowered) without changing the
+# saved on/off choice, leaves this flag, and switches Wi-Fi back on after the resume. A logind delay inhibitor gives
+# that switch-off time to finish when someone else starts the suspend (logind waits up to InhibitDelayMaxSec).
+WIFI_OFF_FLAG_NAME = "wifi-off-for-suspend"
+SLEEP_DELAY_ARGV = ["systemd-inhibit", "--what=sleep", "--mode=delay", "--who=capstan-sys",
+                    "--why=Wi-Fi off before suspend", "sleep", "infinity"]
+# CLOCK_BOOTTIME includes sleep, CLOCK_MONOTONIC does not: a jump of this many seconds is a resume
+# (rtcwake writes /sys/power/state and may skip logind's PrepareForSleep).
+RESUME_JUMP_S = 1.0
+SCREEN_ON_WAIT_S = 1.0
+SCREEN_ON_WAIT_STEP_S = 0.05
+INPUT_PID_FILE = "/run/capstan/input.pid"   # written by the capstan-input daemon (0.1.0-8+)
+SCREEN_ON_SIGNAL_WAIT_S = 1.5               # DRM DPMS On after SIGRTMIN+2 (the daemon's own sway re-send is inside)
+SCREEN_ON_SIGNAL_STEP_S = 0.01
+# After the panel is on following a resume, re-apply output scale at these delays (seconds).
+RESCALE_AFTER_S = (0.5, 2.0)
+CAPSTAN_COMPOSITOR = "/usr/bin/capstan-compositor"
+PM_WAKEUP_IRQ = "/sys/power/pm_wakeup_irq"
+IRQ_ACTIONS_DIR = "/sys/kernel/irq"
+PROC_INTERRUPTS = "/proc/interrupts"
+# Wake IRQs that mean a person pressed a key or touched the panel; not the RTC or the USB-C chip. Names as the IRQ
+# action (/sys/kernel/irq/N/actions, /proc/interrupts) on both kernels:
+#   power key   "snvs-powerkey" (5.4 and 6.18: "30370000.snvs:snvs-powerkey")
+#   buttons     "gpio-keys" (older trees) or, as both the 5.4 vendor kernel and 6.18 do, one IRQ per key named by
+#               its label (imx8mp-icx1298.dts: hold_switch, fr, ff, volume_up, play, volume_down)
+#   touch       "cyttsp5", or the i2c client "3-0024" when the 5.4 driver leaves its IRQ unnamed; 6.18 "tt21000"
+POWER_KEY_WAKE_NAMES = ("snvs-powerkey",)
+# While MPD plays on the Cortex-M7 low-power output, a button wake (play, volume, ff/fr, hold) leaves the panel off,
+# like Sony's player: only the power key, touch, or a wake with the panel on before sleep lights it.
+KEY_ONLY_WAKE_NAMES = ("gpio-keys", "play", "volume_up", "volume_down", "ff", "fr", "hold_switch")
+TOUCH_WAKE_NAMES = ("cyttsp5", "3-0024", "tt21000")
+USER_WAKE_NAMES = POWER_KEY_WAKE_NAMES + KEY_ONLY_WAKE_NAMES + TOUCH_WAKE_NAMES
+# The Cortex-M7 asking for more audio (MU1, i.MX8MP 30aa0000): a refill wake while it plays on the low-power output.
+M7_WAKE_NAMES = ("30aa0000.mailbox", "imx_mu_chan")
+MEM_SLEEP = "/sys/power/mem_sleep"
+SLEEP_MODES = ("s2idle", "deep")
+# After an M7 refill wake: sleep again once MPD has refilled the LP buffer, at most this long awake.
+LP_RESLEEP_MAX_S = 30.0
+
+# Pause-sleep ([suspend] pause_sleep_s, 0 = off, the default): deep sleep this many seconds after MPD paused or
+# stopped, with the panel off and on battery. It stays awake while a Bluetooth link is up (an ACL connection:
+# /sys/class/bluetooth/hciN:HANDLE), while Wi-Fi is busy (a radio-hold file of a live process, e.g. a library-notes
+# pass, or wlan0 moving more than pause_sleep_wifi_kbps), with the idle-inhibit file, and while MPD plays.
+# The suspend is armed as a transient systemd timer with AccuracySec=100ms (systemd's default AccuracySec=1min fired
+# a 4 s --on-active up to 25 s late on the player, 29 Nov 2026); when it fires, `capstan-sys power pause-sleep`
+# asks this daemon, which checks everything again before it suspends. The daemon's own loop is the fallback.
+BT_SYSFS = "/sys/class/bluetooth"
+WIFI_STATS = "/sys/class/net/wlan0/statistics"
+RADIO_HOLD_DIR = RUN_DIR + "/radio-hold"
+PAUSE_SLEEP_UNIT = "capstan-pause-sleep"
+PAUSE_SLEEP_RECHECK_S = 30.0
+PAUSE_SLEEP_TIMER_ARGV = ["systemd-run", "--quiet", "--no-block", "--collect", "--unit=" + PAUSE_SLEEP_UNIT,
+                          "--timer-property=AccuracySec=100ms"]
+PAUSE_SLEEP_FIRE = ["/usr/bin/capstan-sys", "power", "pause-sleep"]
+# Unplug settle (SH-65): no suspend within this long of USB power going away. The FUSB307/tcpm port holds
+# SNK_UNATTACHED for 500 ms (DT unattached-snk-hold) before it detaches and restarts DRP toggling; a suspend inside
+# that window froze the port with CC not toggling, and a later plug-in neither got VBUS from a USB-C host (no LED)
+# nor woke the player (T1, 1 Dec 2026: unplug -> sleep 336 ms, replug after ~2 min, only the power key woke it).
+# Own suspends (pause-sleep, auto-suspend) wait for it; others' (logind, power menu) are held on PrepareForSleep
+# by the existing delay inhibitor. Debounced on the power_supply uevent, with the 1 s idle tick as the fallback.
+UNPLUG_SETTLE_S = 1.0
+
+POWER_ACTIONS = {
+    "suspend":  ["systemctl", "suspend"],
+    "reboot":   ["systemctl", "reboot"],
+    "poweroff": ["systemctl", "poweroff"],
+}
+
+
+def log(*a):
+    print("capstan-sys:", *a, file=sys.stderr, flush=True)
+
+
+def rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def rd_int(path, default=None):
+    raw = rd(path, "")
+    if raw == "":
+        return default
+    try:
+        return int(raw.split()[0])
+    except (ValueError, IndexError):
+        return default
+
+
+def atomic_write(path, data, mode=0o644, sync=True):
+    """tmp + rename. sync=False skips the fsync: for the /run (tmpfs) status files it only costs a syscall."""
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, data if isinstance(data, bytes) else data.encode())
+        if sync:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, path)
+    os.chmod(path, mode)
+
+
+# Last content this process wrote to each /run status file, with the file's (inode, mtime, size) right after the write.
+_STATUS_WRITTEN = {}
+
+
+def write_status_file(path, text, mode=0o644):
+    """Write a /run status file only when its content changed. Readers watch these files with inotify, and an
+    identical rewrite still wakes every one of them (17 Nov 2026: audio.json rewritten unchanged every 2.09 s made
+    the player UI redraw the whole window mid-scroll: a 50 ms frame, two dropped). Rewritten anyway when the file
+    is missing or was replaced by someone else since our last write. No fsync: /run is tmpfs. True if written."""
+    data = text.encode()
+    prev = _STATUS_WRITTEN.get(path)
+    if prev is not None and prev[0] == data:
+        try:
+            st = os.stat(path)
+            if (st.st_ino, st.st_mtime_ns, st.st_size) == prev[1]:
+                return False
+        except OSError:
+            pass
+    atomic_write(path, data, mode, sync=False)
+    try:
+        st = os.stat(path)
+        _STATUS_WRITTEN[path] = (data, (st.st_ino, st.st_mtime_ns, st.st_size))
+    except OSError:
+        _STATUS_WRITTEN.pop(path, None)
+    return True
+
+
+def find_backlight():
+    """Prefer pwm_backlight (this board), else the first backlight device."""
+    preferred = BACKLIGHT_DIR
+    if os.path.isdir(preferred):
+        return preferred
+    if not os.path.isdir(BACKLIGHT_CLASS):
+        return None
+    names = sorted(os.listdir(BACKLIGHT_CLASS))
+    if not names:
+        return None
+    return os.path.join(BACKLIGHT_CLASS, names[0])
+
+
+BACKLIGHT_WAIT_S = 3.0       # daemon start: how long to wait for the backlight class device (boot race)
+BACKLIGHT_WAIT_STEP_S = 0.1
+
+
+def wait_backlight(timeout_s=None, step_s=None, sleep=time.sleep, clock=time.monotonic):
+    """find_backlight(), retried for up to timeout_s while the node (and its brightness file) is missing.
+
+    At boot capstan-sys can start before the pwm-backlight driver has registered /sys/class/backlight/*;
+    a short bounded wait here instead of failing and being restarted by systemd 2 s later (NRestarts 1)."""
+    timeout_s = BACKLIGHT_WAIT_S if timeout_s is None else timeout_s
+    step_s = BACKLIGHT_WAIT_STEP_S if step_s is None else step_s
+    deadline = clock() + timeout_s
+    while True:
+        bl = find_backlight()
+        if bl and os.path.exists(os.path.join(bl, "brightness")):
+            return bl
+        if clock() >= deadline:
+            return bl
+        sleep(step_s)
+
+
+def sysfs_write(path, value):
+    with open(path, "w") as f:
+        f.write(str(value))
+        f.flush()
+
+
+class RateEstimator:
+    """Smoothed minutes-to-empty or minutes-to-full from charge_counter.
+
+    The LC709204 exports no current_now, so the rate is inferred from
+    charge_counter (uAh) over time, EMA-smoothed. Estimates are omitted
+    until a stable rate exists. While discharging, time_to_empty_min only
+    moves down (reset on a charge-state change); the same for time_to_full
+    while charging. A full pack reports time_to_full_min = 0.
+    """
+
+    def __init__(self):
+        self.prev_t = None
+        self.prev_uah = None
+        self.prev_kind = None
+        self.rate = None          # signed uAh/s, positive = charging
+        self.last_step = None     # (dt_s, du_uah, inst_ma) of most recent real counter step
+        self.shown_empty = None
+        self.shown_full = None
+
+    def reset(self):
+        self.prev_t = None
+        self.prev_uah = None
+        self.rate = None
+        self.last_step = None
+        self.shown_empty = None
+        self.shown_full = None
+
+    def current_ma(self):
+        """Estimated signed current in mA (negative = discharging, positive = charging), or None."""
+        return None if self.rate is None else round(self.rate * 3.6, 1)
+
+    def kind_of(self, status, charging):
+        st = (status or "").strip()
+        if st == "Full":
+            return "full"
+        if charging or st == "Charging":
+            return "charging"
+        if st in ("Discharging", "Not charging") or st:
+            return "discharging"
+        return "unknown"
+
+    def update(self, t, uah, full, status, charging):
+        kind = self.kind_of(status, charging)
+        if kind == "full":
+            self.reset()
+            self.prev_kind = "full"
+            return None, 0
+        if uah is None:
+            return None, None
+        if kind != self.prev_kind:
+            self.reset()
+            self.prev_t, self.prev_uah, self.prev_kind = t, uah, kind
+            return None, None
+        if self.prev_t is None:
+            self.prev_t, self.prev_uah, self.prev_kind = t, uah, kind
+            return None, None
+        dt = t - self.prev_t
+        self.last_step = None
+        if dt < MIN_DT_S:
+            return self.publish(uah, full, kind)
+        du = uah - self.prev_uah
+        if du == 0:
+            # Hold the start of the plateau so the next jump has a real dt.
+            return self.publish(uah, full, kind)
+        inst = du / dt
+        if self.rate is None:
+            self.rate = inst
+        else:
+            self.rate = RATE_EMA * inst + (1.0 - RATE_EMA) * self.rate
+        self.last_step = (dt, du, round(inst * 3.6, 1))
+        self.prev_t, self.prev_uah = t, uah
+        return self.publish(uah, full, kind)
+
+    def _clamp_down(self, shown, minutes):
+        minutes = int(round(max(0, min(MINUTES_MAX, minutes))))
+        if shown is not None and minutes > shown:
+            minutes = shown
+        return minutes
+
+    def publish(self, uah, full, kind):
+        if kind == "full":
+            self.shown_full = 0
+            self.shown_empty = None
+            return None, 0
+        if self.rate is None:
+            return None, None
+        if kind == "charging" and self.rate >= RATE_MIN_UAH_S:
+            remain = (full - uah) if full is not None else None
+            if remain is None:
+                return None, None
+            minutes = self._clamp_down(self.shown_full, remain / self.rate / 60.0)
+            self.shown_full = minutes
+            self.shown_empty = None
+            return None, minutes
+        if kind == "discharging" and self.rate <= -RATE_MIN_UAH_S:
+            minutes = self._clamp_down(self.shown_empty, uah / (-self.rate) / 60.0)
+            self.shown_empty = minutes
+            self.shown_full = None
+            return minutes, None
+        return None, None
+
+
+DRAIN_RING_MAX = 288  # ~4+ hours of counter-change samples, in memory only (zero disk churn)
+
+
+class DrainLogger:
+    """In-memory ring of real charge_counter intervals for A/B battery drain benchmarking
+    (e.g. Linux 5.4 vs 6.18, Cortex-M7 LPA vs A53, screen-on vs screen-off)."""
+
+    def __init__(self, maxlen=DRAIN_RING_MAX):
+        from collections import deque
+        self.samples = deque(maxlen=maxlen)
+
+    def reset(self):
+        self.samples.clear()
+
+    def record(self, ts, dt_s, du_uah, voltage_mv, pct, charging, screen_on):
+        if dt_s <= 0 or du_uah == 0:
+            return
+        cur_ma = (du_uah / dt_s) * 3.6
+        pwr_mw = round(cur_ma * voltage_mv / 1000.0, 1) if voltage_mv is not None else None
+        self.samples.append({
+            "ts": round(ts, 1),
+            "dt_s": round(dt_s, 1),
+            "du_uah": int(du_uah),
+            "current_ma": round(cur_ma, 1),
+            "power_mw": pwr_mw,
+            "voltage_mv": voltage_mv,
+            "pct": pct,
+            "charging": bool(charging),
+            "screen_on": None if screen_on is None else bool(screen_on),
+        })
+
+    @staticmethod
+    def _agg(items, full_uah=None, sign=-1):
+        """Time-weighted drain (sign=-1) or charge (sign=+1) aggregate over interval samples."""
+        if not items:
+            return {"samples": 0, "duration_min": 0.0, "avg_ma": None, "avg_mw": None}
+        tot_dt = sum(s["dt_s"] for s in items)
+        tot_du = sum(s["du_uah"] * sign for s in items)
+        avg_ma = (tot_du / tot_dt) * 3.6 if tot_dt > 0 else None
+        v_items = [s for s in items if s["voltage_mv"] is not None]
+        if v_items and avg_ma is not None:
+            v_dt = sum(s["dt_s"] for s in v_items)
+            avg_v = sum(s["voltage_mv"] * s["dt_s"] for s in v_items) / v_dt if v_dt > 0 else None
+            avg_mw = round(avg_ma * avg_v / 1000.0, 1) if avg_v is not None else None
+        else:
+            avg_mw = None
+        out = {
+            "samples": len(items),
+            "duration_min": round(tot_dt / 60.0, 2),
+            "mah": round(tot_du / 1000.0, 2),
+            "avg_ma": None if avg_ma is None else round(avg_ma, 1),
+            "avg_mw": avg_mw,
+        }
+        if full_uah and full_uah > 0 and avg_ma is not None:
+            out["pct_per_hour"] = round((avg_ma * 1000.0 / full_uah) * 100.0, 2)
+        return out
+
+    def summary(self, full_uah=None, kernel=None):
+        dis = [s for s in self.samples if not s["charging"] and s["du_uah"] < 0]
+        chg = [s for s in self.samples if s["charging"] and s["du_uah"] > 0]
+        dis_agg = self._agg(dis, full_uah=full_uah, sign=-1)
+        son = [s for s in dis if s["screen_on"] is True]
+        soff = [s for s in dis if s["screen_on"] is False]
+        dis_agg["screen_on_avg_ma"] = self._agg(son, sign=-1)["avg_ma"]
+        dis_agg["screen_off_avg_ma"] = self._agg(soff, sign=-1)["avg_ma"]
+        return {
+            "ok": True,
+            "kernel": kernel if kernel is not None else os.uname().release,
+            "samples": len(self.samples),
+            "discharging": dis_agg,
+            "charging": self._agg(chg, full_uah=full_uah, sign=1),
+            "recent": list(self.samples)[-10:],
+        }
+
+
+class Sys:
+    def __init__(self):
+        self.backlight = find_backlight()
+        self.timeout_s = self.load_timeout()
+        self.rate = RateEstimator()
+        self.drain = DrainLogger()
+        self._max_cache = None
+        self.idle = None          # Idle, set by the daemon
+        self._dsp = None
+        self._radio = None
+        self._quiet = None
+        import threading
+        self.radio_lock = threading.Lock()
+
+    @property
+    def quiet(self):
+        if self._quiet is None:
+            self._quiet = capstan_quiet.QuietAudioProfile()
+        return self._quiet
+
+    @quiet.setter
+    def quiet(self, value):
+        self._quiet = value
+
+    def apply_quiet_profile(self, why="start"):
+        try:
+            res = self.quiet.apply(plugged=self.plugged(), direct_dc=bool(self.read_direct_dc()))
+            if res["mode"] != "off":
+                log(f"audio quiet ({why}): mode={res['mode']} active={res['active']}")
+            return res
+        except Exception as e:
+            log(f"audio quiet ({why}): {e}")
+            return {"mode": "off", "active": False}
+
+    @property
+    def radio(self):
+        if self._radio is None:
+            self._radio = capstan_radio.Radio()
+        return self._radio
+
+    def radio_cmd(self, radio, op, value=None):
+        """wifi/bluetooth verbs. Serialised (switching a radio takes seconds); the daemon runs them off its main
+        loop. Every switch rewrites /run/capstan/radio.json ({"wifi": {...}, "bluetooth": {...}})."""
+        with self.radio_lock:
+            st = self.radio.handle(radio, op, value)
+            if op != "status" and not (op == "country" and value in (None, "", "status", "suggest")):
+                try:
+                    full = self.radio.status()
+                    for k in ("scan", "scan_count"):
+                        if k in st:
+                            full[radio][k] = st[k]
+                    write_status_file(RADIO_JSON, json.dumps(full) + "\n")
+                except Exception as e:
+                    log(f"radio.json: {e}")
+            return st
+
+    def radio_restore(self):
+        with self.radio_lock:
+            for radio, st in self.radio.restore().items():
+                what = "chip powered off (wifi off)" if st.get("powered_off") else "restored on"
+                log(f"{radio}: {what}: {'ok' if st.get('ok') else st.get('error')}")
+            try:
+                write_status_file(RADIO_JSON, json.dumps(self.radio.status()) + "\n")
+            except Exception as e:
+                log(f"radio.json: {e}")
+
+    def wifi_before_sleep(self):
+        """Wi-Fi fully off before a suspend (see WIFI_OFF_FLAG_NAME). True when Wi-Fi was on and is now off for the
+        suspend (or already was, flag present); the saved on/off choice is not touched."""
+        if not load_power_conf().get("wifi_off_in_suspend", True):
+            return False
+        flag = wifi_off_flag()
+        with self.radio_lock:
+            if os.path.exists(flag):
+                return True
+            t0 = time.monotonic()
+            try:
+                was_on = self.radio.suspend_wifi()
+            except (capstan_radio.RadioError, OSError) as e:
+                log(f"wifi: off for suspend failed: {e}")
+                return False
+            if not was_on:
+                return False
+            try:
+                atomic_write(flag, "1\n")
+            except OSError as e:
+                log(f"wifi: {flag}: {e}")
+            log(f"wifi: off for suspend ({time.monotonic() - t0:.1f} s)")
+            try:
+                write_status_file(RADIO_JSON, json.dumps(self.radio.status()) + "\n")
+            except Exception as e:
+                log(f"radio.json: {e}")
+            return True
+
+    def wifi_after_resume(self):
+        """Switch Wi-Fi back on if wifi_before_sleep turned it off (flag present); networkd reloaded so wlan0 is
+        managed and gets DHCP. Returns the radio status, or None when there was nothing to do."""
+        flag = wifi_off_flag()
+        with self.radio_lock:
+            if not os.path.exists(flag):
+                return None
+            try:
+                os.unlink(flag)
+            except OSError:
+                pass
+            t0 = time.monotonic()
+            try:
+                st = self.radio.resume_wifi()
+                log(f"wifi: back on after resume ({time.monotonic() - t0:.1f} s): state={st.get('state')} "
+                    f"network={st.get('network_setup')}")
+            except (capstan_radio.RadioError, OSError) as e:
+                st = {"ok": False, "error": str(e)}
+                log(f"wifi: back on after resume failed: {e}")
+            try:
+                write_status_file(RADIO_JSON, json.dumps(self.radio.status()) + "\n")
+            except Exception as e:
+                log(f"radio.json: {e}")
+            return st
+
+    @property
+    def dsp(self):
+        if self._dsp is None:
+            self._dsp = capstan_dsp.Dsp()
+        return self._dsp
+
+    def brightness_max(self):
+        if self.backlight:
+            n = rd_int(os.path.join(self.backlight, "max_brightness"))
+            if n and n > 0:
+                self._max_cache = n
+                return n
+        return self._max_cache or BACKLIGHT_MAX_DEFAULT
+
+    def brightness_floor(self):
+        mx = self.brightness_max()
+        return max(1, int((mx * BRIGHT_FLOOR_PCT + 99) // 100))  # about 5% on the AM2, at least 1
+
+    def brightness_step(self):
+        return max(1, self.brightness_max() * BRIGHT_STEP_PCT // 100)  # 5% of max on the AM2
+
+    def read_brightness(self):
+        if not self.backlight:
+            return None
+        # actual_brightness is the hardware value; fall back to the target.
+        n = rd_int(os.path.join(self.backlight, "actual_brightness"))
+        if n is None:
+            n = rd_int(os.path.join(self.backlight, "brightness"))
+        return n
+
+    def clamp_brightness(self, n):
+        n = int(n)
+        return max(self.brightness_floor(), min(self.brightness_max(), n))
+
+    def load_timeout(self):
+        n = rd_int(TIMEOUT_FILE, TIMEOUT_DEFAULT)
+        if n is None:
+            return TIMEOUT_DEFAULT
+        return max(0, min(TIMEOUT_MAX, n))
+
+    def save_timeout(self, n):
+        n = max(0, min(TIMEOUT_MAX, int(n)))
+        atomic_write(TIMEOUT_FILE, f"{n}\n")
+        self.timeout_s = n
+        return n
+
+    def timeout_enabled(self):
+        return rd(TIMEOUT_ENABLED_FILE, "1") not in ("0", "off", "no", "false")
+
+    def set_timeout_enabled(self, on):
+        atomic_write(TIMEOUT_ENABLED_FILE, "1\n" if on else "0\n")
+        return self.write_status()
+
+    def save_brightness(self, n):
+        n = self.clamp_brightness(n)
+        atomic_write(BRIGHT_FILE, f"{n}\n")
+        return n
+
+    def load_persisted_brightness(self):
+        raw = rd(BRIGHT_FILE, "")
+        if raw == "":
+            return None
+        try:
+            return self.clamp_brightness(int(raw.split()[0]))
+        except (ValueError, IndexError):
+            return None
+
+    def write_brightness(self, n):
+        if not self.backlight:
+            raise RuntimeError("no backlight device")
+        n = self.clamp_brightness(n)
+        path = os.path.join(self.backlight, "brightness")
+        sysfs_write(path, n)
+        self.save_brightness(n)
+        return self.read_brightness() if self.read_brightness() is not None else n
+
+    def restore_brightness(self):
+        want = self.load_persisted_brightness()
+        current = self.read_brightness()
+        if want is None:
+            if current is not None:
+                self.save_brightness(current)
+            return current
+        if current is not None and current == want:
+            return current
+        try:
+            return self.write_brightness(want)
+        except OSError as e:
+            log(f"restore brightness: {e}")
+            return current
+
+    # -- battery care (charger care_mode)
+    def battery_care_wanted(self):
+        raw = rd(CARE_FILE, "")
+        if raw == "":
+            return BATTERY_CARE_DEFAULT
+        return raw not in ("0", "off", "no", "false")
+
+    @staticmethod
+    def read_care_mode():
+        n = rd_int(CARE_MODE_PATH)
+        return None if n is None else n != 0
+
+    def set_battery_care(self, on):
+        on = bool(on)
+        if not os.path.exists(CARE_MODE_PATH):
+            return self.write_status(self.snapshot(ok=False, error=f"no {CARE_MODE_PATH}"))
+        try:
+            sysfs_write(CARE_MODE_PATH, 1 if on else 0)
+        except OSError as e:
+            return self.write_status(self.snapshot(ok=False, error=f"care_mode: {e}"))
+        atomic_write(CARE_FILE, "1\n" if on else "0\n")
+        log(f"battery care {'on' if on else 'off'}")
+        return self.write_status()
+
+    def apply_battery_care(self, why="start"):
+        """Put the stored (or default) choice on the charger if it disagrees. Returns True when it wrote."""
+        cur = self.read_care_mode()
+        if cur is None:
+            return False
+        want = self.battery_care_wanted()
+        if cur == want:
+            return False
+        try:
+            sysfs_write(CARE_MODE_PATH, 1 if want else 0)
+        except OSError as e:
+            log(f"battery care ({why}): {e}")
+            return False
+        log(f"battery care ({why}): care_mode {int(cur)} -> {int(want)}")
+        return True
+
+    # -- Direct DC (charger direct_dc: VBUS powers VSYS, battery stays idle as backup)
+    def direct_dc_wanted(self):
+        raw = rd(DIRECT_DC_FILE, "")
+        if raw == "":
+            return False
+        return raw not in ("0", "off", "no", "false")
+
+    @staticmethod
+    def read_direct_dc():
+        n = rd_int(DIRECT_DC_PATH)
+        return None if n is None else n != 0
+
+    def direct_dc_target_hw(self, want, pct, plugged):
+        """Hardware direct_dc bit with 40%->60% maintenance top-up safeguard."""
+        if not want:
+            self.direct_dc_topup = False
+            return False
+        if plugged and pct is not None:
+            if pct <= DIRECT_DC_TOPUP_LOW_PCT:
+                if not getattr(self, "direct_dc_topup", False):
+                    log(
+                        f"direct dc: battery at {pct}% (<= {DIRECT_DC_TOPUP_LOW_PCT}%), "
+                        f"starting top-up to {DIRECT_DC_TOPUP_HIGH_PCT}%"
+                    )
+                self.direct_dc_topup = True
+            elif pct >= DIRECT_DC_TOPUP_HIGH_PCT and getattr(self, "direct_dc_topup", False):
+                log(f"direct dc: top-up reached {pct}% (>= {DIRECT_DC_TOPUP_HIGH_PCT}%), resuming Direct DC")
+                self.direct_dc_topup = False
+        return bool(want) and not bool(getattr(self, "direct_dc_topup", False))
+
+    def set_direct_dc(self, on):
+        on = bool(on)
+        if not os.path.exists(DIRECT_DC_PATH):
+            return self.write_status(self.snapshot(ok=False, error=f"no {DIRECT_DC_PATH}"))
+        bat = self.read_battery()
+        hw_want = self.direct_dc_target_hw(on, bat.get("battery_pct"), self.plugged())
+        try:
+            sysfs_write(DIRECT_DC_PATH, 1 if hw_want else 0)
+        except OSError as e:
+            return self.write_status(self.snapshot(ok=False, error=f"direct_dc: {e}"))
+        atomic_write(DIRECT_DC_FILE, "1\n" if on else "0\n")
+        log(f"direct dc {'on' if on else 'off'} (hw={'on' if hw_want else 'off'})")
+        self.apply_quiet_profile("direct-dc")
+        return self.write_status()
+
+    def apply_direct_dc(self, why="start"):
+        """Reconcile stored Direct DC choice + 40%->60% top-up band with charger sysfs."""
+        cur = self.read_direct_dc()
+        if cur is None:
+            self.direct_dc_topup = False
+            return False
+        want = self.direct_dc_wanted()
+        bat = self.read_battery()
+        hw_want = self.direct_dc_target_hw(want, bat.get("battery_pct"), self.plugged())
+        if cur == hw_want:
+            return False
+        try:
+            sysfs_write(DIRECT_DC_PATH, 1 if hw_want else 0)
+        except OSError as e:
+            log(f"direct dc ({why}): {e}")
+            return False
+        log(f"direct dc ({why}): direct_dc {int(cur)} -> {int(hw_want)}")
+        return True
+
+    # -- display modes
+    @staticmethod
+    def clamp_dim_level(pct):
+        return max(0, min(100, int(pct)))
+
+    def load_dim_level(self):
+        n = rd_int(DIM_LEVEL_FILE, None)
+        return self.clamp_dim_level(DIM_LEVEL_DEFAULT if n is None else n)
+
+    def save_dim_level(self, pct):
+        pct = self.clamp_dim_level(pct)
+        atomic_write(DIM_LEVEL_FILE, f"{pct}\n")
+        return pct
+
+    def load_dim_before(self):
+        n = rd_int(DIM_BEFORE_FILE, None)
+        return max(0, min(DIM_BEFORE_MAX, DIM_S if n is None else n))
+
+    def save_dim_before(self, secs):
+        secs = max(0, min(DIM_BEFORE_MAX, int(secs)))
+        atomic_write(DIM_BEFORE_FILE, f"{secs}\n")
+        return secs
+
+    def dim_target(self, user_level):
+        """Backlight value for the dim mode: the dim level (percent of the user's level), never below the floor
+        and never above the user's level."""
+        if user_level is None:
+            user_level = self.brightness_max()
+        target = max(self.brightness_floor(), (user_level * self.load_dim_level() + 50) // 100)
+        return min(target, user_level)
+
+    def screen_state(self):
+        """DRM DPMS and bl_power as sysfs reports them. Missing DPMS still counts as on (same as
+        before: a missing node at start must not look like a blanked panel)."""
+        import glob
+        g = glob.glob(DRM_DPMS_GLOB)
+        drm = rd(g[0]) if g else None
+        bl = rd(os.path.join(self.backlight, "bl_power")) if self.backlight else None
+        drm_on = (drm == "On") if drm is not None else True
+        bl_on = (bl == "0") if bl not in (None, "") else True
+        return {"on": drm_on and bl_on, "drm": drm, "bl_power": bl}
+
+    def screen_on(self):
+        return self.screen_state()["on"]
+
+    def screen_really_on(self):
+        """Panel is actually lit: DRM DPMS is On and bl_power is 0. Missing DPMS after a resume
+        does not count as on (unlike screen_on())."""
+        st = self.screen_state()
+        return st["drm"] == "On" and st["bl_power"] in ("0", None)
+
+    def user_level(self):
+        """The brightness the user chose (the dim mode and idle dim never change it)."""
+        if self.idle and self.idle.dimmed and self.idle.saved is not None:
+            return self.idle.saved
+        n = self.load_persisted_brightness()
+        return n if n is not None else self.read_brightness()
+
+    def display_mode(self):
+        if not self.screen_on():
+            return "off"
+        if self.idle and self.idle.dimmed:
+            return "dim"
+        cur, want = self.read_brightness(), self.user_level()
+        return "dim" if cur is not None and want is not None and cur < want else "active"
+
+    def display_status(self, ok=True, error=None):
+        cur, mx = self.read_brightness(), self.brightness_max()
+        st = {
+            "ok": ok,
+            "mode": self.display_mode(),
+            "level": None if cur is None else (cur * 100 + mx // 2) // mx,
+            "dim_level": self.load_dim_level(),
+            "dim_before_s": self.load_dim_before(),
+        }
+        if error:
+            st["ok"], st["error"] = False, str(error)
+        return st
+
+    def display_set_mode(self, mode):
+        if not self.backlight:
+            return self.display_status(error="no backlight device")
+        if mode == "off":
+            if self.screen_on():
+                request_screen_off()
+            self.write_status()
+            return self.display_status()
+        if not self.screen_on():
+            # capstan-input first; request_screen_on retries once via the compositor if DPMS stays Off.
+            request_screen_on()
+        want = self.user_level()
+        if mode == "active":
+            if self.idle:
+                self.idle.activity("display active")  # undims and restarts the idle clock
+            if want is not None and self.read_brightness() != want:
+                sysfs_write(os.path.join(self.backlight, "brightness"), self.clamp_brightness(want))
+        else:  # dim
+            if self.load_dim_level() == 0:
+                # idle-dim 0 = no dimming: the idle step is the normal DPMS off.
+                return self.display_set_mode("off")
+            target = self.dim_target(want)
+            if self.idle:
+                if not self.idle.dimmed:
+                    self.idle.saved, self.idle.dimmed = want, True
+                self.idle.manual = True
+            if self.read_brightness() != target:
+                sysfs_write(os.path.join(self.backlight, "brightness"), target)
+        self.write_status()
+        return self.display_status()
+
+    def plugged(self):
+        """USB or mains online, including the BQ25898 and the TCPM source."""
+        if not os.path.isdir(PSY_CLASS):
+            return False
+        try:
+            names = os.listdir(PSY_CLASS)
+        except OSError:
+            names = []
+        # Prefer the known charger node, then any non-battery supply.
+        for name in names:
+            path = os.path.join(PSY_CLASS, name)
+            typ = rd(os.path.join(path, "type"), "")
+            if typ.lower() == "battery":
+                continue
+            online = rd(os.path.join(path, "online"), "")
+            if online in ("1", "on", "yes", "true"):
+                return True
+        return False
+
+    def read_battery(self):
+        base = BATTERY_DIR
+        capacity = rd_int(os.path.join(base, "capacity"))
+        status = rd(os.path.join(base, "status"), None) or None
+        voltage_uv = rd_int(os.path.join(base, "voltage_now"))
+        temp_dC = rd_int(os.path.join(base, "temp"))
+        charge_full = rd_int(os.path.join(base, "charge_full"))
+        charge_counter = rd_int(os.path.join(base, "charge_counter"))
+        health = rd(os.path.join(base, "health"), None) or None
+        voltage_mv = int(voltage_uv / 1000) if voltage_uv is not None else None
+        temp_c = round(temp_dC / 10.0, 1) if temp_dC is not None else None
+        charging = (status == "Charging")
+        uah = charge_counter
+        if uah is None and capacity is not None and charge_full:
+            uah = int(charge_full * capacity / 100)
+        return {
+            "battery_pct": None if capacity is None else max(0, min(100, capacity)),
+            "charging": charging,
+            "status": status,
+            "health": health,
+            "voltage_mv": voltage_mv,
+            "temp_c": temp_c,
+            "charge_full": charge_full,
+            "charge_uah": uah,
+        }
+
+    def snapshot(self, ok=True, error=None, extra=None):
+        bat = self.read_battery()
+        plugged = self.plugged()
+        empty_min, full_min = self.rate.update(
+            time.monotonic(),
+            bat.get("charge_uah"),
+            bat.get("charge_full"),
+            bat.get("status"),
+            bat.get("charging"),
+        )
+        if self.rate.last_step is not None:
+            dt_s, du_uah, _ = self.rate.last_step
+            self.drain.record(
+                time.time(), dt_s, du_uah, bat["voltage_mv"],
+                bat["battery_pct"], bat["charging"], self.screen_on(),
+            )
+        # Full + plugged: advertise 0 minutes to full even if the estimator
+        # was just reset (update() already returns (None, 0) for Full).
+        st = {
+            "ok": bool(ok),
+            "battery_pct": bat["battery_pct"],
+            "charging": bool(bat["charging"]),
+            "plugged": bool(plugged),
+            "voltage_mv": bat["voltage_mv"],
+            "temp_c": bat["temp_c"],
+            # while idle-dimmed, report the level the user chose, not the dim level
+            "brightness": (self.idle.saved if self.idle and self.idle.dimmed and self.idle.saved is not None
+                           else self.read_brightness()),
+            "brightness_max": self.brightness_max() if self.backlight else None,
+            "screen_timeout_s": self.timeout_s,
+            "auto_suspend_min": load_power_conf()["auto_suspend_min"],
+            "screen_timeout_enabled": self.timeout_enabled(),
+            "idle_inhibited": os.path.exists(IDLE_INHIBIT_FILE),
+            "screen_dimmed": bool(self.idle and self.idle.dimmed),
+            "idle_s": (round(time.monotonic() - self.idle.last, 1) if self.idle else None),
+            "time_to_empty_min": empty_min,
+            "time_to_full_min": full_min,
+            "battery_status": bat["status"],
+            "battery_health": bat["health"],
+            "charge_full_uah": bat["charge_full"],
+            "charge_uah": bat["charge_uah"],
+            "battery_care": self.read_care_mode(),
+            "direct_dc": (None if (hw_dc := self.read_direct_dc()) is None else self.direct_dc_wanted()),
+            "direct_dc_active": bool(hw_dc),
+            "direct_dc_topup": bool(getattr(self, "direct_dc_topup", False)),
+            "audio_quiet": self.quiet.status(plugged=plugged, direct_dc=bool(hw_dc)),
+            "capabilities": list(SOCKET_CMDS),
+        }
+        if error:
+            st["error"] = str(error)
+            st["ok"] = False
+        if extra:
+            st.update(extra)
+        return st
+
+    def write_status(self, st=None):
+        st = st or self.snapshot()
+        # Keep idle_s out of system.json (served on interactive sys.sock queries only) so
+        # write_status_file() deduplication actually prevents 30 s status-file churn.
+        disk_st = {k: v for k, v in st.items() if k != "idle_s"}
+        try:
+            write_status_file(STATUS_FILE, json.dumps(disk_st, indent=2) + "\n")
+        except OSError as e:
+            log(f"status write: {e}")
+        return st
+
+    def set_brightness(self, n, relative=False):
+        if self.idle:
+            self.idle.activity("brightness")
+        current = self.read_brightness()
+        if current is None:
+            current = self.load_persisted_brightness() or self.brightness_floor()
+        if relative:
+            n = current + int(n)
+        try:
+            self.write_brightness(n)
+        except OSError as e:
+            return self.write_status(self.snapshot(ok=False, error=e))
+        return self.write_status()
+
+    def set_timeout(self, n):
+        try:
+            self.save_timeout(n)
+        except (TypeError, ValueError) as e:
+            return self.write_status(self.snapshot(ok=False, error=e))
+        return self.write_status()
+
+    def power(self, action, confirm=False, dry_run=False):
+        if action not in POWER_ACTIONS:
+            raise ValueError(f"power action must be suspend|reboot|poweroff, not {action!r}")
+        if not confirm:
+            return self.write_status(self.snapshot(
+                ok=False,
+                error=f"power {action} refused without --confirm (or confirm:true)",
+                extra={"action": action, "confirm": False},
+            ))
+        argv = list(POWER_ACTIONS[action])
+        if dry_run:
+            log(f"dry-run: would exec {argv}")
+            return self.write_status(self.snapshot(extra={
+                "action": action,
+                "confirm": True,
+                "dry_run": True,
+                "argv": argv,
+            }))
+        if action == "suspend":
+            self.wifi_before_sleep()
+        log(f"exec {argv}")
+        r = subprocess.run(argv, capture_output=True, text=True)
+        if r.returncode != 0 and action == "suspend":
+            threading.Thread(target=self.wifi_after_resume, name="wifi-resume", daemon=True).start()
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or "").strip() or f"exit {r.returncode}"
+            return self.write_status(self.snapshot(
+                ok=False,
+                error=f"{' '.join(argv)}: {err}",
+                extra={"action": action, "confirm": True, "dry_run": False},
+            ))
+        return self.write_status(self.snapshot(extra={
+            "action": action,
+            "confirm": True,
+            "dry_run": False,
+            "argv": argv,
+        }))
+
+
+# Verbs that drive NW-WM1AM2 hardware (its charger's care_mode, its DSI panel through capstan-input, the
+# CXD3778GF's DSD paths). On other hardware they are refused with exit 5 instead of poking nodes that mean
+# something else there (capstan_device.refuse_unless_am2).
+AM2_ONLY = {
+    ("battery", "care"): "battery care",
+    ("battery", "direct-dc"): "battery direct-dc",
+    ("display", "mode"): "display mode",
+    ("dsp", "dsd-native"): "dsp dsd-native",
+    ("dsp", "dsd-gain"): "dsp dsd-gain",
+    ("dsp", "dsd-apply"): "dsp dsd-apply",
+}
+EXIT_NOT_THIS_DEVICE = 5
+
+
+def device_info():
+    """capstan_device.detect() for the loaded description against the running device tree."""
+    return capstan_device.detect(DEVICE)
+
+
+def am2_gate(req):
+    """None if req may run on this hardware, else the refusal reply (ok false, exit 5)."""
+    what = AM2_ONLY.get((req.get("cmd"), req.get("op")))
+    if not what:
+        return None
+    msg = capstan_device.refuse_unless_am2(what, device_info())
+    if msg is None:
+        return None
+    log(f"refused: {msg}")
+    return {"ok": False, "error": msg, "unsupported": what, "exit": EXIT_NOT_THIS_DEVICE}
+
+
+def print_device(as_json=False):
+    """`capstan-sys device [--json]`: the description's id and model and whether this hardware is it. Exit 0 on
+    a match or when there is no device tree to check (a development host), 1 when the device tree says it is
+    other hardware."""
+    info = device_info()
+    if as_json:
+        print(json.dumps(info, indent=2))
+    else:
+        line = f"{info['id']} {info['model']}"
+        if info["state"] != "match":
+            line += f" ({info['state']}: device tree model {info['dt_model'] or 'unreadable'})"
+        print(line)
+    return 1 if info["state"] == "mismatch" else 0
+
+
+def handle_cmd(s, req):
+    if isinstance(req, str):
+        req = {"cmd": req}
+    cmd = req.get("cmd") or ""
+    op = req.get("op")
+    refused = am2_gate(req)
+    if refused:
+        return refused
+    if cmd in ("status", "stat"):
+        return s.write_status()
+    if cmd == "brightness":
+        if op == "get":
+            return s.write_status()
+        if op == "set":
+            if "value" not in req and "n" not in req:
+                raise ValueError("brightness set needs a value")
+            return s.set_brightness(req.get("value", req.get("n")))
+        if op == "up":
+            n = int(req.get("n", 1)) * s.brightness_step()
+            return s.set_brightness(n, relative=True)
+        if op == "down":
+            n = int(req.get("n", 1)) * s.brightness_step()
+            return s.set_brightness(-n, relative=True)
+        raise ValueError(f"unknown brightness op {op!r}")
+    if cmd == "timeout":
+        if op == "get":
+            return s.write_status()
+        if op == "set":
+            if "value" not in req and "n" not in req:
+                raise ValueError("timeout set needs a value in seconds")
+            if s.idle:
+                s.idle.activity("timeout set")
+            return s.set_timeout(req.get("value", req.get("n")))
+        if op in ("enable", "disable"):
+            if s.idle:
+                s.idle.activity(f"timeout {op}")
+            return s.set_timeout_enabled(op == "enable")
+        raise ValueError(f"unknown timeout op {op!r}")
+    if cmd == "display":
+        if op == "status":
+            return s.display_status()
+        if op == "mode":
+            mode = str(req.get("value") or "")
+            if mode not in DISPLAY_MODES:
+                raise ValueError(f"display mode must be active|dim|off, not {mode!r}")
+            return s.display_set_mode(mode)
+        if op == "idle-dim":
+            if "value" not in req:
+                raise ValueError("display idle-dim needs a percentage")
+            pct = int(req["value"])
+            if not 0 <= pct <= 100:
+                raise ValueError("display idle-dim takes 0-100")
+            s.save_dim_level(pct)
+            if s.idle and s.idle.dimmed:
+                s.display_set_mode("dim")  # re-apply a changed level while dimmed (writes the status too)
+            else:
+                s.write_status()
+            return s.display_status()
+        if op == "idle-dim-before":
+            if "value" not in req:
+                raise ValueError("display idle-dim-before needs seconds")
+            secs = int(req["value"])
+            if not 0 <= secs <= DIM_BEFORE_MAX:
+                raise ValueError(f"display idle-dim-before takes 0-{DIM_BEFORE_MAX}")
+            s.save_dim_before(secs)
+            s.write_status()
+            return s.display_status()
+        raise ValueError(f"unknown display op {op!r}")
+    if cmd == "battery":
+        if op == "drain":
+            if req.get("reset"):
+                s.drain.reset()
+            bat = s.read_battery()
+            out = s.drain.summary(full_uah=bat.get("charge_full"))
+            # Live estimate (signed: negative = discharging). Reported here only, never in system.json: a value that
+            # changes at every charge_counter step would rewrite the file and wake every inotify watcher (the UI).
+            cur = s.rate.current_ma()
+            out["current_ma"] = cur
+            out["power_mw"] = (round(cur * bat["voltage_mv"] / 1000.0, 1)
+                               if cur is not None and bat.get("voltage_mv") is not None else None)
+            return out
+        if op == "direct-dc":
+            val = req.get("value", "get")
+            if val == "get":
+                return s.write_status()
+            if val not in ("on", "off"):
+                raise ValueError("battery direct-dc on|off|get")
+            return s.set_direct_dc(val == "on")
+        if op != "care":
+            raise ValueError(f"unknown battery op {op!r}")
+        val = req.get("value", "get")
+        if val == "get":
+            return s.write_status()
+        if val not in ("on", "off"):
+            raise ValueError("battery care on|off|get")
+        return s.set_battery_care(val == "on")
+    if cmd == "dsp":
+        return handle_dsp(s, req)
+    if cmd in RADIO_CMDS:
+        return s.radio_cmd(cmd, op or "status", req.get("value"))
+    if cmd == "power":
+        action = str(req.get("action") or req.get("value") or op or "")
+        if action == "pause-sleep":     # the pause-sleep timer: check everything again, suspend only if still due
+            idle = getattr(s, "idle", None)
+            if idle is not None:
+                idle.pause_fire = True
+            return s.write_status(s.snapshot(extra={"action": action, "queued": idle is not None}))
+        confirm = bool(req.get("confirm"))
+        dry_run = bool(req.get("dry_run") or req.get("dry-run"))
+        return s.power(action, confirm=confirm, dry_run=dry_run)
+    raise ValueError(f"unknown cmd {cmd!r}")
+
+
+def handle_dsp(s, req):
+    d = s.dsp
+    op = req.get("op") or ""
+    val = req.get("value")
+    try:
+        if op == "status":
+            return d.status()
+        if op == "restore":
+            return d.restore()
+        if op == "replaygain":
+            return d.set_replaygain_mode(str(val))
+        if op in ("replaygain-preamp", "replaygain-fallback"):
+            return d.set_replaygain_db(op.split("-", 1)[1], val)
+        if op == "phase":
+            return d.set_phase(str(val))
+        if op == "normalizer":
+            return d.set_normalizer(str(val))
+        if op == "eq":
+            if val not in ("on", "off"):
+                raise ValueError("dsp eq on|off")
+            return d.set_eq(val == "on")
+        if op == "dsee":
+            if val not in ("on", "off"):
+                raise ValueError("dsp dsee on|off")
+            return d.set_dsee(val == "on")
+        if op == "vinyl":
+            return d.set_vinyl(val)
+        if op == "eq-band":
+            return d.set_eq_band(req.get("band"), val)
+        if op == "eq-bands":
+            return d.set_eq_bands(list(val or []))
+        if op == "peq":
+            if val == "clear":
+                return d.clear_peq()
+            if val not in ("on", "off"):
+                raise ValueError("dsp peq on|off|clear")
+            return d.set_peq(val == "on")
+        if op == "peq-preamp":
+            return d.set_peq_preamp(val)
+        if op == "peq-bands":
+            return d.set_peq_bands(val)
+        if op == "peq-profile":
+            return d.set_peq_bands(
+                req.get("bands") or [],
+                preamp_db=req.get("preamp_db", 0.0),
+                name=req.get("name", ""),
+                enable=req.get("enable"),
+            )
+        if op == "crossfeed":
+            return d.set_crossfeed(val)
+        if op == "dsd-native":
+            if val in (None, "", "get"):
+                return d.status()
+            if val not in capstan_dsp.DSD_NATIVE_CHOICES:
+                raise ValueError("dsp dsd-native off|btl|se|both")
+            btl, se = capstan_dsp.DSD_NATIVE_CHOICES[val]
+            return d.set_dsd_native(btl=btl, se=se)
+        if op == "dsd-apply":
+            d.apply_dsd_policy()
+            return d.status()
+        if op == "dsd-gain":
+            if val in (None, "", "get"):
+                return d.status()
+            if val == "off":
+                val = 0
+            return d.set_dsd_pcm_gain(val)
+        if op == "lowpower":
+            if val in (None, "", "get"):
+                return d.status()
+            return d.set_lowpower_mode(val)
+        if op == "quiet":
+            if val not in (None, "", "get"):
+                s.quiet.save_mode(val)
+            res = s.apply_quiet_profile("dsp-quiet")
+            s.write_status()
+            return {"ok": True, "quiet": res}
+    except capstan_dsp.Busy as e:
+        return d.status(ok=False, error=e, extra={"busy": True, "exit": 3})
+    except capstan_dsp.Unavailable as e:
+        return d.status(ok=False, error=e, extra={"unavailable": e.capability, "exit": 4})
+    except (capstan_dsp.MPDError, RuntimeError) as e:
+        return d.status(ok=False, error=e)
+    raise ValueError(f"unknown dsp op {op!r}")
+
+
+def send_socket(req, timeout=2.0):
+    if req.get("cmd") == "dsp":
+        timeout = 45.0  # an MPD restart (replaygain preamp/fallback) or restore can take a while
+    if req.get("cmd") in RADIO_CMDS:
+        timeout = 120.0  # loading wlan, a scan, or waiting for another radio switch
+    data = (json.dumps(req) + "\n").encode()
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    sock.connect(SOCK)
+    sock.sendall(data)
+    buf = b""
+    while b"\n" not in buf:
+        chunk = sock.recv(8192)
+        if not chunk:
+            break
+        buf += chunk
+    sock.close()
+    if not buf:
+        raise RuntimeError("empty reply from capstan-sys daemon")
+    return json.loads(buf.decode())
+
+
+def try_sudo_self(argv):
+    if os.geteuid() == 0:
+        return None
+    cmd = ["sudo", "-n", "--", sys.argv[0], *argv]
+    r = subprocess.run(cmd)
+    return r.returncode
+
+
+def client_or_direct(req, print_json=True, print_field=None, print_keys=None, print_fn=None):
+    try:
+        st = send_socket(req)
+    except (OSError, RuntimeError, json.JSONDecodeError) as e:
+        if os.geteuid() != 0:
+            rc = try_sudo_self(sys.argv[1:])
+            if rc is not None:
+                return rc
+            print(f"capstan-sys: daemon not running and sudo -n failed ({e})",
+                  file=sys.stderr)
+            return 1
+        os.makedirs(RUN_DIR, exist_ok=True)
+        os.makedirs(STATE_DIR, exist_ok=True)
+        st = handle_cmd(Sys(), req)
+    if print_fn and st.get("ok", True):
+        print(print_fn(st))
+    elif print_field and st.get("ok", True):
+        val = st.get(print_field)
+        print(val if val is not None else "")
+    elif print_keys and st.get("ok", True):
+        print(json.dumps({k: st.get(k) for k in print_keys}))
+    elif print_json or print_fn:
+        print(json.dumps(st, indent=2))
+    if st.get("ok", True):
+        return 0
+    if st.get("exit") == EXIT_NOT_THIS_DEVICE:
+        print(f"capstan-sys: {st.get('error')}", file=sys.stderr)
+    return st.get("exit", 1) if st.get("exit") in (3, 4, EXIT_NOT_THIS_DEVICE) else 1
+
+
+def open_uevent():
+    try:
+        s = socket.socket(socket.AF_NETLINK,
+                          socket.SOCK_DGRAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC,
+                          15)
+        s.bind((0, 1))
+        return s
+    except OSError as e:
+        log(f"netlink uevent unavailable ({e}); polling every {int(POLL_S)}s")
+        return None
+
+
+def is_power_uevent(data):
+    if b"power_supply" not in data and b"backlight" not in data:
+        return False
+    text = data.decode(errors="replace")
+    return "SUBSYSTEM=power_supply" in text or "SUBSYSTEM=backlight" in text or (
+        "power_supply" in text
+    )
+
+
+def request_screen_off():
+    """Ask capstan-input for DPMS off (idempotent there; never writes bl_power on this path)."""
+    pid = None
+    try:
+        r = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "capstan-input.service"],
+                           capture_output=True, text=True, timeout=3)
+        pid = int((r.stdout or "0").strip() or 0) or None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pid = None
+    if pid:
+        try:
+            os.kill(pid, signal.SIGRTMIN + 1)
+            log(f"screen off request (capstan-input pid {pid})")
+            return
+        except OSError as e:
+            log(f"signal capstan-input: {e}")
+    log("screen off request: capstan-input off")
+    subprocess.run([CAPSTAN_INPUT, "off"], capture_output=True, timeout=10)
+
+
+def load_power_conf(path=None):
+    """[suspend] auto_suspend_min (int, 0 = never), when_plugged (bool) and wifi_off_in_suspend (bool, default yes).
+    Missing or broken file: the defaults."""
+    import configparser
+    cfg = {"auto_suspend_min": 0, "when_plugged": False, "wifi_off_in_suspend": True, "while_lowpower_s": 0,
+           "sleep_mode": "deep", "lowpower_sleep": "s2idle", "lowpower_resleep_s": 5,
+           "pause_sleep_s": 0, "pause_sleep_wifi_kbps": 8}
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(path or POWER_CONF)
+    except configparser.Error as e:
+        log(f"power.conf: {e}; auto-suspend off")
+        return cfg
+    try:
+        cfg["auto_suspend_min"] = max(0, min(24 * 60, cp.getint("suspend", "auto_suspend_min", fallback=0)))
+        cfg["when_plugged"] = cp.getboolean("suspend", "when_plugged", fallback=False)
+        cfg["while_lowpower_s"] = max(0, min(3600, cp.getint("suspend", "while_lowpower_s", fallback=0)))
+    except ValueError as e:
+        log(f"power.conf: {e}; auto-suspend off")
+        cfg["auto_suspend_min"] = 0
+        cfg["while_lowpower_s"] = 0
+    try:
+        cfg["wifi_off_in_suspend"] = cp.getboolean("suspend", "wifi_off_in_suspend", fallback=True)
+    except ValueError as e:
+        log(f"power.conf: {e}; wifi_off_in_suspend = yes")
+    for key in ("sleep_mode", "lowpower_sleep"):
+        v = cp.get("suspend", key, fallback=cfg[key]).strip().lower()
+        if v in SLEEP_MODES:
+            cfg[key] = v
+        else:
+            log(f"power.conf: {key} = {v!r} (not s2idle/deep); {cfg[key]}")
+    try:
+        cfg["lowpower_resleep_s"] = max(1, min(600, cp.getint("suspend", "lowpower_resleep_s", fallback=5)))
+    except ValueError as e:
+        log(f"power.conf: {e}; lowpower_resleep_s = 5")
+    try:
+        v = cp.getint("suspend", "pause_sleep_s", fallback=0)
+        cfg["pause_sleep_s"] = 0 if v <= 0 else max(5, min(24 * 3600, v))
+    except ValueError as e:
+        log(f"power.conf: {e}; pause-sleep off")
+    try:
+        cfg["pause_sleep_wifi_kbps"] = max(1, min(100000, cp.getint("suspend", "pause_sleep_wifi_kbps", fallback=8)))
+    except ValueError as e:
+        log(f"power.conf: {e}; pause_sleep_wifi_kbps = 8")
+    return cfg
+
+
+def set_mem_sleep(mode, path=None):
+    """Select the kernel's suspend-to-RAM variant (/sys/power/mem_sleep: "s2idle [deep]") before `systemctl suspend`
+    (systemd-sleep writes "mem" to /sys/power/state, which takes this). True when mode is selected afterwards."""
+    path = path or MEM_SLEEP
+    have = rd(path, "")
+    if f"[{mode}]" in have.split():
+        return True
+    if mode not in have.replace("[", " ").replace("]", " ").split():
+        log(f"suspend: mem_sleep {mode} not offered ({have!r})")
+        return False
+    try:
+        with open(path, "w") as f:
+            f.write(mode + "\n")
+    except OSError as e:
+        log(f"suspend: mem_sleep {mode}: {e}")
+        return False
+    log(f"suspend: mem_sleep {have!r} -> {mode}")
+    return True
+
+
+def wifi_off_flag():
+    return os.path.join(RUN_DIR, WIFI_OFF_FLAG_NAME)
+
+
+class SleepDelay:
+    """A logind delay inhibitor for sleep, held by a systemd-inhibit child. Taken while Wi-Fi may need switching
+    off; released once PrepareForSleep(true) has been handled, so logind suspends without waiting for its timeout."""
+
+    def __init__(self, argv=None, popen=None):
+        self.argv = list(argv or SLEEP_DELAY_ARGV)
+        self.popen = popen or subprocess.Popen
+        self.proc = None
+
+    def held(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def take(self):
+        if self.held():
+            return True
+        try:
+            self.proc = self.popen(self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, close_fds=True)
+        except OSError as e:
+            log(f"sleep delay inhibitor: {e}")
+            self.proc = None
+            return False
+        return True
+
+    def release(self):
+        p, self.proc = self.proc, None
+        if p is None or p.poll() is not None:
+            return False
+        p.terminate()
+        try:
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=2)
+        return True
+
+
+
+
+def suspend_check_interval(cfg=None, resleep=False):
+    """Seconds between auto-suspend checks: 30 s, or sooner for a short [suspend] while_lowpower_s; 1 s while an M7
+    refill wake waits to sleep again."""
+    if resleep:
+        return 1.0
+    cfg = cfg or load_power_conf()
+    lp = cfg.get("while_lowpower_s", 0)
+    return max(1.0, min(AUTO_SUSPEND_CHECK_S, lp / 2.0)) if lp > 0 else AUTO_SUSPEND_CHECK_S
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except PermissionError:
+        return True     # another user's live process
+    except (OSError, ValueError, TypeError, OverflowError):
+        return False
+    return int(pid) > 0
+
+
+def external_playback(path=None):
+    """Names of live entries in PLAYBACK_DIR (generic hook for players other than MPD): regular files whose first
+    line is the PID of a running process. Missing directory, unreadable or stale entries count as not playing."""
+    path = PLAYBACK_DIR if path is None else path
+    try:
+        names = sorted(os.listdir(path))
+    except OSError:
+        return []
+    live = []
+    for n in names:
+        if n.startswith("."):
+            continue
+        f = os.path.join(path, n)
+        try:
+            if not os.path.isfile(f) or os.path.islink(f):
+                continue
+            with open(f) as fh:
+                first = fh.readline(64).strip()
+        except OSError:
+            continue
+        if first.isdigit() and pid_alive(first):
+            live.append(n)
+    return live
+
+
+def unplug_settle_left(now, unplug_at, settle=UNPLUG_SETTLE_S):
+    """Seconds until a suspend is allowed after the last unplug (monotonic unplug_at; None = none seen), else 0."""
+    if unplug_at is None or now < unplug_at:
+        return 0.0
+    return max(0.0, unplug_at + settle - now)
+
+
+def auto_suspend_due(cfg, now, off_since, mpd_state, plugged, inhibited, lp_playing=False, resleep_since=None,
+                     lp_full=None, ext_playing=(), unplug_at=None):
+    """Pure decision for the auto-suspend policy (see POWER_CONF). Returns (due, reason).
+
+    lp_playing: MPD plays on the Cortex-M7 low-power output. Then [suspend] while_lowpower_s (0 = never) applies
+    instead of auto_suspend_min: the M7 keeps playing from the big ALSA buffer and wakes the A53s to refill it.
+    resleep_since: monotonic time of such an M7 refill wake (panel left off). Then it sleeps again after
+    lowpower_resleep_s once lp_full (MPD has refilled the LP buffer), or after LP_RESLEEP_MAX_S regardless.
+    unplug_at: monotonic time USB power last went away; nothing is due within UNPLUG_SETTLE_S of it."""
+    due, why = _auto_suspend_due(cfg, now, off_since, mpd_state, plugged, inhibited, lp_playing, resleep_since,
+                                 lp_full, ext_playing)
+    if due and unplug_settle_left(now, unplug_at) > 0:
+        return False, "USB unplug settling"
+    return due, why
+
+
+def _auto_suspend_due(cfg, now, off_since, mpd_state, plugged, inhibited, lp_playing, resleep_since, lp_full,
+                      ext_playing):
+    if lp_playing and mpd_state == "play":
+        secs = cfg.get("while_lowpower_s", 0)
+        if secs <= 0:
+            return False, "low-power suspend disabled"
+        if off_since is None:
+            return False, "screen on"
+        if resleep_since is not None:
+            awake = now - resleep_since
+            if awake < cfg.get("lowpower_resleep_s", 5):
+                return False, "refill wake: settling"
+            if not lp_full and awake < LP_RESLEEP_MAX_S:
+                return False, "refill wake: buffer not full yet"
+        elif now - off_since < secs:
+            return False, "not idle long enough"
+        if inhibited:
+            return False, "idle-inhibit"
+        if plugged and not cfg.get("when_plugged"):
+            return False, "on USB power"
+        if resleep_since is not None:
+            return True, (f"refill wake {now - resleep_since:.0f} s ago, LP buffer "
+                          f"{'full' if lp_full else 'not full (cap)'}")
+        return True, f"screen off {int(now - off_since)} s, playing on the low-power output"
+    mins = cfg.get("auto_suspend_min", 0)
+    if mins <= 0:
+        return False, "disabled"
+    if off_since is None:
+        return False, "screen on"
+    if now - off_since < mins * 60:
+        return False, "not idle long enough"
+    if inhibited:
+        return False, "idle-inhibit"
+    if plugged and not cfg.get("when_plugged"):
+        return False, "on USB power"
+    if ext_playing:
+        return False, f"playing: {', '.join(ext_playing)}"
+    if mpd_state not in ("pause", "stop"):
+        return False, f"mpd {mpd_state or 'unknown'}"
+    return True, f"screen off {int((now - off_since) // 60)} min, mpd {mpd_state}"
+
+
+def pause_sleep_due(cfg, now, off_since, mpd_state, state_since, plugged, inhibited, bt_link=False,
+                    wifi_busy=False, lp_playing=False, unplug_at=None):
+    """Pure decision for pause-sleep ([suspend] pause_sleep_s). Returns (due, reason, due_at): due_at is the
+    monotonic time it would be due when only time is missing (to arm the timer), else None. Within
+    UNPLUG_SETTLE_S of unplug_at only time is missing: due_at moves to the end of the settle."""
+    secs = cfg.get("pause_sleep_s", 0)
+    if secs <= 0:
+        return False, "pause-sleep off", None
+    if off_since is None:
+        return False, "screen on", None
+    if mpd_state not in ("pause", "stop") or state_since is None:
+        return False, f"mpd {mpd_state or 'unknown'}", None
+    if lp_playing:
+        return False, "low-power output", None
+    if plugged and not cfg.get("when_plugged"):
+        return False, "on USB power", None
+    if inhibited:
+        return False, "idle-inhibit", None
+    at = max(off_since, state_since) + secs
+    if now < at:
+        return False, "not idle long enough", max(at, now + unplug_settle_left(now, unplug_at))
+    left = unplug_settle_left(now, unplug_at)
+    if left > 0:
+        return False, "USB unplug settling", now + left
+    if bt_link:
+        return False, "Bluetooth connected", None
+    if wifi_busy:
+        return False, f"Wi-Fi busy ({wifi_busy})", None
+    return True, f"mpd {mpd_state} and screen off for {int(now - at + secs)} s", None
+
+
+def bt_link_up(root=None):
+    """An ACL link is up: the kernel adds /sys/class/bluetooth/hciN:HANDLE for every connection."""
+    try:
+        return any(re.fullmatch(r"hci\d+:\d+", n) for n in os.listdir(root or BT_SYSFS))
+    except OSError:
+        return False
+
+
+def radio_holds(directory=None, radio="wifi", alive=None):
+    """Names of radio-hold files (WifiHold in capstan-library-sync: "<radio>.<who>", first word = pid) whose
+    process still runs."""
+    d = directory or RADIO_HOLD_DIR
+    alive = alive or (lambda pid: os.path.exists(f"/proc/{pid}"))
+    out = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for n in names:
+        if not n.startswith(radio + ".") or ".tmp" in n:
+            continue
+        try:
+            with open(os.path.join(d, n)) as f:
+                pid = (f.read().split() or [""])[0]
+        except OSError:
+            continue
+        if pid.isdigit() and alive(int(pid)):
+            out.append(n[len(radio) + 1:])
+    return out
+
+
+class WifiTraffic:
+    """wlan0 rx+tx bytes between two looks; busy above a kbit/s threshold. No interface = idle."""
+
+    def __init__(self, stats_dir=None):
+        self.dir = stats_dir or WIFI_STATS
+        self.last = None   # (monotonic, bytes)
+
+    def sample(self):
+        try:
+            return int(rd(os.path.join(self.dir, "rx_bytes"), "0")) + int(rd(os.path.join(self.dir, "tx_bytes"), "0"))
+        except ValueError:
+            return None
+
+    def kbps(self, now):
+        b = self.sample() if os.path.isdir(self.dir) else None
+        prev, self.last = self.last, (None if b is None else (now, b))
+        if b is None or prev is None or now - prev[0] < 1.0:
+            return None
+        return max(0, b - prev[1]) * 8 / 1000.0 / (now - prev[0])
+
+
+def boot_minus_mono():
+    """CLOCK_BOOTTIME minus CLOCK_MONOTONIC; jumps by the sleep duration across a suspend."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+class SleepClock:
+    """Detect a suspend this process slept through, including rtcwake (which may skip logind)."""
+
+    def __init__(self, jump_s=RESUME_JUMP_S):
+        self.jump_s = jump_s
+        self.baseline = boot_minus_mono()
+
+    def sync(self):
+        self.baseline = boot_minus_mono()
+
+    def consumed_resume(self):
+        """True once when the boot-minus-mono difference has jumped by at least jump_s."""
+        now = boot_minus_mono()
+        if now - self.baseline >= self.jump_s:
+            self.baseline = now
+            return True
+        return False
+
+
+def wake_actions(irq_path=None, irq_dir=None, interrupts_path=None):
+    """The handler names of /sys/power/pm_wakeup_irq ("" if unknown)."""
+    raw = rd(irq_path or PM_WAKEUP_IRQ, "")
+    if not raw:
+        return ""
+    irq = raw.split()[0]
+    actions = rd(os.path.join(irq_dir or IRQ_ACTIONS_DIR, irq, "actions"), "")
+    if not actions:
+        for line in rd(interrupts_path or PROC_INTERRUPTS, "").splitlines():
+            if line.strip().startswith(irq + ":"):
+                actions = line
+                break
+    return actions
+
+
+def _wake_tokens(actions):
+    """The words of an IRQ action line: "30370000.snvs:snvs-powerkey" -> {"30370000.snvs", "snvs-powerkey"}."""
+    return set(actions.replace(",", " ").replace(":", " ").split())
+
+
+def _wake_matches(actions, names):
+    """True when an action word is one of names. Whole words: the 6.18 key labels are short ("ff", "fr", "play")."""
+    words = _wake_tokens(actions)
+    return any(n in words for n in names)
+
+
+def wake_was_user_input(irq_path=None, irq_dir=None, interrupts_path=None):
+    """True when /sys/power/pm_wakeup_irq is the power key, a button, or the touchscreen (5.4 or 6.18 names)."""
+    actions = wake_actions(irq_path, irq_dir, interrupts_path)
+    return bool(actions) and _wake_matches(actions, USER_WAKE_NAMES)
+
+
+def wake_was_m7(irq_path=None, irq_dir=None, interrupts_path=None):
+    """True when /sys/power/pm_wakeup_irq is the M7's mailbox (a refill request while it plays on LP)."""
+    return _wake_matches(wake_actions(irq_path, irq_dir, interrupts_path), M7_WAKE_NAMES)
+
+
+def wake_was_key_only(irq_path=None, irq_dir=None, interrupts_path=None):
+    """True when the wake was a gpio-keys button (play, volume, ff/fr, hold), not the power key or touch."""
+    actions = wake_actions(irq_path, irq_dir, interrupts_path)
+    return _wake_matches(actions, KEY_ONLY_WAKE_NAMES) and not _wake_matches(
+        actions, POWER_KEY_WAKE_NAMES + TOUCH_WAKE_NAMES)
+
+
+def parse_busctl_prepare_for_sleep(buf):
+    """Consume complete busctl-monitor PrepareForSleep signals. Returns (leftover, events).
+    True in events means going to sleep, False means resumed."""
+    events = []
+    key = "Member=PrepareForSleep"
+    while True:
+        i = buf.find(key)
+        if i < 0:
+            buf = buf[-80:]
+            break
+        j = buf.find("BOOLEAN", i)
+        if j < 0:
+            buf = buf[i:]
+            break
+        k = j + len("BOOLEAN")
+        while k < len(buf) and buf[k].isspace():
+            k += 1
+        if k >= len(buf):
+            buf = buf[i:]
+            break
+        word = buf[k:].split(None, 1)[0].strip(",;")
+        # busctl may split the word across reads; wait for a complete true/false
+        wl = word.lower()
+        if wl not in ("true", "false") and not (wl and ("true".startswith(wl) or "false".startswith(wl))):
+            buf = buf[k:]
+            continue
+        if wl not in ("true", "false"):
+            buf = buf[i:]
+            break
+        events.append(wl == "true")
+        buf = buf[k + len(word):]
+    return buf, events
+
+
+class LogindPrepareForSleep:
+    """Optional watch on logind's PrepareForSleep, via `busctl monitor` (no extra Python deps)."""
+
+    def __init__(self, proc, buf=""):
+        self.proc = proc
+        self.buf = buf
+        self._r = proc.stdout if proc is not None else None
+
+    @classmethod
+    def open(cls):
+        try:
+            p = subprocess.Popen(
+                ["busctl", "monitor", "--system",
+                 "--match=type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True,
+            )
+        except OSError as e:
+            log(f"logind monitor: {e}")
+            return None
+        if p.stdout is None:
+            return None
+        try:
+            os.set_blocking(p.stdout.fileno(), False)
+        except OSError as e:
+            log(f"logind monitor: {e}")
+            try:
+                p.kill()
+            except OSError:
+                pass
+            return None
+        log("logind: watching PrepareForSleep")
+        return cls(p)
+
+    def fileno(self):
+        return None if self._r is None else self._r.fileno()
+
+    def readable(self):
+        events = []
+        if self._r is None:
+            return events
+        try:
+            chunk = os.read(self._r.fileno(), 8192)
+        except BlockingIOError:
+            return events
+        except OSError as e:
+            log(f"logind monitor: {e}")
+            return events
+        if not chunk:
+            log("logind monitor: ended")
+            self._r = None
+            return events
+        self.buf += chunk.decode("utf-8", "replace")
+        self.buf, events = parse_busctl_prepare_for_sleep(self.buf)
+        return events
+
+    def close(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+        if self._r is not None:
+            try:
+                self._r.close()
+            except OSError:
+                pass
+        self.proc = self._r = None
+
+
+def _dpms_value():
+    import glob
+    g = glob.glob(DRM_DPMS_GLOB)
+    return rd(g[0]) if g else ""
+
+
+def _wait_dpms_on(limit=None, step=None):
+    # Read the module values at call time so tests can lower them.
+    if limit is None:
+        limit = SCREEN_ON_WAIT_S
+    if step is None:
+        step = SCREEN_ON_WAIT_STEP_S
+    deadline = time.monotonic() + limit
+    while True:
+        if _dpms_value() == "On":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(step)
+
+
+def compositor_bin():
+    return os.environ.get("CAPSTAN_COMPOSITOR_BIN") or CAPSTAN_COMPOSITOR
+
+
+def input_daemon_pid(sig=None, pid_file=None, proc="/proc"):
+    """The capstan-input daemon's pid from its pid file, only if that process is capstan-input and catches sig
+    (SigCgt bit sig-1). None otherwise: no file, a stale pid, or a capstan-input without the handler."""
+    sig = int(sig if sig is not None else signal.SIGRTMIN + 2)
+    try:
+        with open(pid_file or INPUT_PID_FILE) as f:
+            pid = int(f.read().strip())
+        with open(f"{proc}/{pid}/cmdline", "rb") as f:
+            if b"capstan-input" not in f.read():
+                return None
+        with open(f"{proc}/{pid}/status") as f:
+            for line in f:
+                if line.startswith("SigCgt:"):
+                    return pid if (int(line.split()[1], 16) >> (sig - 1)) & 1 else None
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def signal_screen_on():
+    """SIGRTMIN+2 to the resident capstan-input daemon. True if sent."""
+    sig = signal.SIGRTMIN + 2
+    pid = input_daemon_pid(sig)
+    if not pid:
+        return False
+    try:
+        os.kill(pid, sig)
+    except OSError as e:
+        log(f"screen on: signal capstan-input: {e}")
+        return False
+    return True
+
+
+def request_screen_on():
+    """Turn the panel on through capstan-input: SIGRTMIN+2 to its resident daemon when it handles it, else (or if
+    DRM DPMS is not On within SCREEN_ON_SIGNAL_WAIT_S) `capstan-input on`. If DRM DPMS stays Off, retry once with
+    `capstan-compositor dpms on` before reporting MISMATCH. Never writes bl_power."""
+    import glob
+    g = glob.glob(DRM_DPMS_GLOB)
+    # Already lit: do not re-dispatch DPMS (Hyprland 0.57 blanks a panel that is already on).
+    if g and rd(g[0]) == "On":
+        return True
+    t0 = time.monotonic()
+    if signal_screen_on():
+        if _wait_dpms_on(SCREEN_ON_SIGNAL_WAIT_S, SCREEN_ON_SIGNAL_STEP_S):
+            log(f"screen on: drm={_dpms_value()!r} OK (capstan-input SIGRTMIN+2, {time.monotonic() - t0:.2f}s)")
+            return True
+        log(f"screen on: DRM DPMS still {_dpms_value()!r} {time.monotonic() - t0:.2f}s after SIGRTMIN+2; "
+            "capstan-input on")
+    try:
+        subprocess.run([CAPSTAN_INPUT, "on"], capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"screen on: capstan-input: {e}")
+    if _wait_dpms_on():
+        log(f"screen on: drm={_dpms_value()!r} OK")
+        return True
+    log(f"screen on: DRM DPMS still {_dpms_value()!r}; retrying via capstan-compositor")
+    try:
+        r = subprocess.run([compositor_bin(), "dpms", "on"], capture_output=True, text=True, timeout=10)
+        if r.returncode:
+            log(f"screen on: capstan-compositor dpms on -> {r.returncode} {(r.stderr or '').strip()}")
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"screen on: capstan-compositor: {e}")
+    ok = _wait_dpms_on()
+    drm = _dpms_value()
+    log(f"screen on: drm={drm!r} {'OK' if ok else 'MISMATCH'}")
+    return ok
+
+
+def request_output_rescale():
+    """Re-apply scale on powered-on outputs. No-op (and success) if the helper is missing."""
+    try:
+        r = subprocess.run([compositor_bin(), "output-rescale"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"output-rescale: capstan-compositor: {e}")
+        return False
+    if r.returncode:
+        log(f"output-rescale: capstan-compositor -> {r.returncode} {(r.stderr or '').strip()}")
+        return False
+    log("output-rescale: ok")
+    return True
+
+
+class Idle:
+    """Idle dim + screen-off. See the header comment."""
+
+    EV_SIZE = 24  # struct input_event on aarch64: 2x long + u16 + u16 + s32
+
+    def __init__(self, sysobj):
+        self.s = sysobj
+        self.devs = {}            # fd -> name
+        self.last = time.monotonic()
+        self.dimmed = False
+        self.manual = False       # dimmed by `display mode dim`, not by the idle timer
+        self.saved = None
+        self.off_requested = None
+        self.was_on = self.screen_on()
+        self.last_seen_on = self.was_on   # last state observed while running; used as "on before sleep"
+        self.off_since = None if self.was_on else time.monotonic()
+        self.next_suspend_check = 0.0
+        self.resleep_since = None      # monotonic time of an M7 refill wake (LP playing, panel off)
+        self.mem_sleep_restore = None  # sleep_mode to select again after a light sleep chosen for the M7
+        self.sleep_clock = SleepClock()
+        self.sleep_delay = None        # SleepDelay, set by the daemon
+        self.rescale_due = []          # monotonic times for post-resume output-rescale
+        self.rescale_on_next_on = False
+        self.pause_at = None           # monotonic time the pause-sleep timer is armed for
+        self.pause_fire = False        # `capstan-sys power pause-sleep` (the timer) asked for a check now
+        self.pause_recheck = 0.0       # stayed awake for Bluetooth / Wi-Fi: look again from here
+        self.pause_why = None
+        self.unplug_at = None          # monotonic time USB power last went away (UNPLUG_SETTLE_S)
+        self.was_plugged = None
+        self.wifi_traffic = WifiTraffic()
+        self._conf = None
+        self.open_devices()
+
+    # -- devices
+    def open_devices(self):
+        have = set(self.devs.values())
+        for d in sorted(os.listdir("/sys/class/input")) if os.path.isdir("/sys/class/input") else []:
+            if not d.startswith("event"):
+                continue
+            name = rd(f"/sys/class/input/{d}/device/name")
+            if name in INPUT_NAMES and name not in have:
+                try:
+                    fd = os.open("/dev/input/" + d, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                except OSError as e:
+                    log(f"idle: open {d} ({name}): {e}")
+                    continue
+                self.devs[fd] = name
+                have.add(name)
+                log(f"idle: watching {name} at /dev/input/{d}")
+
+    def fds(self):
+        return list(self.devs)
+
+    def readable(self, fd):
+        got = False
+        while True:
+            try:
+                buf = os.read(fd, self.EV_SIZE * 64)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                log(f"idle: read {self.devs.get(fd)}: {e}; closing")
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                self.devs.pop(fd, None)
+                break
+            if not buf:
+                break
+            got = True
+        if got:
+            self.activity(self.devs.get(fd, "input"))
+
+    # -- screen / backlight
+    def screen_on(self):
+        return self.s.screen_on()
+
+    def dim(self):
+        cur = self.s.read_brightness()
+        if cur is None or not self.s.backlight or self.s.load_dim_level() == 0:
+            return  # idle-dim 0: no dim stage, the timeout goes straight to screen off
+        target = self.s.dim_target(cur)
+        self.saved = cur
+        self.dimmed = True
+        if target < cur:
+            try:
+                sysfs_write(os.path.join(self.s.backlight, "brightness"), target)
+            except OSError as e:
+                log(f"idle: dim: {e}")
+        log(f"idle: dim {cur} -> {target}")
+        self.s.write_status()
+
+    def undim(self, why):
+        if not self.dimmed:
+            return
+        self.dimmed = False
+        self.manual = False
+        if self.saved is not None and self.s.backlight:
+            try:
+                sysfs_write(os.path.join(self.s.backlight, "brightness"), self.saved)
+            except OSError as e:
+                log(f"idle: undim: {e}")
+        log(f"idle: restore brightness {self.saved} ({why})")
+        self.saved = None
+        self.s.write_status()
+
+    def activity(self, why="input"):
+        self.last = time.monotonic()
+        self.off_requested = None
+        if self.dimmed and self.screen_on():
+            self.undim(why)
+
+    def request_off(self):
+        request_screen_off()
+
+    def mpd_state(self):
+        try:
+            c = self.s.dsp.mpd()
+            try:
+                return dict(c.cmd("status")).get("state")
+            finally:
+                c.close()
+        except Exception:
+            return None
+
+    def tell_dsp(self, off):
+        """Panel went off/on: let capstan_dsp move playback onto / off the low-power output. Off the main loop
+        (a switch while playing takes up to a few seconds)."""
+        import threading
+        if not off:
+            try:
+                self.s.dsp.ddr_release("screen on")   # FSP0 + cpus first, before the panel work and the switch
+            except Exception as e:
+                log(f"ddr fsp: {e}")
+        threading.Thread(target=self.s.dsp.on_screen, args=(off,), kwargs={"log": log}, name="dsp-screen",
+                         daemon=True).start()
+
+    def on_preparing_sleep(self):
+        """logind PrepareForSleep(true): remember the real panel state before we freeze."""
+        self.last_seen_on = self.s.screen_on()
+        log(f"preparing for sleep: screen {'on' if self.last_seen_on else 'off'}")
+        try:
+            now = time.monotonic()
+            self.note_power(now, self.s.plugged())     # the uevent may not have been read yet
+            hook = getattr(self.s, "wifi_before_sleep", None)
+            if hook is not None:
+                hook()
+            # Someone else's suspend (logind, power menu) right after an unplug: keep the delay inhibitor until
+            # the USB-C port has settled (at most UNPLUG_SETTLE_S; logind waits up to InhibitDelayMaxSec).
+            left = unplug_settle_left(time.monotonic(), self.unplug_at)
+            if left > 0 and self.sleep_delay is not None and self.sleep_delay.held():
+                log(f"preparing for sleep: {left:.2f} s after an unplug, holding until the USB-C port settles")
+                time.sleep(left)
+        finally:
+            if self.sleep_delay is not None:
+                self.sleep_delay.release()
+
+    def arm_sleep_delay(self):
+        """Hold the logind delay inhibitor while Wi-Fi-off-in-suspend is on (power.conf is re-read each time)."""
+        if self.sleep_delay is None:
+            return
+        if load_power_conf().get("wifi_off_in_suspend", True):
+            self.sleep_delay.take()
+        else:
+            self.sleep_delay.release()
+
+    def on_resume(self, why):
+        """Re-read DRM/bl_power, sync cached state, and apply the resume screen policy.
+
+        Policy: a power-key / button / touch wake turns the panel on (a button wake while on the low-power output
+        does not); an RTC, USB-C or
+        unknown wake turns it on only if it was on before sleep. Auto-suspend's off_since
+        is left alone when the panel stays off (a full idle period after our own suspend
+        is already arranged in maybe_suspend).
+        """
+        was = self.last_seen_on
+        user = wake_was_user_input()
+        if user and not was and self.s.dsp.lp_active() is True and wake_was_key_only():
+            user = False    # a button wake while the M7 plays: the key does its job, the panel stays off
+            log("resume: button wake while playing on the low-power output: panel stays off")
+        want_on = bool(user or was)
+        m7 = not want_on and wake_was_m7() and self.s.dsp.lp_active() is True
+        if self.mem_sleep_restore:
+            # A light sleep for the M7 must not stick: the power menu / logind suspend uses whatever mem_sleep says.
+            # An M7 refill wake sleeps again through maybe_suspend, which selects the light sleep again first.
+            set_mem_sleep(self.mem_sleep_restore)
+            self.mem_sleep_restore = None
+        st = self.s.screen_state()
+        log(f"resume ({why}): before={'on' if was else 'off'} now drm={st['drm']!r} "
+            f"bl_power={st['bl_power']!r} wake={'user' if user else 'other'} "
+            f"-> screen {'on' if want_on else 'off'}")
+        if want_on and not self.s.screen_really_on():
+            request_screen_on()
+            st = self.s.screen_state()
+        # MPD after a resume: playing but stuck -> reopen the output; paused on an output error -> clear it and put
+        # the right output in place, so one press plays (capstan_dsp.Dsp.after_resume). Off the main loop.
+        threading.Thread(target=self.s.dsp.after_resume, kwargs={"log": log}, name="dsp-resume",
+                         daemon=True).start()
+        # Wi-Fi back on if it was switched off for this suspend (off the main loop: loading wlan takes seconds).
+        # Not on an M7 refill wake: the player sleeps again within seconds (resleep_since), Wi-Fi stays off.
+        if m7:
+            if self.resleep_since is None:
+                log("resume: M7 refill wake on the low-power output: panel and Wi-Fi stay off, sleeping again "
+                    "once the buffer is refilled")
+            self.resleep_since = time.monotonic()
+            self.next_suspend_check = 0.0
+        else:
+            self.resleep_since = None
+        if not m7 and os.path.exists(wifi_off_flag()) and hasattr(self.s, "wifi_after_resume"):
+            threading.Thread(target=self.s.wifi_after_resume, name="wifi-resume", daemon=True).start()
+        self.arm_sleep_delay()
+        on = self.s.screen_on()
+        if on != self.was_on:
+            self.tell_dsp(not on)
+        self.was_on = on
+        self.last_seen_on = on
+        self.off_requested = None
+        now = time.monotonic()
+        self.last = now
+        if on:
+            self.off_since = None
+            self.undim("resume")
+        elif self.off_since is None:
+            self.off_since = now
+        self.sleep_clock.sync()
+        # After any resume: rescale now-on panels, or wait for the first screen-on (power tap, etc.).
+        if on and self.s.screen_really_on():
+            self.schedule_rescale(now)
+        else:
+            self.rescale_on_next_on = True
+            self.rescale_due = []
+        self.s.write_status()
+        return on
+
+    def schedule_rescale(self, now=None):
+        now = time.monotonic() if now is None else now
+        self.rescale_due = [now + t for t in RESCALE_AFTER_S]
+        self.rescale_on_next_on = False
+        log(f"output-rescale: scheduled at +{RESCALE_AFTER_S[0]}s and +{RESCALE_AFTER_S[1]}s")
+
+    def maybe_rescale(self, now):
+        due, rest = [], []
+        for t in self.rescale_due:
+            (due if now >= t else rest).append(t)
+        self.rescale_due = rest
+        if not due:
+            return
+        if not self.s.screen_really_on():
+            log("output-rescale: skipped, panel not on")
+            return
+        request_output_rescale()
+
+    def note_power(self, now, plugged):
+        """Track USB power: a plugged -> unplugged edge starts the unplug settle. Called on every power_supply
+        uevent (as soon as the kernel reports it) and from the idle tick."""
+        if self.was_plugged and not plugged:
+            self.unplug_at = now
+            log(f"unplug: no suspend for {UNPLUG_SETTLE_S:.1f} s (USB-C port settle)")
+        self.was_plugged = bool(plugged)
+
+    def maybe_suspend(self, now):
+        cfg = load_power_conf()
+        if cfg["auto_suspend_min"] <= 0 and cfg.get("while_lowpower_s", 0) <= 0:
+            return False
+        lp = cfg.get("while_lowpower_s", 0) > 0 and self.s.dsp.lp_playing() is True
+        if not lp:
+            self.resleep_since = None
+        lp_full = self.s.dsp.lp_buffer_full() if (lp and self.resleep_since is not None) else None
+        due, why = auto_suspend_due(cfg, now, self.off_since, self.mpd_state(), self.s.plugged(),
+                                    os.path.exists(IDLE_INHIBIT_FILE), lp_playing=lp,
+                                    resleep_since=self.resleep_since, lp_full=lp_full,
+                                    ext_playing=external_playback(), unplug_at=self.unplug_at)
+        if not due:
+            return False
+        log(f"auto-suspend: {why}")
+        return self.suspend_now(cfg, lp=lp)
+
+    def suspend_now(self, cfg, lp=False):
+        """The suspend itself, for auto-suspend and pause-sleep: mem_sleep, DDR back to FSP0 before a deep sleep,
+        Wi-Fi off first (no time limit here; PrepareForSleep then finds it done), then systemctl suspend."""
+        mode = cfg.get("lowpower_sleep", "s2idle") if lp else cfg.get("sleep_mode", "deep")
+        if mode == "deep":
+            self.s.dsp.ddr_release("deep suspend")     # ATF's deep path does its own DDR setpoint switch
+        if set_mem_sleep(mode) and mode != cfg.get("sleep_mode", "deep"):
+            self.mem_sleep_restore = cfg.get("sleep_mode", "deep")   # put back after the resume (manual suspends)
+        self.off_since = time.monotonic()  # after resume, a full idle period again before the next one
+        self.disarm_pause(None)            # the timer must not fire again after the resume
+        hook = getattr(self.s, "wifi_before_sleep", None)
+        if hook is not None:
+            hook()
+        r = subprocess.run(POWER_ACTIONS["suspend"], check=False)
+        if getattr(r, "returncode", 0) != 0 and hasattr(self.s, "wifi_after_resume"):
+            log(f"auto-suspend: systemctl suspend -> {r.returncode}")
+            threading.Thread(target=self.s.wifi_after_resume, name="wifi-resume", daemon=True).start()
+        return True
+
+    def dim_before(self, now=None):
+        """Seconds of dim before the timeout (display idle-dim-before), re-read at most every 10 s."""
+        now = time.monotonic() if now is None else now
+        c = getattr(self, "_dim_before", None)
+        if c is None or now - c[0] >= 10.0 or now < c[0]:
+            try:
+                v = float(self.s.load_dim_before())
+            except (TypeError, ValueError, AttributeError):
+                v = float(DIM_S)
+            c = self._dim_before = (now, v)
+        return c[1]
+
+    # -- pause-sleep ([suspend] pause_sleep_s)
+    def power_conf_cached(self, now):
+        if self._conf is None or now - self._conf[0] >= 10.0 or now < self._conf[0]:
+            self._conf = (now, load_power_conf())
+        return self._conf[1]
+
+    def mpd_state_since(self):
+        try:
+            v = self.s.dsp.mpd_state_since()
+        except Exception:
+            return None, None
+        return v if isinstance(v, tuple) and len(v) == 2 else (None, None)
+
+    def arm_pause(self, now, at):
+        """A transient timer for the moment pause-sleep is due (AccuracySec=100ms). Re-armed only when the time
+        moves; the first Wi-Fi traffic sample is taken here so the check at `at` covers the whole wait."""
+        if self.pause_at is not None and abs(self.pause_at - at) < 0.5:
+            return
+        self.disarm_pause(None)
+        self.wifi_traffic.kbps(now)
+        ms = max(1000, int((at - now) * 1000))
+        argv = PAUSE_SLEEP_TIMER_ARGV + [f"--on-active={ms}ms"] + PAUSE_SLEEP_FIRE
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+            ok = getattr(r, "returncode", 0) == 0
+        except (OSError, subprocess.TimeoutExpired) as e:
+            ok, r = False, e
+        self.pause_at = at
+        if ok:
+            log(f"pause-sleep: armed, due in {ms / 1000:.1f} s")
+        else:
+            log(f"pause-sleep: timer not armed ({getattr(r, 'stderr', r)}); the daemon loop checks instead")
+
+    def disarm_pause(self, why):
+        if self.pause_at is None:
+            return
+        self.pause_at = None
+        try:
+            subprocess.run(["systemctl", "stop", PAUSE_SLEEP_UNIT + ".timer"], capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if why:
+            log(f"pause-sleep: disarmed ({why})")
+
+    def maybe_pause_sleep(self, now):
+        cfg = self.power_conf_cached(now)
+        if cfg.get("pause_sleep_s", 0) <= 0:
+            self.disarm_pause("off in power.conf")
+            return False
+        state, since = self.mpd_state_since()
+        plugged, inhibited = self.s.plugged(), os.path.exists(IDLE_INHIBIT_FILE)
+        self.note_power(now, plugged)
+        due, why, at = pause_sleep_due(cfg, now, self.off_since, state, since, plugged, inhibited,
+                                       unplug_at=self.unplug_at)
+        if at is not None:
+            self.arm_pause(now, at)
+            if not self.pause_fire:
+                return False
+        elif not due:
+            self.disarm_pause(why)
+            self.pause_fire = False
+            return False
+        if now < self.pause_recheck and not self.pause_fire:
+            return False
+        self.pause_fire = False
+        if at is not None:
+            return False                       # the timer fired a little early: wait for the loop
+        holds = radio_holds()
+        kbps = self.wifi_traffic.kbps(now)
+        busy = ", ".join(holds) if holds else ""
+        if not busy and kbps is not None and kbps > cfg.get("pause_sleep_wifi_kbps", 8):
+            busy = f"{kbps:.0f} kbit/s"
+        due, why, _ = pause_sleep_due(cfg, now, self.off_since, state, since, plugged, inhibited,
+                                      bt_link=bt_link_up(), wifi_busy=busy, unplug_at=self.unplug_at)
+        if not due:
+            if why != self.pause_why:
+                log(f"pause-sleep: staying awake ({why}); again in {PAUSE_SLEEP_RECHECK_S:.0f} s")
+            self.pause_why = why
+            self.pause_recheck = now + PAUSE_SLEEP_RECHECK_S
+            self.disarm_pause(None)
+            return False
+        self.pause_why = None
+        log(f"pause-sleep: {why}")
+        return self.suspend_now(cfg, lp=False)
+
+    def active(self):
+        return (self.s.timeout_enabled() and self.s.timeout_s > 0
+                and not os.path.exists(IDLE_INHIBIT_FILE))
+
+    def tick(self):
+        """Run the state machine; return seconds until it wants to run again."""
+        # Check for a resume before re-reading the panel: last_seen_on is still the pre-sleep state.
+        if self.sleep_clock.consumed_resume():
+            try:
+                self.on_resume("clock")
+            except Exception as e:
+                log(f"resume: {e}")
+        now = time.monotonic()
+        on = self.screen_on()
+        self.last_seen_on = on
+        if on and self.rescale_on_next_on and self.s.screen_really_on():
+            self.schedule_rescale(now)
+        if not on:
+            if self.dimmed:
+                # Panel is off (DRM DPMS or bl_power). Restore the user
+                # level now so the next wake is not dim; no flash while off.
+                self.undim("screen off")
+            if self.was_on or self.off_since is None:
+                self.off_since = now
+            if self.was_on:
+                self.tell_dsp(True)
+            self.was_on = False
+            try:
+                self.s.dsp.ddr_maybe_lower(now)        # power.conf lowpower_ddr_fsp1 (default no): no-op when off
+            except Exception as e:
+                log(f"ddr fsp: {e}")
+            if now >= self.next_suspend_check:
+                self.next_suspend_check = now + suspend_check_interval(resleep=self.resleep_since is not None)
+                self.maybe_suspend(now)
+            try:
+                self.maybe_pause_sleep(now)
+            except Exception as e:
+                log(f"pause-sleep: {e}")
+            # Screen is off: evdev/netlink/socket/logind wake select() immediately, so
+            # avoid unnecessary 1 Hz timer wakes unless resleep is active.
+            if self.resleep_since is not None:
+                delay = 1.0
+            else:
+                delay = max(1.0, min(5.0, self.next_suspend_check - now))
+        else:
+            self.off_since = None
+            self.resleep_since = None
+            self.disarm_pause("screen on")
+            if not self.was_on:                       # woke up (power tap, hold key, ...)
+                self.was_on = True
+                self.tell_dsp(False)
+                self.last, self.off_requested = now, None
+                self.undim("screen on")
+            if not self.active():
+                if not self.manual:
+                    self.undim("timeout off")
+                delay = 5.0
+            else:
+                t = float(self.s.timeout_s)
+                dim_at = t - min(self.dim_before(), t / 2.0)
+                idle = now - self.last
+                if idle >= t:
+                    if self.off_requested is None or now - self.off_requested > 5.0:
+                        self.off_requested = now
+                        self.request_off()
+                    delay = 0.5
+                elif idle >= dim_at:
+                    if not self.dimmed:
+                        self.dim()
+                    delay = max(0.2, t - idle)
+                else:
+                    delay = max(0.2, min(dim_at - idle, 5.0))
+        self.maybe_rescale(now)
+        if self.rescale_due:
+            delay = min(delay, max(0.0, min(self.rescale_due) - now))
+        return delay
+
+
+def daemon():
+    os.makedirs(RUN_DIR, exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    s = Sys()
+    if not s.backlight or not os.path.exists(os.path.join(s.backlight, "brightness")):
+        t0 = time.monotonic()
+        s.backlight = wait_backlight()
+        if s.backlight and os.path.exists(os.path.join(s.backlight, "brightness")):
+            log(f"backlight: {s.backlight} ready after {time.monotonic() - t0:.2f}s")
+        else:
+            log(f"backlight: none after {BACKLIGHT_WAIT_S:.0f}s")
+
+    logind = LogindPrepareForSleep.open()
+
+    def shutdown(*_):
+        try:
+            s.dsp.ddr_release("capstan-sys exit")
+        except Exception:
+            pass
+        if logind is not None:
+            logind.close()
+        if s.idle is not None and s.idle.sleep_delay is not None:
+            s.idle.sleep_delay.release()
+        try:
+            os.unlink(SOCK)
+        except OSError:
+            pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    try:
+        os.unlink(SOCK)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(SOCK)
+    os.chmod(SOCK, 0o660)
+    try:
+        import grp
+        os.chown(SOCK, 0, grp.getgrnam("audio").gr_gid)
+    except (KeyError, OSError, ImportError) as e:
+        log(f"socket group audio: {e}")
+    srv.listen(8)
+    srv.setblocking(False)
+
+    nl = open_uevent()
+    try:
+        s.dsp.ddr_release("start")      # a state file from a crashed daemon: FSP0 + cpus back
+    except Exception as e:
+        log(f"ddr fsp: {e}")
+    level = s.restore_brightness()
+    s.apply_battery_care("start")
+    s.apply_direct_dc("start")
+    s.apply_quiet_profile("start")
+    idle = Idle(s)
+    s.idle = idle
+    try:
+        os.unlink(wifi_off_flag())  # a flag from an earlier daemon: radio_restore switches saved-on Wi-Fi on anyway
+    except OSError:
+        pass
+    idle.sleep_delay = SleepDelay()
+    idle.arm_sleep_delay()
+    s.dsp.screen_off, s.dsp.screen_told = not idle.was_on, True
+    import threading
+    threading.Thread(target=s.dsp.guard_loop, kwargs={"log": log}, name="dsp-guard", daemon=True).start()
+    threading.Thread(target=s.radio_restore, name="radio-restore", daemon=True).start()
+
+    dsp_lock = threading.Lock()
+
+    def async_reply(conn, req):
+        try:
+            try:
+                if req.get("cmd") == "dsp":
+                    with dsp_lock:
+                        st = handle_cmd(s, req)
+                else:
+                    st = handle_cmd(s, req)
+            except Exception as e:
+                st = {"ok": False, "error": str(e)}
+            conn.settimeout(5.0)
+            conn.sendall((json.dumps(st) + "\n").encode())
+        except Exception as e:
+            log(f"async client: {e}")
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    st = s.write_status()
+    log(f"start: brightness={level} max={st.get('brightness_max')} "
+        f"battery={st.get('battery_pct')}% status={st.get('battery_status')} "
+        f"plugged={st.get('plugged')} timeout={st.get('screen_timeout_s')}s")
+
+    pending = False
+    due = 0.0
+    last_poll = time.monotonic()
+
+    while True:
+        now = time.monotonic()
+        timeout = POLL_S
+        if pending:
+            timeout = max(0.0, min(timeout, due - now))
+        # Also wake for the remaining poll interval.
+        timeout = max(0.0, min(timeout, POLL_S - (now - last_poll)))
+        try:
+            timeout = max(0.0, min(timeout, idle.tick()))
+        except Exception as e:
+            log(f"idle: {e}")
+        fds = [srv.fileno()] + idle.fds()
+        if nl:
+            fds.append(nl.fileno())
+        if logind is not None and logind.fileno() is not None:
+            fds.append(logind.fileno())
+        try:
+            ready, _, _ = select.select(fds, [], [], timeout)
+        except InterruptedError:
+            continue
+        except OSError as e:
+            log(f"select: {e}")
+            time.sleep(0.5)
+            continue
+
+        if logind is not None and logind.fileno() is not None and logind.fileno() in ready:
+            try:
+                for going in logind.readable():
+                    if going:
+                        idle.on_preparing_sleep()
+                    else:
+                        idle.on_resume("logind")
+            except Exception as e:
+                log(f"logind: {e}")
+
+        if nl and nl.fileno() in ready:
+            while True:
+                try:
+                    data = nl.recv(8192)
+                except BlockingIOError:
+                    break
+                except OSError as e:
+                    log(f"netlink recv: {e}")
+                    break
+                if is_power_uevent(data):
+                    try:
+                        idle.note_power(time.monotonic(), s.plugged())
+                    except Exception as e:
+                        log(f"unplug settle: {e}")
+                    pending = True
+                    due = time.monotonic() + UEVENT_DEBOUNCE_S
+
+        for fd in list(idle.fds()):
+            if fd in ready:
+                idle.readable(fd)
+
+        now = time.monotonic()
+        if pending and now >= due:
+            pending = False
+            s.apply_battery_care("uevent")  # in case a charger re-probe reset it; writes only on a mismatch
+            s.apply_direct_dc("uevent")
+            s.apply_quiet_profile("uevent")
+            s.write_status()
+
+        if srv.fileno() in ready:
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except BlockingIOError:
+                    break
+                except OSError as e:
+                    log(f"accept: {e}")
+                    break
+                handed = False
+                try:
+                    conn.settimeout(1.0)
+                    buf = b""
+                    while b"\n" not in buf and len(buf) < 8192:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    if buf:
+                        try:
+                            req = json.loads(buf.decode())
+                        except json.JSONDecodeError as e:
+                            st = {"ok": False, "error": f"bad json: {e}"}
+                        else:
+                            if isinstance(req, dict) and (req.get("cmd") in RADIO_CMDS or req.get("cmd") == "dsp"):
+                                # seconds-long (radio ops, LPA drain, MPD switches): answer off the select() loop
+                                threading.Thread(target=async_reply, args=(conn, req), daemon=True).start()
+                                handed = True
+                                continue
+                            try:
+                                st = handle_cmd(s, req)
+                            except Exception as e:
+                                log(f"cmd error: {e}")
+                                st = s.snapshot(ok=False, error=e)
+                        conn.sendall((json.dumps(st) + "\n").encode())
+                except Exception as e:
+                    log(f"client: {e}")
+                finally:
+                    if not handed:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+
+        if time.monotonic() - last_poll >= POLL_S:
+            last_poll = time.monotonic()
+            if len(idle.devs) < len(INPUT_NAMES):
+                idle.open_devices()
+            s.apply_direct_dc("poll")
+            s.write_status()
+
+
+def parse_argv(argv):
+    flags = set()
+    args = []
+    for a in argv:
+        if a in ("--confirm", "--dry-run", "--dryrun"):
+            flags.add("--dry-run" if a in ("--dry-run", "--dryrun") else a)
+        elif a in ("-h", "--help", "help") and not args:
+            return "help", None, flags
+        else:
+            args.append(a)
+    if not args:
+        return "help", None, flags
+    if args[0] in ("daemon", "watch"):
+        return "daemon", None, flags
+    op = args[0]
+    confirm = "--confirm" in flags
+    dry_run = "--dry-run" in flags
+    if op in ("status", "stat"):
+        return "client", {"cmd": "status"}, flags
+    if op == "brightness":
+        if len(args) < 2:
+            raise ValueError("brightness needs get|set N|up|down")
+        sub = args[1]
+        if sub == "get":
+            return "get", {"cmd": "brightness", "op": "get"}, flags
+        if sub == "set":
+            if len(args) < 3:
+                raise ValueError("brightness set needs a number")
+            return "client", {"cmd": "brightness", "op": "set", "value": int(args[2])}, flags
+        if sub == "up":
+            n = int(args[2]) if len(args) > 2 else 1
+            return "client", {"cmd": "brightness", "op": "up", "n": n}, flags
+        if sub == "down":
+            n = int(args[2]) if len(args) > 2 else 1
+            return "client", {"cmd": "brightness", "op": "down", "n": n}, flags
+        raise ValueError(f"unknown brightness op {sub!r}")
+    if op == "timeout":
+        if len(args) < 2:
+            raise ValueError("timeout needs get|set N")
+        sub = args[1]
+        if sub == "get":
+            return "get", {"cmd": "timeout", "op": "get"}, flags
+        if sub == "set":
+            if len(args) < 3:
+                raise ValueError("timeout set needs a number of seconds")
+            return "client", {"cmd": "timeout", "op": "set", "value": int(args[2])}, flags
+        if sub in ("enable", "disable"):
+            return "client", {"cmd": "timeout", "op": sub}, flags
+        raise ValueError(f"unknown timeout op {sub!r}")
+    if op == "display":
+        sub = args[1] if len(args) > 1 else ""
+        if sub == "status":
+            return "display", {"cmd": "display", "op": "status"}, flags
+        if sub == "mode":
+            if len(args) < 3 or args[2] not in DISPLAY_MODES:
+                raise ValueError("display mode needs active|dim|off")
+            return "display", {"cmd": "display", "op": "mode", "value": args[2]}, flags
+        if sub == "idle-dim":
+            if len(args) < 3:
+                raise ValueError("display idle-dim needs a percentage (0-100)")
+            n = int(args[2])
+            if not 0 <= n <= 100:
+                raise ValueError("display idle-dim takes 0-100")
+            return "display", {"cmd": "display", "op": "idle-dim", "value": n}, flags
+        if sub == "idle-dim-before":
+            if len(args) < 3:
+                raise ValueError(f"display idle-dim-before needs seconds (0-{DIM_BEFORE_MAX})")
+            n = int(args[2])
+            if not 0 <= n <= DIM_BEFORE_MAX:
+                raise ValueError(f"display idle-dim-before takes 0-{DIM_BEFORE_MAX}")
+            return "display", {"cmd": "display", "op": "idle-dim-before", "value": n}, flags
+        raise ValueError("display needs status|mode active|dim|off|idle-dim N|idle-dim-before S")
+    if op == "battery":
+        if len(args) >= 2 and args[1] == "drain":
+            if len(args) == 2:
+                return "client", {"cmd": "battery", "op": "drain", "reset": False}, flags
+            if len(args) == 3 and args[2] in ("reset", "--reset"):
+                return "client", {"cmd": "battery", "op": "drain", "reset": True}, flags
+            raise ValueError("battery drain [reset|--reset]")
+        if len(args) == 3 and args[1] == "direct-dc" and args[2] in ("on", "off", "get"):
+            return "battery", {"cmd": "battery", "op": "direct-dc", "value": args[2]}, flags
+        if len(args) != 3 or args[1] != "care" or args[2] not in ("on", "off", "get"):
+            raise ValueError("battery needs care on|off|get | direct-dc on|off|get | drain [reset]")
+        return "battery", {"cmd": "battery", "op": "care", "value": args[2]}, flags
+    if op == "dsp":
+        return "dsp", parse_dsp(args[1:]), flags
+    if op == "power":
+        if len(args) < 2:
+            raise ValueError("power needs suspend|reboot|poweroff")
+        action = args[1]
+        if action == "pause-sleep":
+            return "client", {"cmd": "power", "action": action}, flags
+        if action not in POWER_ACTIONS:
+            raise ValueError(f"power action must be suspend|reboot|poweroff, not {action!r}")
+        return "client", {
+            "cmd": "power",
+            "action": action,
+            "confirm": confirm,
+            "dry_run": dry_run,
+        }, flags
+    if op in ("wifi", "bluetooth", "bt"):
+        radio = "bluetooth" if op == "bt" else op
+        sub = args[1] if len(args) > 1 else "status"
+        if radio == "wifi" and sub == "country":
+            if len(args) > 3:
+                raise ValueError("wifi country [CC|00|auto|suggest]")
+            req = {"cmd": radio, "op": sub}
+            if len(args) == 3:
+                req["value"] = args[2]
+            return "client", req, flags
+        if len(args) > 2 or sub not in ("status", "on", "off", "scan"):
+            raise ValueError(f"{radio} needs status|on|off|scan" + ("|country" if radio == "wifi" else ""))
+        return "client", {"cmd": radio, "op": sub}, flags
+    if op == "device":
+        if args[1:] not in ([], ["--json"]):
+            raise ValueError("device [--json]")
+        return "device", {"cmd": "device", "json": args[1:] == ["--json"]}, flags
+    if op == "session":
+        sub = args[2] if len(args) > 2 else "status"
+        if len(args) < 2 or args[1] != "compositor" or len(args) > 3 or sub not in ("status", *COMPOSITORS):
+            raise ValueError("session needs compositor [status|sway|hyprland]")
+        return "session", {"cmd": "session", "op": "compositor", "value": sub}, flags
+    raise ValueError(f"unknown command {argv[0]!r}")
+
+
+COMPOSITORS = ("sway", "hyprland")
+
+
+def session_compositor(value):
+    """`session compositor`: a thin wrapper over `capstan-compositor session` (capstan-session). Setting it
+    needs root (it enables one session unit and disables the other), so it re-runs itself through sudo -n."""
+    helper = os.environ.get("CAPSTAN_COMPOSITOR_BIN") or "/usr/bin/capstan-compositor"
+    if value == "status":
+        return subprocess.run([helper, "session", "get"]).returncode
+    if os.geteuid() != 0:
+        return try_sudo_self(["session", "compositor", value])
+    return subprocess.run([helper, "session", "set", value]).returncode
+
+
+def parse_dsp(a):
+    sub = a[0] if a else ""
+    if sub in ("status", "restore") and len(a) == 1:
+        return {"cmd": "dsp", "op": sub}
+    if sub == "replaygain" and len(a) == 2 and a[1] in capstan_dsp.RG_MODES:
+        return {"cmd": "dsp", "op": "replaygain", "value": a[1]}
+    if sub == "replaygain" and len(a) == 3 and a[1] in ("preamp", "fallback"):
+        return {"cmd": "dsp", "op": "replaygain-" + a[1], "value": capstan_dsp.Dsp.clamp_db(a[2])}
+    if sub == "phase" and len(a) == 2:
+        if a[1] != "off" and a[1] not in capstan_dsp.PHASE_PRESETS:
+            raise ValueError("dsp phase off|" + "|".join(capstan_dsp.PHASE_PRESETS))
+        return {"cmd": "dsp", "op": "phase", "value": a[1]}
+    if sub == "normalizer" and len(a) == 2 and a[1] in capstan_dsp.NORMALIZER_MODES:
+        return {"cmd": "dsp", "op": "normalizer", "value": a[1]}
+    if sub == "eq" and len(a) == 2 and a[1] in ("on", "off"):
+        return {"cmd": "dsp", "op": "eq", "value": a[1]}
+    if sub == "dsee" and len(a) == 2 and a[1] in ("on", "off"):
+        return {"cmd": "dsp", "op": "dsee", "value": a[1]}
+    if sub == "vinyl" and len(a) == 2 and (a[1] in ("off", "on") or a[1] in map(str, capstan_dsp.VINYL_TYPES)):
+        return {"cmd": "dsp", "op": "vinyl", "value": a[1]}
+    if sub == "eq" and len(a) == 4 and a[1] == "band":
+        return {"cmd": "dsp", "op": "eq-band", "band": a[2], "value": capstan_dsp.Dsp.eq_db(a[3])}
+    if sub == "eq" and len(a) == 12 and a[1] == "bands":
+        return {"cmd": "dsp", "op": "eq-bands", "value": [capstan_dsp.Dsp.eq_db(v) for v in a[2:]]}
+    if sub == "peq" and len(a) == 2 and a[1] in ("on", "off", "clear"):
+        return {"cmd": "dsp", "op": "peq", "value": a[1]}
+    if sub == "peq" and len(a) == 3 and a[1] == "preamp":
+        return {"cmd": "dsp", "op": "peq-preamp", "value": capstan_dsp.validate_peq_preamp(a[2])}
+    if sub == "peq" and len(a) == 3 and a[1] == "bands":
+        return {"cmd": "dsp", "op": "peq-bands", "value": capstan_dsp.parse_peq_spec(a[2])}
+    if sub == "peq" and len(a) in (3, 4) and a[1] == "import":
+        # Read and validate the AutoEQ text file client-side so the root daemon never opens arbitrary paths.
+        path = a[2]
+        with open(path, encoding="utf-8", errors="replace") as f:
+            prof = capstan_dsp.parse_autoeq_text(f.read())
+        name = a[3] if len(a) == 4 else os.path.splitext(os.path.basename(path))[0]
+        return {"cmd": "dsp", "op": "peq-profile", "preamp_db": prof["preamp_db"],
+                "bands": prof["bands"], "name": name}
+    if sub == "crossfeed" and len(a) == 2:
+        return {"cmd": "dsp", "op": "crossfeed", "value": capstan_dsp.validate_crossfeed(a[1])}
+    if sub == "dsd-native" and len(a) == 1:
+        return {"cmd": "dsp", "op": "dsd-native", "value": "get"}
+    if sub == "dsd-native" and len(a) == 2 and (a[1] in capstan_dsp.DSD_NATIVE_CHOICES or a[1] == "get"):
+        return {"cmd": "dsp", "op": "dsd-native", "value": a[1]}
+    if sub == "dsd-apply" and len(a) == 1:
+        return {"cmd": "dsp", "op": "dsd-apply"}
+    if sub == "dsd-gain" and len(a) == 1:
+        return {"cmd": "dsp", "op": "dsd-gain", "value": "get"}
+    if sub == "dsd-gain" and len(a) == 2:
+        if a[1] in ("off", "get"):
+            return {"cmd": "dsp", "op": "dsd-gain", "value": a[1]}
+        return {"cmd": "dsp", "op": "dsd-gain", "value": capstan_dsp.Dsp.clamp_dsd_gain(a[1])}
+    if sub == "lowpower" and len(a) == 1:
+        return {"cmd": "dsp", "op": "lowpower", "value": "get"}
+    if sub == "lowpower" and len(a) == 2 and a[1] in ("off", "on", "screen-off", "get"):
+        return {"cmd": "dsp", "op": "lowpower", "value": "screen-off" if a[1] == "on" else a[1]}
+    if sub == "quiet" and len(a) == 1:
+        return {"cmd": "dsp", "op": "quiet", "value": "get"}
+    if sub == "quiet" and len(a) == 2 and a[1] in ("off", "auto", "on", "get"):
+        return {"cmd": "dsp", "op": "quiet", "value": a[1]}
+    raise ValueError("dsp needs status|replaygain off|track|album|auto|replaygain preamp|fallback DB|"
+                     "phase P|normalizer off|on|gentle|eq on|off|eq band B DB|eq bands G1..G10|"
+                     "peq on|off|clear|peq preamp DB|peq bands SPEC|peq import FILE [NAME]|"
+                     "crossfeed off|default|cmoy|jmeier|subtle|FC,FEED_DB|"
+                     "dsee on|off|vinyl off|on|N|dsd-native off|btl|se|both|dsd-gain <dB>|off|"
+                     "dsd-apply|lowpower off|screen-off|on|get|quiet off|auto|on|get|restore")
+
+
+HELP = """\
+usage: capstan-sys status
+       capstan-sys brightness get|set N|up|down
+       capstan-sys timeout get|set N|enable|disable
+       capstan-sys display status|mode active|dim|off|idle-dim N
+       capstan-sys battery care on|off|get
+       capstan-sys battery drain [reset]
+       capstan-sys dsp status|restore
+       capstan-sys dsp replaygain off|track|album|auto|preamp DB|fallback DB
+       capstan-sys dsp phase off|a-low|a-normal|a-high|b-low|b-normal|b-high|c-low|c-normal|c-high
+       capstan-sys dsp normalizer off|on|gentle
+       capstan-sys dsp eq on|off|band B DB|bands G1 .. G10
+       capstan-sys dsp peq on|off|clear|preamp DB|bands SPEC|import FILE [NAME]
+       capstan-sys dsp crossfeed off|default|cmoy|jmeier|subtle|FC,FEED_DB
+       capstan-sys dsp dsee on|off
+       capstan-sys dsp vinyl off|on|N
+       capstan-sys dsp dsd-native off|btl|se|both
+       capstan-sys dsp dsd-gain <dB>|off
+       capstan-sys dsp dsd-apply
+       capstan-sys dsp lowpower off|screen-off|on|get
+       capstan-sys power suspend|reboot|poweroff [--confirm] [--dry-run]
+       capstan-sys session compositor [status|sway|hyprland]
+       capstan-sys device [--json]
+       capstan-sys daemon
+
+status                 JSON status (also written to /run/capstan/system.json)
+brightness get         print the current backlight level
+brightness set N       set the level (clamped to about 5%..max, never black)
+brightness up|down     step by about 5% of max
+timeout get            print the stored screen timeout in seconds
+timeout set N          store the screen timeout in seconds (0 = never; default 60)
+timeout enable|disable turn the idle dim + screen-off on or off (persisted)
+display status         JSON {"mode", "level" (backlight, % of max), "dim_level" (%), "dim_before_s"}
+display mode M         active (saved brightness), dim (dim level) or off (DPMS off); idempotent
+display idle-dim N     store the dim level, 1-100 % of the user's brightness (never below the ~5% floor);
+                       0 = no dimming (mode dim then turns the panel off)
+display idle-dim-before S  dim this many seconds before the screen timeout (default 15, at most half the
+                       timeout; 0 = no dim stage), persisted in /var/lib/capstan/idle_dim_before
+battery care on|off    Sony's battery care charge limit (4.208 V instead of 4.320 V), persisted in
+                       /var/lib/capstan/battery_care and re-applied at start; default on
+battery care get       print on, off or unknown (no care_mode node), as the charger reports it
+battery drain [reset]  JSON time-weighted drain/charge summary (mA, mW, %/hr, screen-on vs screen-off)
+                       collected in memory from real charge_counter steps (reset clears the ring)
+dsp status             JSON {bitperfect, replaygain, phase, eq, normalizer, dsee, capabilities, output, ...}
+dsp replaygain MODE    MPD replay gain mode, live and saved (off is bit-identical)
+dsp replaygain preamp|fallback DB
+                       -15..+15 dB, written to /var/lib/capstan/mpd/replaygain.conf; restarts MPD,
+                       so refused (exit 3, "busy") while MPD plays
+dsp phase P            DC Phase Linearizer preset or off
+dsp normalizer M       Dynamic Normalizer: on, gentle or off
+dsp eq on|off          10-band EQ; band B DB (B = 1-10 or Hz, -10..+10 in 0.5 dB steps), bands G1..G10
+dsp peq on|off|clear   Parametric EQ (up to 16 RBJ biquads: PK, LS, HS, LP, HP); preamp DB (-24..0),
+                       bands TYPE:FC:GAIN:Q;... or import FILE [NAME] (EqualizerAPO/AutoEQ format)
+dsp crossfeed MODE     Bauer/BS2B headphone crossfeed: off, default (700 Hz / 4.5 dB), cmoy, jmeier,
+                       subtle, or custom FC,FEED_DB (300..2000 Hz, 1..15 dB)
+dsp dsee on|off        DSEE Ultimate: 44.1/48 kHz tracks upscaled to 4x (lossy ones also restored); needs
+                       the player's own files in /var/lib/capstan/vendor/dsee/. Takes effect at the next
+                       track. Status dsee {enabled, active}: active = processing the current track
+dsp vinyl off|on|N     Vinyl Processor: N = type 1-4,6,7,9-12,14-19 (also remembered); on = the last
+                       type picked (default 1). Needs the player's own
+                       /var/lib/capstan/vendor/vinyl/vinylcoeff.csv. Status vinyl {type (0 = off),
+                       preferred_type, available}
+                       Turning the first effect on while MPD plays is refused (exit 3); an effect whose
+                       plugin isn't installed is refused (exit 4, "unavailable")
+dsp dsd-native off|btl|se|both
+                       DSD on the bitperfect output: convert to 352.8 kHz/32 PCM (off, the default) or
+                       allow native DSD while the 4.4 mm jack is in (btl), on the 3.5 mm route (se,
+                       experimental: only once the codec module reports dsd_se_table_loaded=1; it also
+                       sets the module's dsd_se_native), or both. Persisted in /etc/capstan/audio.conf
+                       [dsd] native_btl / native_se; status dsd_native_se, dsd_se_ready. Status dsd_mode is
+                       pcm or native (what MPD will use); dsd is true for a DSD source even after
+                       conversion. Takes effect the next time MPD opens the device.
+dsp dsd-gain <dB>|off  DSD-to-PCM gain on the 3.5 mm jack, 0..+6 dB (0.1 steps; off = 0). Default 3,
+                       matching Sony's stock "Gain during DSD playback -3 dB". Applied only when the
+                       source is DSD and dsd_mode is pcm, through capstan-dsp with the -1 dBFS limiter.
+                       PCM and native DSD are not touched. Persisted in [dsd] pcm_gain_db; status
+                       field dsd_gain_db. Takes effect at the current DSD track (or the next one).
+dsp dsd-apply          re-apply that policy (capstan-audio-route calls this on a jack change)
+dsp lowpower off|screen-off|on|get
+                       Cortex-M7 low-power audio (LPA) when the screen is off: persisted in
+                       /etc/capstan/audio.conf [lowpower] mode. Enabling requires the LPA cold-boot
+                       kernel (hw:imxaudiocxd3778,2; otherwise refused with exit 4, "unavailable").
+dsp restore            re-apply the saved DSP state to MPD (run at MPD start)
+power ACTION           suspend, reboot or poweroff; refused without --confirm
+                       --dry-run reports the command and does not run it
+wifi status|on|off|scan
+                       Wi-Fi radio (off by default; on/off persisted in /var/lib/capstan/wifi_enabled and
+                       re-applied at daemon start). on loads the stock wlan module and starts iwd; networks are
+                       joined through iwd (iwctl). scan adds "scan" [{ssid, bssid, freq_mhz, signal_dbm,
+                       secure}]. JSON also in /run/capstan/radio.json. See docs/RADIO.md
+                       off also cuts the chip's power (WLAN_EN) unless radio.conf power_off_when_off = no
+wifi country [CC|00|auto|suggest]
+                       Wi-Fi country (regulatory domain), saved as [wifi] country in /etc/capstan/radio.conf
+                       and applied with `iw reg set` at every wifi on (now, too, if Wi-Fi is on). auto (the
+                       default) follows the configured timezone's country, 00 (world, fewer channels) if it
+                       has none. No argument or suggest only reports: "country" (in effect),
+                       "country_setting", "suggested_country", "timezone", "regdom"
+bluetooth status|on|off|scan  (or bt ...)
+                       Bluetooth radio, the same way (capstan-bt-uart + bluetoothd). scan (10 s) adds
+                       "scan" [{address, type, rssi, name}]
+session compositor C   session compositor for the next session start: sway (default) or hyprland;
+                       status (or no argument) prints the configured one and the running one
+device [--json]        the device description (/usr/share/capstan/device.json, built-in NW-WM1AM2 if missing):
+                       id and model, and whether /proc/device-tree matches it (state match|mismatch|unknown).
+                       Exit 1 on mismatch. battery care, display mode and dsp dsd-native|dsd-gain|dsd-apply are
+                       NW-WM1AM2 only: elsewhere they are refused with exit 5
+daemon                 systemd helper (watches power_supply uevents)
+
+Unprivileged access is via /run/capstan/sys.sock (group audio).
+Brightness is persisted in /var/lib/capstan/brightness and restored at boot.
+"""
+
+
+def main():
+    try:
+        kind, req, _flags = parse_argv(sys.argv[1:])
+    except ValueError as e:
+        print(f"capstan-sys: {e}", file=sys.stderr)
+        print(HELP, file=sys.stderr)
+        return 2
+    if kind == "help":
+        print(HELP, end="")
+        return 0
+    if kind == "daemon":
+        if os.geteuid() != 0:
+            print("capstan-sys: daemon must run as root", file=sys.stderr)
+            return 1
+        daemon()
+        return 0
+    if kind == "get":
+        field = "brightness" if req.get("cmd") == "brightness" else "screen_timeout_s"
+        return client_or_direct(req, print_json=False, print_field=field)
+    if kind == "display":
+        return client_or_direct(req, print_keys=DISPLAY_KEYS)
+    if kind == "battery":
+        care = {True: "on", False: "off", None: "unknown"}
+        field = "direct_dc" if req.get("op") == "direct-dc" else "battery_care"
+        return client_or_direct(req, print_fn=lambda st: care[st.get(field)])
+    if kind == "session":
+        return session_compositor(req["value"])
+    if kind == "device":
+        return print_device(req["json"])
+    if kind == "dsp" and os.geteuid() != 0 and req["op"] == "status":
+        print(json.dumps(capstan_dsp.Dsp().status(), indent=2))  # read-only: no daemon or sudo needed
+        return 0
+    return client_or_direct(req)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:
+        log("ERROR:", e)
+        sys.exit(1)

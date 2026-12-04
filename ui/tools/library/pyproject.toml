@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "capstan-library-tools"
+version = "0.1.0"
+description = "Host-side music library tools for the Capstan player: sync, covers, artist and album notes, tags, and ReplayGain analysis."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "z1d0v" }]
+# stdlib only at runtime. mutagen is optional and required only for --write.
+dependencies = []
+
+[project.optional-dependencies]
+tags = ["mutagen"]
+images = ["Pillow"]
+
+[project.scripts]
+capstan-sync = "capstan_library_tools.sync:main"
+capstan-fetch-covers = "capstan_library_tools.covers:main"
+capstan-fetch-notes = "capstan_library_tools.notes:main"
+capstan-check-notes = "capstan_library_tools.overlap:main"
+capstan-fix-tags = "capstan_library_tools.tags:main"
+capstan-analyze-replaygain = "capstan_library_tools.analyze:main"
+capstan-time-server = "capstan_library_tools.timeserve:main"
+
+[tool.setuptools.packages.find]
+include = ["capstan_library_tools*"]

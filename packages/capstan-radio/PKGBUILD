@@ -1,0 +1,41 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Wi-Fi and Bluetooth plumbing for the QCA9377. Switched with `capstan-sys wifi|bluetooth on|off`; no radio is
+# switched on at boot unless the user left it on (only the AF_ALG crypto modules load at boot). Sony's wlan.ko
+# and firmware come from the user's own player (capstan-firmware-extract).
+# 0.1.0-4: comment path only (the kernel recipe moved to devices/am2/kernel); LICENSE header. No behaviour change.
+# 0.7.0-1 (Capstan 0.7.0): release version, was 0.1.0-4; same files as 0.1.0-4.
+pkgname=capstan-radio
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Capstan Wi-Fi (iwd on Sony's qcacld driver) and Bluetooth (QCA9377 UART bring-up) for the NW-WM1AM2 / WM1ZM2"
+arch=('any')
+license=('MIT')
+depends=('python' 'capstan-sys' 'bluez' 'bluez-utils' 'iwd' 'iw')
+backup=('etc/capstan/radio.conf' 'etc/iwd/main.conf')
+install=capstan-radio.install
+source=('capstan-bt-uart' 'capstan-bt-uart.service' 'iwd-main.conf' 'iwd-capstan.conf' 'radio.conf'
+        '60-wlan.network' 'capstan-iwd.conf' 'LICENSE')
+sha256sums=('20569d6199b162c0f5fe357d443bb9a2b540d9b75fd2a7e1fcad0318427774dd'
+            'd6e92e4bb14f14c2e57f393f0c6718c260dc7ca0318348f75aeb3204adc950dc'
+            '100774f59d7fbc0ca6cb96b18ddec313c09ba87d17fc9f455f9b39b0dae049ad'
+            '3495999b5aa160baab5fc241ccf07fbad41ce8c0b25861470d16b74f2de25a68'
+            '748607f42e07ecfcbfb1e339cc0f4998396275037d7d029edb5abda1048d0cd6'
+            'e31100ae29832a24fab362007e0a93d1a463e02ee9e4ab8f6fa9541b74086834'
+            'ab3bb93d911e0f99110793a1748e34014babd8954c3023c3cc73c8ca5b17e969'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+check() {
+  python -m unittest discover -s "$startdir/tests" -p 'test_*.py'
+}
+
+package() {
+  install -Dm755 capstan-bt-uart "$pkgdir/usr/lib/capstan-radio/capstan-bt-uart"
+  install -Dm644 capstan-bt-uart.service "$pkgdir/usr/lib/systemd/system/capstan-bt-uart.service"
+  install -Dm644 iwd-capstan.conf "$pkgdir/usr/lib/systemd/system/iwd.service.d/capstan.conf"
+  install -Dm644 iwd-main.conf "$pkgdir/etc/iwd/main.conf"
+  install -Dm644 radio.conf "$pkgdir/etc/capstan/radio.conf"
+  install -Dm644 60-wlan.network "$pkgdir/usr/lib/systemd/network/60-wlan.network"
+  install -Dm644 capstan-iwd.conf "$pkgdir/usr/lib/modules-load.d/capstan-iwd.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

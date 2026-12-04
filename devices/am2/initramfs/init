@@ -1,0 +1,274 @@
+#!/bin/busybox sh
+# First-stage init for Arch Linux ARM on the NW-WM1AM2, v8 (15 Nov 2026): v6/v7 + fast boot.
+# v8-fast: per-module logging to AM2FAT (3-4 syncs per module on vfat) cost ~0.45 s x 85 modules = ~40 s of a 53 s
+#  initramfs. Now the log stays in RAM and is copied to AM2FAT once before switch_root. The crash-safety net is kept:
+#  'progress' is written (one sync) as MODULES before the module loop; if a boot dies there, the next boot runs in
+#  CAREFUL mode (v6 behaviour: every modprobe written + synced before it runs) so autoskip still finds the culprit.
+#  wm.debug forces CAREFUL mode. The watchdog hand-back no longer sleeps 3 s (TERM trap writes the magic V at once).
+#  AM2FAT is mounted without 'flush'. printk is left at the cmdline level (loglevel=4) instead of 8: tty1 is an fbcon
+#  console, so level 8 rendered every kernel line. Non-UI modules (bma4xy, hantro VPU, bt_sco, qca9377 rfkill, ddr_perf,
+#  cyttsp5 loader/device_access) left /etc/wm-modules.load; capstan-modules-late.service loads them in the rootfs.
+# v6 header follows.
+# v6 = v5, with a static boot splash pack (fallback-modern.pack, or the active theme's splash pack from AM2FAT).
+#  capstan-splash paints the progress line in place at ~30 fps. late 1 (root mounted) and
+#  late 2 (rootfs capstan-splash.service) are pacing milestones, not new frames. The splash never blocks: it is
+#  backgrounded, drops DRM master right after its one modeset, and gives up on its own. wm.nosplash disables it.
+#  The v3 "rebind if no card1" block is unchanged except that it stops the splash first.
+# (v4 changed no init bytes; it only added SDMA firmware to the ramdisk.)
+# v2 = init used in boot-v2.img. v3 fixes a bug that skipped most modules (see below) and loads the DSI panel first.
+# v1 = init.v1. What changed in v2 (see ../PLAN.md "First boot 14 Nov"):
+#  * kernel.panic_on_oops=0: Sony's kernel has PANIC_ON_OOPS=y + PANIC_TIMEOUT=-1, so any oops in a module probe reset the
+#    board at once (7 resets ~21 s apart, slot a exhausted, U-Boot fell back to Android). Now only that modprobe dies.
+#  * Modules load in Android's real order (/etc/wm-modules.load, = Android's /proc/modules reversed), not link order.
+#  * Logs on AM2FAT (/logs/initrd/boot-NNN/) from the moment the SD card is up: every modprobe is written + synced *before*
+#    it runs, plus dmesg deltas, cmdline, lsmod, USB/Type-C state. A boot that dies leaves "BEGIN <module>" in
+#    /logs/initrd/progress; the next boot skips that module automatically (wm.noautoskip disables it) and says so.
+#  * Watchdog safety net: if init stalls > wm.stall s (default 90), the i.MX watchdog resets the board, so a hang still
+#    falls back through the A/B retry counter instead of sitting on a black screen. wm.nowdog disables it.
+#  * USB ACM serial shell always comes up after the modules (not only on failure), and wm.hold=N keeps it for N s before
+#    switch_root. On the shell: `touch /run/wm-stay` = never switch_root, `touch /run/wm-go` = continue now.
+#  * `chroot /newroot $INIT --version` runs first, so a systemd that can't execute lands in rescue instead of a panic.
+# Kernel cmdline keys: root= rootfstype= rootflags= init= rescue wm.delay=N wm.hold=N wm.stall=N wm.skip=a,b
+#                      wm.noautoskip wm.nowdog wm.nousb wm.nosplash
+/bin/busybox mkdir -p /bin /sbin /usr/bin /usr/sbin /proc /sys /dev /run /tmp /newroot
+/bin/busybox --install -s
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || { mount -t tmpfs -o mode=0755 tmpfs /dev; mdev -s; echo /sbin/mdev > /proc/sys/kernel/hotplug; NODEVTMPFS=1; }
+mkdir -p /dev/pts && mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+echo 0 > /proc/sys/kernel/panic_on_oops
+echo 10 > /proc/sys/kernel/panic          # a real panic still reboots (-> A/B fallback), 10 s later
+echo 1 > /sys/class/firmware/timeout 2>/dev/null   # no firmware helper here: fail missing firmware in 1 s, not 60 s
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+RL=/run/wm-init.log; SD=""; SDB=""; KL=0
+up() { cut -d' ' -f1 /proc/uptime; }
+hb() { cut -d. -f1 /proc/uptime > /run/wm-hb; }
+log() { m="[$(up)] $*"; echo "wm-init: $*" > /dev/kmsg; echo "$m" >> $RL; [ -n "$SD" ] && [ "$CAREFUL" = 1 ] && { echo "$m" >> $SD/init.log; sync; }; return 0; }
+kdump() { [ -n "$SD" ] && [ "$CAREFUL" = 1 ] || return 0; dmesg > /run/dm.now 2>/dev/null; _kl=$(wc -l < /run/dm.now)
+          [ "$_kl" -lt "$KL" ] && KL=0; tail -n +$((KL+1)) /run/dm.now >> $SD/dmesg.txt; KL=$_kl; sync; }
+prog() { [ -n "$SDB" ] && [ "$CAREFUL" = 1 ] && { echo "$*" > $SDB/progress; sync; }; return 0; }
+progf() { [ -n "$SDB" ] && { echo "$*" > $SDB/progress; sync; }; return 0; }   # always written (milestones only)
+flushlog() { [ -n "$SD" ] && [ "$CAREFUL" = 0 ] && { cp $RL $SD/init.log; dmesg > $SD/dmesg.txt 2>/dev/null; KL=$(wc -l < $SD/dmesg.txt); sync; }; return 0; }
+hb; log "v8 start ($(uname -r))"
+
+ROOT=LABEL=AM2ROOT; FSTYPE=ext4; FLAGS=ro; INIT=/usr/lib/systemd/systemd; RESCUE=0; DELAY=15; HOLD=0; STALL=90
+AUTOSKIP=1; WDOG=1; USB=1; SPLASH=1; CAREFUL=0; SKIP="$(cat /etc/wm-skip-modules 2>/dev/null)"
+for a in $(cat /proc/cmdline); do
+  case "$a" in
+    root=*) ROOT="${a#root=}";; rootfstype=*) FSTYPE="${a#rootfstype=}";; rootflags=*) FLAGS="ro,${a#rootflags=}";;
+    init=*) INIT="${a#init=}";; rescue) RESCUE=1;; wm.delay=*) DELAY="${a#wm.delay=}";; wm.hold=*) HOLD="${a#wm.hold=}";;
+    wm.stall=*) STALL="${a#wm.stall=}";; wm.skip=*) SKIP="$SKIP $(echo ${a#wm.skip=} | tr , ' ')";;
+    wm.noautoskip) AUTOSKIP=0;; wm.nowdog) WDOG=0;; wm.nousb) USB=0;; wm.nosplash) SPLASH=0;; wm.debug) CAREFUL=1;;
+  esac
+done
+norm() { echo "$1" | tr '-' '_'; }
+SKIP=" $(for s in $SKIP; do norm $s; done | tr '\n' ' ') "
+
+loaded() { grep -q "^$(norm $1) " /proc/modules; }
+load() {
+  # Use $mod, never $n: kdump used to clobber n with the dmesg line count (boot-v2: "modprobe 333").
+  mod=$(norm "$1")
+  case "$SKIP" in *" $mod "*) log "skip $mod"; return 0;; esac
+  loaded $mod && return 0
+  kdump; hb; prog "BEGIN $mod"; log "modprobe $mod"
+  modprobe -b "$mod" >> $RL 2>&1 || log "modprobe $mod failed (rc=$?)"
+  prog "DONE $mod"
+}
+
+# 1) Just enough for the SD card (clocks, pinctrl, gpio, i2c, PMIC, power domains, SDHC), in Android's order.
+for n in lpa_ctrl soc_imx8m mxc_clk clk_gate_shared clk_audiomix clk_imx8mp clk_hdmimix timer_imx_sysctr busfreq_imx8mq \
+         irq_imx_irqsteer pinctrl_imx pinctrl_imx8mp gpio_mxc imx2_wdt i2c_imx pca9450 pca9450_regulator imx8m_pm_domains \
+         cqhci sdhci_esdhc_imx; do load $n; done
+[ -n "$NODEVTMPFS" ] && mdev -s
+
+# 2) Logs on AM2FAT (vfat, label AM2FAT, microSD partition 1)
+# When booting from microSD (LABEL=AM2ROOT), wait up to 10 s for AM2FAT.
+# When booting from internal eMMC (e.g. PARTLABEL=userdata / LABEL=CAPSTAN_ROOT), wait at most
+# ~1.2 s so a rescue microSD card (with CAPSTAN_RESCUE on AM2FAT) is detected without stalling
+# SD-less or pure-music-SD boots for 10 s. Only break early after mmcblk1p1 has appeared in sysfs
+# and findfs has been tried 3 times, avoiding an early exit while the card is still scanning partitions.
+FAT_WAIT=100
+[ "$ROOT" != "LABEL=AM2ROOT" ] && FAT_WAIT=12
+i=0; p1_seen=0; FAT=""
+while [ $i -lt $FAT_WAIT ]; do
+  FAT=$(findfs LABEL=AM2FAT 2>/dev/null) && [ -n "$FAT" ] && break
+  if [ "$ROOT" != "LABEL=AM2ROOT" ] && [ -e /sys/block/mmcblk1/mmcblk1p1 ]; then
+    p1_seen=$((p1_seen+1))
+    [ $p1_seen -ge 3 ] && break
+  fi
+  usleep 100000; i=$((i+1))
+done
+mkdir -p /run/am2fat
+if [ -n "$FAT" ] && { mount -t vfat -o rw,noatime "$FAT" /run/am2fat || mount -t vfat -o rw,noatime,iocharset=utf8 "$FAT" /run/am2fat || mount -t vfat -o rw,noatime,iocharset=ascii "$FAT" /run/am2fat; }; then
+  if [ -e /run/am2fat/CAPSTAN_RESCUE ] && [ "$ROOT" != "LABEL=AM2ROOT" ]; then
+    log "CAPSTAN_RESCUE detected on AM2FAT: overriding root $ROOT -> LABEL=AM2ROOT"
+    ROOT=LABEL=AM2ROOT
+  fi
+  SDB=/run/am2fat/logs/initrd; mkdir -p $SDB
+  c=$(cat $SDB/bootcount 2>/dev/null); c=$(( ${c:-0} + 1 )); echo $c > $SDB/bootcount
+  SD=$SDB/boot-$(printf %03d $c); mkdir -p $SD; cp $RL $SD/init.log; sync
+  log "logging to AM2FAT ($FAT) as $(basename $SD)"
+  if [ -f $SDB/progress ]; then
+    read st pm < $SDB/progress; log "previous boot ended at: $st $pm"
+    if [ "$st" = BEGIN ] && [ "$AUTOSKIP" = 1 ]; then echo "$pm" >> $SDB/autoskip; log "previous boot died loading $pm -> autoskip"; fi
+    case "$st" in SWITCHROOT|"") ;; *) CAREFUL=1;; esac
+  fi
+  [ -f $SDB/autoskip ] && SKIP="$SKIP $(cat $SDB/autoskip | tr '\n' ' ') " && log "autoskip: $(cat $SDB/autoskip | tr '\n' ' ')"
+  log "logging mode: $([ "$CAREFUL" = 1 ] && echo careful || echo fast)"
+  progf "START"   # any death from here to switch_root makes the next boot CAREFUL
+  [ "$CAREFUL" = 1 ] && cp $RL $SD/init.log && sync
+  cat /proc/cmdline > $SD/cmdline.txt
+  mkdir -p /sys/fs/pstore && mount -t pstore pstore /sys/fs/pstore 2>/dev/null && [ -n "$(ls /sys/fs/pstore)" ] && cp -a /sys/fs/pstore $SD/pstore
+  kdump
+else
+  log "AM2FAT not found/mountable (FAT=$FAT): logging to RAM only"
+fi
+
+# 3) Watchdog safety net (needs imx2_wdt, loaded above)
+WDPID=""
+if [ "$WDOG" = 1 ] && [ -c /dev/watchdog ]; then
+  ( exec 3>/dev/watchdog || exit 0
+    trap 'printf V >&3; exit 0' TERM
+    while [ ! -e /run/wm-wdog-off ]; do
+      now=$(cut -d. -f1 /proc/uptime); h=$(cat /run/wm-hb 2>/dev/null || echo $now)
+      [ $((now - h)) -lt $STALL ] && printf . >&3
+      sleep 2 & wait $!
+    done
+    printf V >&3 ) &
+  WDPID=$!; log "watchdog armed: reset if init stalls > ${STALL}s"
+fi
+wdog_off() { [ -n "$WDPID" ] && { touch /run/wm-wdog-off; kill -TERM $WDPID 2>/dev/null; i=0
+  while kill -0 $WDPID 2>/dev/null && [ $i -lt 30 ]; do usleep 100000; i=$((i+1)); done
+  log "watchdog handed back to the kernel (magic close)"; }; WDPID=""; }
+
+# 3b) Capstan boot splash. Always backgrounded; the daemon waits (sysfs only) for the imx-drm card, shows the
+#     active theme pack (or fallback-modern.pack), drops DRM master, animates the progress bar, and survives
+#     switch_root. capstan-splash.service in the rootfs signals late 2; the compositor's first commit on the
+#     CRTC ends it; it also exits by itself after 180 s. Output goes to /dev/kmsg ("capstan-splash[pid]: ...").
+SPL=/usr/share/capstan/splash
+splash() { [ "$SPLASH" = 1 ] && [ -x /bin/capstan-splash ] || return 0; /bin/capstan-splash "$@" </dev/null >/dev/null 2>&1 & }
+#     Any theme id (a-z, 0-9, '-') is passed on with AM2FAT capstan/splash.pack; capstan-splash shows
+#     the pack only if it is valid for that id (else fallback-modern.pack), so a new theme needs no new boot image.
+SPLV=default
+[ -r /run/am2fat/capstan/splash ] && read -r SPLV < /run/am2fat/capstan/splash 2>/dev/null
+case "$SPLV" in ""|-*|*[!a-z0-9-]*) SPLV=default;; esac
+SPLBG=$SPL/fallback-modern.pack
+splash start --wait-card 45 --timeout 180 --theme $SPLV --pack /run/am2fat/capstan/splash.pack $SPLBG
+[ "$SPLASH" = 1 ] && [ -x /bin/capstan-splash ] && log "splash started in background (theme $SPLV)"
+
+# 4) Everything else, in Android's order
+progf "MODULES"
+while read -r n; do [ -n "$n" ] || continue; load "$n" </dev/null; done < /etc/wm-modules.load
+progf "MODULES_DONE"; kdump
+[ -n "$NODEVTMPFS" ] && mdev -s
+# If imx-drm bound before the panel/CRTC were loaded, one rebind creates /dev/dri/card1.
+# (v6 keeps this v3 test unchanged on purpose; note imx-drm is card0 and galcore card1 on current boots, so it never fires.)
+if [ ! -e /dev/dri/card1 ]; then
+  log "no /dev/dri/card1 yet, rebinding dsim+imx-drm"
+  [ -x /bin/capstan-splash ] && /bin/capstan-splash quit --wait 1500 </dev/null >/dev/null 2>&1
+  echo 32e60000.mipi_dsi > /sys/bus/platform/drivers/imx_sec_dsim_drv/unbind 2>/dev/null || true
+  echo display-subsystem > /sys/bus/platform/drivers/imx-drm/unbind 2>/dev/null || true
+  echo 32e60000.mipi_dsi > /sys/bus/platform/drivers/imx_sec_dsim_drv/bind 2>/dev/null || true
+  echo display-subsystem > /sys/bus/platform/drivers/imx-drm/bind 2>/dev/null || true
+  usleep 300000
+  [ -e /dev/dri/card1 ] && log "card1 appeared after rebind" || log "card1 still missing (rootfs am2-display.service will retry)"
+fi
+[ -n "$SD" ] && { cat /proc/modules > $SD/modules.txt; ls -l /sys/class/udc /sys/class/usb_role /sys/class/typec /sys/class/power_supply \
+  /sys/class/backlight /sys/class/drm /sys/class/sound /dev/fb* /dev/dri > $SD/sysfs.txt 2>&1
+  for f in /sys/class/usb_role/*/role /sys/class/typec/*/data_role /sys/class/typec/*/power_role /sys/class/power_supply/*/capacity; do
+    [ -e $f ] && echo "$f: $(cat $f)"; done >> $SD/sysfs.txt 2>&1; sync; }
+
+# 5) USB-C serial console (CDC-ACM): on the Mac `screen /dev/tty.usbmodem* 115200`
+G=/sys/kernel/config/usb_gadget/wm
+usb_up() {
+  [ "$USB" = 1 ] || return 0
+  mount -t configfs none /sys/kernel/config 2>/dev/null
+  [ -d /sys/kernel/config/usb_gadget ] && [ ! -d $G ] || return 0
+  i=0; while [ -z "$(ls /sys/class/udc 2>/dev/null)" ] && [ $i -lt 50 ]; do usleep 100000; i=$((i+1)); done
+  mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/acm.usb0
+  echo 0x1d6b > $G/idVendor; echo 0x0104 > $G/idProduct
+  echo "WM1AM2-initrd" > $G/strings/0x409/product; echo "Capstan" > $G/strings/0x409/manufacturer
+  echo "acm" > $G/configs/c.1/strings/0x409/configuration
+  ln -s $G/functions/acm.usb0 $G/configs/c.1/
+  UDC=$(ls /sys/class/udc | head -1); echo "$UDC" > $G/UDC && log "ACM gadget on $UDC" || log "ACM gadget: no UDC"
+  for r in /sys/class/usb_role/*/role; do [ -e "$r" ] && log "usb role $(cat $r)"; done
+  [ -e /dev/ttyGS0 ] && { setsid sh -c 'while :; do getty -n -l /bin/sh 115200 ttyGS0; sleep 1; done' & GETTY=$!; }
+}
+usb_down() {
+  [ -n "$GETTY" ] && kill $GETTY 2>/dev/null; killall getty 2>/dev/null
+  [ -d $G ] && { echo "" > $G/UDC; rm $G/configs/c.1/acm.usb0; rmdir $G/configs/c.1/strings/0x409 $G/configs/c.1 \
+    $G/functions/acm.usb0 $G/strings/0x409 $G 2>/dev/null; }
+}
+usb_up
+
+rescue() {
+  flushlog; CAREFUL=1; log "RESCUE: $1"; prog "RESCUE $1"; kdump
+  [ -x /bin/capstan-splash ] && /bin/capstan-splash quit --wait 1500 </dev/null >/dev/null 2>&1   # don't freeze a splash over a rescue
+  [ -e /dev/tty1 ] && setsid sh -c 'exec getty -n -l /bin/sh 0 tty1' &
+  while :; do hb; kdump; sleep 5; done       # stay up; the watchdog only fires if this loop stops
+}
+[ "$RESCUE" = 1 ] && rescue "requested on cmdline"
+
+# 6) Root filesystem
+is_mmc_part() {
+  _b="$1"
+  _p="${_b%p*}"
+  [ "$_p" != "$_b" ] || return 1
+  [ "$(cat "/sys/class/block/$_p/device/type" 2>/dev/null)" = "MMC" ]
+}
+resolve_partlabel() {
+  _want="$1"
+  for _u in /sys/class/block/*/uevent; do
+    [ -r "$_u" ] || continue
+    grep -qx "PARTNAME=$_want" "$_u" 2>/dev/null || continue
+    _b=$(basename "$(dirname "$_u")")
+    is_mmc_part "$_b" || continue
+    _dev="/dev/$_b"
+    [ -b "$_dev" ] && { echo "$_dev"; return 0; }
+  done
+  return 1
+}
+resolve_mmc_label() {
+  _want="$1"
+  if command -v blkid >/dev/null 2>&1; then
+    _m=$(blkid 2>/dev/null | while IFS= read -r _line; do
+      _dev="${_line%%:*}"
+      case "$_line" in *"LABEL=\"$_want\""*) ;; *) continue;; esac
+      is_mmc_part "$(basename "$_dev")" || continue
+      [ -b "$_dev" ] && { echo "$_dev"; break; }
+    done)
+    [ -n "$_m" ] && { echo "$_m"; return 0; }
+  fi
+  _d=$(findfs "LABEL=$_want" 2>/dev/null)
+  [ -n "$_d" ] && is_mmc_part "$(basename "$_d")" && echo "$_d"
+}
+resolve() {
+  case "$1" in
+    LABEL=CAPSTAN_ROOT) resolve_mmc_label CAPSTAN_ROOT;;
+    UUID=*|LABEL=*) findfs "$1" 2>/dev/null;;
+    PARTLABEL=*) resolve_partlabel "${1#PARTLABEL=}";;
+    *) [ -b "$1" ] && echo "$1";;
+  esac
+}
+i=0; DEV=""
+while [ $i -lt $((DELAY*10)) ]; do DEV=$(resolve "$ROOT"); [ -n "$DEV" ] && break; [ -n "$NODEVTMPFS" ] && mdev -s; usleep 100000; i=$((i+1)); done
+[ -z "$DEV" ] && rescue "root $ROOT not found after ${DELAY}s"
+mount -t "$FSTYPE" -o "$FLAGS" "$DEV" /newroot || rescue "mount $DEV failed"
+[ -x "/newroot$INIT" ] || rescue "$INIT missing on $DEV"
+V=$(chroot /newroot "$INIT" --version 2>&1 | head -1); log "init check: $V"
+case "$V" in systemd*) ;; *) [ "${INIT##*/}" = systemd ] && rescue "$INIT does not run here: $V";; esac
+[ -x /bin/capstan-splash ] && /bin/capstan-splash late 1 $SPLBG </dev/null >/dev/null 2>&1   # pacing: root mounted (no-op if no daemon)
+
+# 7) Optional hold with the USB shell up
+if [ "$HOLD" -gt 0 ] 2>/dev/null; then
+  log "holding ${HOLD}s before switch_root (touch /run/wm-stay to stay, /run/wm-go to continue)"; prog "HOLD"
+  t=0; while [ $t -lt "$HOLD" ] && [ ! -e /run/wm-go ]; do [ -e /run/wm-stay ] && rescue "stay requested"; hb; sleep 1; t=$((t+1)); done
+fi
+
+log "switching to $DEV ($INIT)"; usb_down; wdog_off; flushlog; progf "SWITCHROOT"; kdump
+[ -n "$SD" ] && { sync; umount /run/am2fat; }
+umount /sys/fs/pstore /sys/kernel/config 2>/dev/null
+for d in proc sys dev run; do mount --move /$d /newroot/$d 2>/dev/null; done
+exec switch_root /newroot "$INIT"

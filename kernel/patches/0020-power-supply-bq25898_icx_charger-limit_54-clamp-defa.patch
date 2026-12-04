@@ -1,0 +1,75 @@
+From 52ceca13c56ca96e7cb839e5b5a28a6255715ada Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:57:08 +0000
+Subject: [PATCH 20/60] power: supply: bq25898_icx_charger: limit_54 clamp
+ (default on)
+
+Never program ICHG, IPRECHG, VREG, IINLIM or BOOST_LIM above the
+highest values the NW-WM1AM2 5.4 kernel uses with its device tree
+(1984 mA, 256 mA, 4.320 V, 2600 mA, 1000 mA). With the 5.4 DT values
+nothing changes; a wrong DT or a diag write above 2600 mA is clamped
+and logged. limit_54=0 (load time only) restores the unclamped 5.4
+behaviour.
+---
+ drivers/power/supply/bq25898_icx_charger.c | 44 ++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/drivers/power/supply/bq25898_icx_charger.c b/drivers/power/supply/bq25898_icx_charger.c
+index 9bb10433a..7122d9c15 100644
+--- a/drivers/power/supply/bq25898_icx_charger.c
++++ b/drivers/power/supply/bq25898_icx_charger.c
+@@ -1102,10 +1102,54 @@ static int bq25898_field_read(struct bq25898_device *bq,
+ }
+ 
+ 
++/*
++ * 6.18 port safety net: never program a charge current, charge voltage,
++ * input current limit or boost current above the highest value the
++ * NW-WM1AM2 5.4 kernel uses with its device tree (ICHG 1984 mA,
++ * IPRECHG 256 mA, VREG 4.320 V, IINLIM 2600 mA (typec-3000 config),
++ * BOOST_LIM 1000 mA). Values from the DT are identical to 5.4, so this only
++ * triggers on a wrong DT or a diag write above 2600 mA. Read-only at
++ * runtime; load with limit_54=0 to get the unclamped 5.4 behaviour.
++ */
++static bool bq25898_limit_54 = true;
++module_param_named(limit_54, bq25898_limit_54, bool, 0444);
++MODULE_PARM_DESC(limit_54, "Clamp ICHG/IPRECHG/VREG/IINLIM/BOOST_LIM to the 5.4 DT maxima (default Y)");
++
++static u8 bq25898_trans_to_idx(u32 value, enum bq25898_table_ids id);
++
++static u8 bq25898_limit_54_idx(enum bq25898_fields field)
++{
++	switch (field) {
++	case F_ICHG:
++		return bq25898_trans_to_idx(1984000, TBL_ICHG);
++	case F_IPRECHG:
++		return bq25898_trans_to_idx(256000, TBL_IPRECHG);
++	case F_VREG:
++		return bq25898_trans_to_idx(4320000, TBL_VREG);
++	case F_IINLIM:
++		return bq25898_trans_to_idx(2600000, TBL_IINLIM);
++	case F_BOOST_LIM:
++		return bq25898_trans_to_idx(1000000, TBL_BOOST_LIM);
++	default:
++		return INVALID_REG_FIELD_VALUE;
++	}
++}
++
+ static int bq25898_field_write(struct bq25898_device *bq,
+ 			       enum bq25898_fields field, u8 val)
+ {
+ 	int	ret;
++
++	if (bq25898_limit_54) {
++		u8 max = bq25898_limit_54_idx(field);
++
++		if (max != INVALID_REG_FIELD_VALUE && val > max) {
++			dev_warn(bq->dev,
++				"limit_54: field=%d value 0x%.2x clamped to 0x%.2x\n",
++				field, val, max);
++			val = max;
++		}
++	}
+ 	ret = regmap_field_write(bq->rmap_fields[field], val);
+ 	if (ret < 0)
+ 		dev_err(bq->dev, "Can not write register. field=%d, reg=0x%.2x.%x, field.val=0x%.2x, ret=%d\n",

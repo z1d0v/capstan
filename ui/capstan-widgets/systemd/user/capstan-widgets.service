@@ -1,0 +1,18 @@
+[Unit]
+Description=Capstan home-screen widgets
+After=capstan-player-ui.service capstan-player.service graphical-session.target
+Wants=capstan-player.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/capstan-widgets
+Restart=on-failure
+RestartSec=2
+# Needs WAYLAND_DISPLAY (and a session bus). Start this from Hyprland
+# exec-once, or import the compositor environment into systemd --user:
+#   exec-once = systemctl --user import-environment WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+#   exec-once = systemctl --user start capstan-widgets.service
+
+[Install]
+WantedBy=graphical-session.target capstan-session.target

@@ -1,0 +1,2 @@
+# Wi-Fi and Bluetooth auto turn-off: on for a fresh install (the per-radio switches are in Settings).
+enable capstan-radio-autooff.service

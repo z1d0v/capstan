@@ -1,0 +1,32 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Capstan Sage bureau: art deco khaki and sage, IBM Plex Sans, full-width home, five painted wallpapers.
+# The theme tree in theme/ is the source (player dev's round-4 package, not generated). Artwork, badge, splash art,
+# icons, palette and manifest CC0-1.0; IBM Plex Sans (unmodified upstream static TTFs) OFL-1.1 (theme/LICENSE,
+# theme/fonts/OFL.txt).
+# 0.8.0-1 (Capstan 0.8.0): first release. Standalone: no inherits and no dependency on any other theme package.
+#   Same files as player dev's 20261201-2 build (full-bleed Record shop, Music hall and Broadcast tower; splash
+#   re-rendered over the new Record shop). splash/splash-sage-bureau.png is data only: capstan-splash does
+#   not use it (the boot splash is unchanged). [wallpaper] file is the default; the options list is for the
+#   wallpaper picker (not in 0.8.0) and is ignored until then.
+# 0.8.0-2: [look] seal enabled (the 0.8.0 UI draws it on About only, never the Home or lock screen).
+#   Keys the 0.8.0 UI ignores removed from theme.toml (capstan_ui.template.DEAD_KEYS).
+#   The [wallpaper] options now feed the Settings wallpaper picker (0.8.0 add-on 2). Wallpapers, fonts, icons,
+#   seal and splash unchanged; preview.png re-rendered with the 0.8.0 Home.
+pkgname=capstan-theme-sage-bureau
+pkgver=0.8.0
+pkgrel=3
+pkgdesc="Capstan Sage bureau theme: warm khaki paper, olive-brown ink and one sage accent, with five painted art deco street scenes."
+arch=('any')
+license=('CC0-1.0' 'OFL-1.1')
+optdepends=('capstan-theme: theme engine used to apply this palette'
+            'capstan-levels: live feed for the spectrum page')
+source=('LICENSE')
+sha256sums=('1af272067bee86fc7517c292db9d40de4651642764cf3cdae84269333d52fc71')
+
+package() {
+  install -d "$pkgdir/usr/share/capstan/themes"
+  cp -r --no-preserve=ownership "$startdir/theme" "$pkgdir/usr/share/capstan/themes/sage-bureau"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$startdir/theme/fonts/OFL.txt" "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
+}

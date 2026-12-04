@@ -1,0 +1,4 @@
+# ~/.config/capstan-player/library.conf
+# One library root per line. The index is read-only on these paths.
+# Default if this file is missing: ~/Music/Library, then ~/Music.
+root=~/Music/Library

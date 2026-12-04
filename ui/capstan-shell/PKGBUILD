@@ -1,0 +1,48 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# 0.8.0-1 (0.8.0): status bar shows no format except the USB DAC incoming rate; home nowplaying and
+#          sources surfaces; Modern template sizes (capstan_ui.template).
+# 0.8.0-1: bottom swipe goes home from anywhere in the player; modern first in the theme fallbacks; the
+#          power card no longer counts the home sound tile (player dev 0.8.0).
+# 0.7.0-3 (perf/boot-tier1): capstan-shell.service After=capstan-player-ui.service (starts after the player's first
+#          frame).
+# 0.7.0-4: status-bar text (clock, format, volume, codec, USB tag, battery %) is the theme's body size
+#          (T.body), so it follows the theme's text size: gold 30 (was 24), modern 26, Tokyo Night 24.
+# Built from this source tree:  cd capstan-shell && makepkg -f
+# shellcheck disable=SC2034,SC2154  # makepkg reads the variables and provides startdir and pkgdir
+# capstan-shell 0.7.0-1: Capstan 0.7.0 release of 0.6.2-2.
+# 0.6.2-2 (integ/features-20261129): sysctl: PEQ/crossfeed verbs, 60 s screen-timeout default text (test/stream1 7f976a8, ac964d8).
+# capstan-shell 0.7.0-2: the 1 s lock-screen tick skips the Position call and the redraw while the panel is dark;
+#   inotify opens libc.so.6 by soname (find_library ran ldconfig on the main thread).
+pkgname=capstan-shell
+pkgver=0.8.0
+pkgrel=5
+pkgdesc="Capstan system shell: status bar, shade, OSD, lock screen and power menu"
+arch=(any)
+license=(MIT)
+depends=('capstan-ui>=0.8.0' capstan-widgets gtk3 gtk-layer-shell python python-gobject python-cairo)
+optdepends=(
+  'capstan-widgets: shade sound toggles and lock-screen album art'
+)
+makedepends=()
+source=()
+sha256sums=()
+
+package() {
+  local root="$startdir"
+  local site
+  site="$pkgdir$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+  install -d "$site/capstan_shell"
+  install -m644 "$root"/capstan_shell/*.py "$site/capstan_shell/"
+  install -Dm755 "$root/bin/capstan-shell" "$pkgdir/usr/bin/capstan-shell"
+  install -Dm644 "$root/systemd/user/capstan-shell.service" \
+    "$pkgdir/usr/lib/systemd/user/capstan-shell.service"
+  install -Dm644 "$root/hyprland/capstan-shell.conf" \
+    "$pkgdir/usr/share/capstan-shell/hyprland/capstan-shell.conf"
+  install -Dm644 "$root/hyprland/capstan-shell.lua" \
+    "$pkgdir/usr/share/capstan-shell/hyprland/capstan-shell.lua"
+  local lic="$root/LICENSE"
+  if [[ -f "$lic" ]]; then
+    install -Dm644 "$lic" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+}

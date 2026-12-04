@@ -1,0 +1,58 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# 0.8.0-9: the About intro is the one sentence "A lean, music-focused Linux distribution" (no Sony or Walkman marks or model
+#          names, see docs/TRADEMARKS.md); capstan_settings/pages.py and tests/test_about_intro.py only.
+# 0.8.0-4: the top-zone swipe to quick settings comes from capstan-ui 0.8.0-4 (capstan_ui.topswipe);
+#          Settings' own shadepull.py and its wiring are gone. Needs capstan-ui>=0.8.0-4.
+# 0.8.0-3 (player dev's stream-settings-accounts): Streaming page accounts with capstan-stream 0.8.0-4:
+#          "Signed in as", TIDAL device-code sign-in, Qobuz e-mail + password sign-in (only the password's MD5 hex
+#          goes to the daemon; the field is emptied first), sign-out with a confirm, per-service quality picker.
+# 0.8.0-2 (player dev's stream-settings-dsee): Streaming page (TIDAL and Qobuz status, DSEE Ultimate on
+#          44.1/48 kHz streams via capstan-stream's get_settings/set_settings, hidden on daemons without it); hub
+#          Streaming row after Sound when capstan-stream is installed; a downward drag from the top 96 px of any
+#          Settings page opens the shell's quick settings and never scrolls the page; toggle rows with a status
+#          use the USB switch band, and their "?" sits on the label line.
+# 0.8.0-1 (0.8.0): Wallpaper picker (add-on 2); the theme seal on About ([look] seal); Library stats
+#          toggle removed; Battery Care stays on Settings > Battery (removed from quick settings).
+#          Battery page state "Charged (Battery Care)" while Battery Care holds a plugged-in
+#          battery at its limit (was "Full" at about 88 %); no note under it.
+# 0.8.0-1 (sh55): Home screen page in a theme with no home screen (modern): the subtitle says so, "Opens at
+#          startup: Player" instead of a greyed switch stuck on, and a link to the theme page.
+#          opening Settings from outside (the shade's button) always lands on the main page.
+#          Player dev 0.8.0: sentence case in every theme; no home sound adjustments row or help sheet.
+# 0.7.0-3 (sh50): help sheets (title, Close) and row detail lines in sentence case on list-style themes (modern).
+# 0.7.0-2 (perf/boot-tier1): capstan-settings.service After=capstan-player-ui.service.
+# Built from this source tree:  cd capstan-settings && makepkg -f
+# shellcheck disable=SC2034,SC2154  # makepkg reads the variables and provides startdir and pkgdir
+# capstan-settings 0.7.0-1: Capstan 0.7.0 release of 0.6.2-3.
+# 0.6.2-3 (integ/features-20261129): Battery page battery drain section (tmp/ui-battery-rebased-check 99ef315, read on
+# push, deep link and resume); "auto turn-off" switch on the Wi-Fi and Bluetooth pages (capstan-deck feat/radio-autooff
+# a865edf, 0.6.0-2..3 there; omitted without capstan-radio-autooff); modern spells Bluetooth with a capital mid-sentence.
+pkgname=capstan-settings
+pkgver=0.8.0
+pkgrel=14
+pkgdesc="Capstan full-screen settings: hub, display, home, theme, battery, storage and about"
+arch=(any)
+license=(MIT)
+depends=('capstan-ui>=0.8.0-9' capstan-shell capstan-widgets gtk3 python python-gobject python-cairo)
+optdepends=('capstan-player: microSD size on the storage page and the sound row'
+            'capstan-radio-autooff: the auto turn-off switches on the Wi-Fi and Bluetooth pages'
+            'capstan-stream>=0.8.0-3: the Streaming page and its DSEE Ultimate switch (0.8.0-4: sign-in, sign-out, quality)')
+makedepends=()
+source=()
+sha256sums=()
+
+package() {
+  local root="$startdir"
+  local site
+  site="$pkgdir$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+  install -d "$site/capstan_settings"
+  install -m644 "$root"/capstan_settings/*.py "$site/capstan_settings/"
+  install -Dm755 "$root/bin/capstan-settings" "$pkgdir/usr/bin/capstan-settings"
+  install -Dm644 "$root/systemd/user/capstan-settings.service" \
+    "$pkgdir/usr/lib/systemd/user/capstan-settings.service"
+  local lic="$root/LICENSE"
+  if [[ -f "$lic" ]]; then
+    install -Dm644 "$lic" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+}

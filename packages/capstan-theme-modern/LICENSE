@@ -1,0 +1,5 @@
+capstan-theme-modern
+- Capstan artwork (icons, backgrounds, splash art, palette, theme.toml): CC0 1.0 Universal.
+- Inter fonts (fonts/Inter-*.ttf): Copyright (c) 2016 The Inter Project Authors
+  (https://github.com/rsms/inter), SIL Open Font License 1.1. See fonts/OFL.txt,
+  also installed beside the fonts. No Sony (SST) or other proprietary fonts are included.

@@ -1,0 +1,160 @@
+From 846f85c8d892c7082b0512fbbca813191ceb8b90 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:34:49 +0000
+Subject: [PATCH 51/60] ASoC: lif-md6000-rme: send the bitstream in PIO, not
+ over SDMA
+
+On 6.18.37-capstan618-25 the RME bitstream burst (~160 KB, started by the
+5 s probe delayed work at ~7.67 s) overlapped the QCA Bluetooth rampatch
+download on UART3. Both use SDMA1 (ecspi2 channels 2/3, uart3 26/27); the
+ECSPI DMA transfer timed out ("SPI transfer failed: -110", spi_sync -110)
+and the write only succeeded on the 1 s retry. -23/-24 never showed it
+because the rampatch happened to finish first.
+
+The spi-imx driver maps any transfer of at least its FIFO size (64 bytes
+on i.MX8MP) for DMA. Send each 4 KiB block as one spi_message of 32-byte
+transfers instead: never DMA, and at 20 MHz each transfer is ~13 us, so
+spi-imx runs it in polling mode (no interrupt per transfer either). The
+chip select is the driver's GPIO, held low for the whole burst as before.
+Expected burst time ~0.1-0.2 s, logged as
+"RME FW burst: <bytes> bytes in <ms> ms (PIO)".
+
+rme_fw_pio=0 (module parameter, 0644) restores one DMA transfer per block;
+if the transfer array cannot be allocated the DMA path is used. The retry
+in md6000_fw_writer() is unchanged and stays as the fallback.
+---
+ sound/soc/fsl/lif-md6000-rme.c | 71 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/fsl/lif-md6000-rme.c b/sound/soc/fsl/lif-md6000-rme.c
+index 706573e14..ea7196e31 100644
+--- a/sound/soc/fsl/lif-md6000-rme.c
++++ b/sound/soc/fsl/lif-md6000-rme.c
+@@ -17,6 +17,7 @@
+ #include <linux/of.h>
+ #include <linux/spi/spi.h>
+ #include <linux/firmware.h>
++#include <linux/ktime.h>
+ 
+ #include <sound/soc.h>
+ #include <sound/lif-md6000-rme.h>
+@@ -55,6 +56,22 @@ struct md6000_driver_data {
+ 
+ static struct md6000_driver_data *md6000_drvdata;
+ 
++/*
++ * Capstan: the bitstream burst goes out in PIO. On i.MX8MP the ECSPI uses SDMA for any transfer of at least its
++ * FIFO size (64 bytes); SDMA1 also carries the Bluetooth UART, and when the QCA rampatch download overlapped the
++ * burst at boot (6.18.37-capstan618-25) the SPI DMA timed out (-110) and the write only succeeded on the retry.
++ * Transfers shorter than the FIFO are never mapped for DMA (spi_imx_can_dma), and at 20 MHz a 32-byte transfer
++ * takes ~13 us, so spi-imx runs it in polling mode: no SDMA, no interrupt per transfer. Each 4 KiB block is one
++ * spi_message of 32-byte transfers (chip select stays asserted inside it, as with the single 4 KiB transfer).
++ * rme_fw_pio=0 restores the single DMA transfer per block. The retry in md6000_fw_writer() stays as a fallback.
++ */
++#define MD6000_PIO_CHUNK	32	/* < ECSPI FIFO (64 bytes on i.MX8MP): never DMA */
++#define MD6000_PIO_XFERS	DIV_ROUND_UP(MD6000_DEVID_LEN, MD6000_PIO_CHUNK)
++
++static bool rme_fw_pio = true;
++module_param(rme_fw_pio, bool, 0644);
++MODULE_PARM_DESC(rme_fw_pio, "send the RME bitstream in PIO (short SPI transfers, no SDMA); default on");
++
+ struct spi_command_code {
+ 	uint32_t len;
+ 	const uint8_t command[5];
+@@ -147,6 +164,39 @@ static int md6000_spi_write(struct md6000_driver_data *fw_wr,
+ 	return ret;
+ }
+ 
++/* One block of the bitstream as one message of MD6000_PIO_CHUNK-byte transfers (PIO, see rme_fw_pio). */
++static int md6000_spi_write_pio(struct md6000_driver_data *fw_wr, struct spi_transfer *xfers,
++				const uint8_t *buf, uint32_t length)
++{
++	struct spi_message m;
++	unsigned int i, n = DIV_ROUND_UP(length, MD6000_PIO_CHUNK);
++	int error;
++
++	if (!length || n > MD6000_PIO_XFERS)
++		return false;
++
++	memset(xfers, 0, n * sizeof(*xfers));
++	spi_message_init(&m);
++	for (i = 0; i < n; i++) {
++		xfers[i].tx_buf = buf + i * MD6000_PIO_CHUNK;
++		xfers[i].len = min_t(uint32_t, MD6000_PIO_CHUNK, length - i * MD6000_PIO_CHUNK);
++		xfers[i].speed_hz = fw_wr->spi->max_speed_hz;
++		spi_message_add_tail(&xfers[i], &m);
++	}
++
++	mutex_lock(&fw_wr->spi_lock);
++	error = spi_sync(fw_wr->spi, &m);
++	if (!error)
++		error = m.status;
++	mutex_unlock(&fw_wr->spi_lock);
++
++	if (error) {
++		pr_err("error : spi_sync (PIO) ...%d\n", error);
++		return false;
++	}
++	return true;
++}
++
+ static int md6000_spi_read(struct md6000_driver_data *fw_wr,
+ 		const uint8_t *command, uint32_t command_len,
+ 		uint8_t *data, uint32_t length)
+@@ -242,6 +292,9 @@ static int md6000_spi_write_fw(struct md6000_driver_data *fw_wr)
+ 	uint32_t lsiz = 0;
+ 	uint32_t wsiz = 0;
+ 	const uint8_t *wptr = NULL;
++	struct spi_transfer *xfers = NULL;
++	bool pio = READ_ONCE(rme_fw_pio);
++	ktime_t t0;
+ 
+ 	// check firmware data readed
+ 	if (!fw_wr->save_firmware_data) {
+@@ -254,11 +307,19 @@ static int md6000_spi_write_fw(struct md6000_driver_data *fw_wr)
+ 		}
+ 	}
+ 
++	if (pio) {
++		xfers = kcalloc(MD6000_PIO_XFERS, sizeof(*xfers), GFP_KERNEL);
++		if (!xfers)
++			pio = false;	/* fall back to the DMA path rather than fail */
++	}
++	t0 = ktime_get();
++
+ 	gpiod_set_value(fw_wr->gpio_cs, MD6000_CS_LOW);
+ 
+ 	ret = md6000_spi_write(fw_wr, comm->command, comm->len);
+ 	if (ret != true) {
+ 		gpiod_set_value(fw_wr->gpio_cs, MD6000_CS_HIGH);
++		kfree(xfers);
+ 		return false;
+ 	}
+ 
+@@ -271,10 +332,14 @@ static int md6000_spi_write_fw(struct md6000_driver_data *fw_wr)
+ 		else
+ 			wsiz = MD6000_DEVID_LEN;
+ 
+-		ret = md6000_spi_write(fw_wr, wptr, wsiz);
++		if (pio)
++			ret = md6000_spi_write_pio(fw_wr, xfers, wptr, wsiz);
++		else
++			ret = md6000_spi_write(fw_wr, wptr, wsiz);
+ 		if (ret != true) {
+ 			pr_err("can't write spi data : FW data\n");
+ 			gpiod_set_value(fw_wr->gpio_cs, MD6000_CS_HIGH);
++			kfree(xfers);
+ 			return false;
+ 		}
+ 		wptr += wsiz;
+@@ -285,6 +350,10 @@ static int md6000_spi_write_fw(struct md6000_driver_data *fw_wr)
+ 	}
+ 
+ 	gpiod_set_value(fw_wr->gpio_cs, MD6000_CS_HIGH);
++	kfree(xfers);
++
++	pr_info("RME FW burst: %u bytes in %lld ms (%s)\n", fw_wr->save_firmware_size,
++		ktime_ms_delta(ktime_get(), t0), pio ? "PIO" : "DMA");
+ 
+ 	return true;
+ }

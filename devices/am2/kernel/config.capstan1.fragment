@@ -1,0 +1,6 @@
+# Options for the Capstan kernel profile (KPROFILE=capstan1, 5.4.233-capstan1), applied after config.fragment.
+# These deliberately change the built-in kernel, so this profile gets its own release name and module tree.
+# uname -r is exactly 5.4.233-capstan1: no automatic -g<hash> / + suffix from setlocalversion.
+LOCALVERSION_AUTO n
+# USB audio as modules (snd-usb-audio, snd-usbmidi-lib), so later driver updates ship as a package, not a flash.
+SND_USB_AUDIO m

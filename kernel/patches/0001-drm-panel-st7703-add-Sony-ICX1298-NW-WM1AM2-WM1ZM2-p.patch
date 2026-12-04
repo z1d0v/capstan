@@ -1,0 +1,212 @@
+From 1ab7235a8636b2c355ed0a566e7b2ded3243c02a Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 09:09:26 +0000
+Subject: [PATCH 01/60] drm/panel: st7703: add Sony ICX1298 (NW-WM1AM2/WM1ZM2)
+ panel
+
+Port the two init tables (selected by the ST7703 ID register), the
+81 MHz 720x1280 mode and the DSI flags from Sony's GPL 5.4 driver
+(release 1.09.00) as a new st7703_panel_desc, compatible
+"sony,icx1298-panel". Sony sends every command as a generic write.
+
+Signed-off-by: z1d0v <142060150+z1d0v@users.noreply.github.com>
+---
+ .../display/panel/rocktech,jh057n00900.yaml   |   2 +
+ drivers/gpu/drm/panel/panel-sitronix-st7703.c | 164 ++++++++++++++++++
+ 2 files changed, 166 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/display/panel/rocktech,jh057n00900.yaml b/Documentation/devicetree/bindings/display/panel/rocktech,jh057n00900.yaml
+index 4ae152cc5..6cef225c4 100644
+--- a/Documentation/devicetree/bindings/display/panel/rocktech,jh057n00900.yaml
++++ b/Documentation/devicetree/bindings/display/panel/rocktech,jh057n00900.yaml
+@@ -32,6 +32,8 @@ properties:
+       - rocktech,jh057n00900
+       # Xingbangda XBD599 5.99" 720x1440 TFT LCD panel
+       - xingbangda,xbd599
++      # Sony NW-WM1AM2/WM1ZM2 (ICX1298/ICX1299) 5.0" 720x1280 ST7703 panel
++      - sony,icx1298-panel
+ 
+   port: true
+   reg:
+diff --git a/drivers/gpu/drm/panel/panel-sitronix-st7703.c b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
+index 6c348fe28..694835c58 100644
+--- a/drivers/gpu/drm/panel/panel-sitronix-st7703.c
++++ b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
+@@ -673,6 +673,169 @@ static const struct st7703_panel_desc gameforcechi_desc = {
+ 	.init_sequence = gameforcechi_init_sequence,
+ };
+ 
++/*
++ * Sony NW-WM1AM2 / NW-WM1ZM2 (ICX1298/ICX1299) 720x1280 panel. Two panel
++ * sources exist; the ST7703 ID register (0x04) selects the init table. Both
++ * tables, the timings and the power/reset order are taken from Sony's GPL
++ * 5.4 driver (vendor/sony/drivers/drivers/gpu/drm/panel/panel-sitronix-st7703.c,
++ * release 1.09.00). Sony sends every command as a DSI generic write.
++ */
++#define ICX1298_PANEL_ID_38	0x38
++#define ICX1298_PANEL_ID_01	0x01
++
++static void icx1298_id38_init(struct mipi_dsi_multi_context *dsi_ctx)
++{
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETMIPI,
++					 0x33, 0x81, 0x05, 0xF9, 0x10, 0x10, 0x20, 0x00, 0x00, 0x00,
++					 0x00, 0x00, 0x00, 0x00, 0x44, 0x25, 0x00, 0x91, 0x0A, 0x00,
++					 0x00, 0x02, 0x4F, 0x11, 0x00, 0x00, 0x37);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER_EXT, 0x75);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_UNKNOWN_BF, 0x02, 0x11, 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETRGBIF,
++					 0x07, 0x0B, 0x1E, 0x1E, 0x03, 0xFF, 0x00, 0x00, 0x00, 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETSCR,
++					 0x73, 0x73, 0x50, 0x50, 0x00, 0x00, 0x08, 0x70, 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETVDC, 0x46);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETPANEL, 0x07);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETCYC, 0x80);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETDISP, 0xC8, 0x12, 0x30);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETEQ,
++					 0x07, 0x07, 0x0B, 0x0B, 0x03, 0x0B, 0x00, 0x00, 0x00, 0x00,
++					 0xFF, 0x80, 0xC0, 0x10);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER,
++					 0x82, 0x80, 0x35, 0x35, 0x99, 0xF1, 0x7F, 0x7F, 0x3F, 0x3F,
++					 0x3F, 0x3F);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETECO,
++					 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x20);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETIO, 0x10, 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETBGP, 0x0B, 0x0B);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETVCOM, 0x68, 0x68);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETGIP1,
++					 0xC2, 0x10, 0x04, 0x05, 0x00, 0x05, 0xA0, 0x12, 0x31, 0x23,
++					 0x1F, 0x80, 0x05, 0xE2, 0x17, 0x08, 0x0C, 0x00, 0x0C, 0x00,
++					 0x00, 0x00, 0x0C, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x88, 0x64,
++					 0x64, 0x20, 0x88, 0x88, 0x88, 0x88, 0x88, 0x02, 0x88, 0x88,
++					 0x75, 0x75, 0x31, 0x88, 0x88, 0x88, 0x88, 0x88, 0x13, 0x88,
++					 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++					 0x00, 0x00, 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETGIP2,
++					 0x00, 0x1A, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++					 0x00, 0x00, 0x88, 0x13, 0x13, 0x57, 0x88, 0x88, 0x88, 0x88,
++					 0x88, 0x75, 0x88, 0x88, 0x02, 0x02, 0x46, 0x88, 0x88, 0x88,
++					 0x88, 0x88, 0x64, 0x88, 0x23, 0x08, 0x00, 0x00, 0x04, 0x00,
++					 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++					 0x00, 0x00, 0x00, 0x00, 0x10, 0x05, 0xB0, 0x00, 0x00, 0x00,
++					 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETGAMMA,
++					 0x0F, 0x1D, 0x24, 0x33, 0x34, 0x3F, 0x4C, 0x48, 0x08, 0x11,
++					 0x12, 0x15, 0x12, 0x13, 0x14, 0x13, 0x1A, 0x00, 0x09, 0x09,
++					 0x25, 0x24, 0x2F, 0x3B, 0x31, 0x06, 0x08, 0x09, 0x0D, 0x10,
++					 0x0D, 0x10, 0x0F, 0x0C);
++}
++
++static void icx1298_id01_init(struct mipi_dsi_multi_context *dsi_ctx)
++{
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETMIPI,
++					 0x33, 0x81, 0x05, 0xF9, 0x0E, 0x06, 0x20, 0x00, 0x00, 0x00,
++					 0x00, 0x00, 0x00, 0x00, 0x44, 0x25, 0x00, 0x91, 0x0A, 0x00,
++					 0x00, 0x01, 0x4F, 0x11, 0x00, 0x00, 0x37);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER_EXT, 0x76);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_UNKNOWN_BF, 0x02, 0x11, 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETRGBIF,
++					 0x10, 0x10, 0x28, 0x28, 0x03, 0xFF, 0x00, 0x00, 0x00, 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETSCR,
++					 0x73, 0x73, 0x50, 0x50, 0x00, 0x00, 0x12, 0x70, 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETVDC, 0x4E);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETPANEL, 0x07);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETCYC, 0x80);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETDISP, 0xC8, 0x12, 0xF0);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETEQ,
++					 0x03, 0x03, 0x03, 0x03, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
++					 0xFF, 0x80, 0xC0, 0x10);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETPOWER,
++					 0x83, 0x00, 0x32, 0x32, 0x99, 0xF1, 0xAF, 0xAF, 0x8C, 0x8C,
++					 0x37, 0x37);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETECO,
++					 0x82, 0x00, 0xBF, 0xFF, 0x00, 0xE0);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETIO, 0x10);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETBGP, 0x13, 0x13);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETVCOM, 0x77, 0x77);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETGIP1,
++					 0xC8, 0x10, 0x06, 0x05, 0x01, 0x80, 0x5C, 0x12, 0x31, 0x23,
++					 0x4F, 0x82, 0x80, 0x5C, 0x47, 0x08, 0x00, 0x20, 0x02, 0x00,
++					 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00, 0x00, 0xF5, 0x88,
++					 0x87, 0x75, 0x53, 0x31, 0x11, 0x88, 0x88, 0x88, 0x88, 0xF4,
++					 0x88, 0x86, 0x64, 0x42, 0x20, 0x00, 0x88, 0x88, 0x88, 0x88,
++					 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++					 0x00 ,0x00, 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETGIP2,
++					 0x00, 0x1A, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++					 0x00, 0x00, 0x80, 0xF8, 0x80, 0x02, 0x24, 0x46, 0x64, 0x88,
++					 0x88, 0x88, 0x88, 0x81, 0xF8, 0x81, 0x13, 0x35, 0x57, 0x75,
++					 0x88, 0x88, 0x88, 0x88, 0x23, 0x00, 0x00, 0x00, 0xC6, 0x00,
++					 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++					 0x00, 0x00, 0x00, 0x00, 0x40, 0x80, 0x5C, 0x00, 0x00, 0x00,
++					 0x00);
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETGAMMA,
++					 0x00, 0x1A, 0x1F, 0x2D, 0x32, 0x3F, 0x4F, 0x41, 0x07, 0x0C,
++					 0x0C, 0x11, 0x12, 0x10, 0x13, 0x11, 0x19, 0x00, 0x1A, 0x1F,
++					 0x2D, 0x32, 0x3F, 0x4F, 0x41, 0x07, 0x0C, 0x0C, 0x11, 0x12,
++					 0x10, 0x13, 0x11, 0x19);
++}
++
++static void icx1298_init_sequence(struct mipi_dsi_multi_context *dsi_ctx)
++{
++	struct mipi_dsi_device *dsi = dsi_ctx->dsi;
++	u8 id[3] = { 0 };
++	ssize_t ret;
++
++	mipi_dsi_generic_write_seq_multi(dsi_ctx, ST7703_CMD_SETEXTC, 0xF1, 0x12, 0x83);
++	mipi_dsi_usleep_range(dsi_ctx, 10000, 11000);
++	if (dsi_ctx->accum_err)
++		return;
++
++	ret = mipi_dsi_set_maximum_return_packet_size(dsi, sizeof(id));
++	if (!ret)
++		ret = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_DISPLAY_ID, id, sizeof(id));
++	if (ret < 0)
++		dev_warn(&dsi->dev, "icx1298: panel id read failed (%zd), using the 0x38 table\n", ret);
++	else
++		dev_info(&dsi->dev, "icx1298: panel id %02x %02x %02x\n", id[0], id[1], id[2]);
++
++	if (ret >= 0 && id[0] == ICX1298_PANEL_ID_01)
++		icx1298_id01_init(dsi_ctx);
++	else
++		icx1298_id38_init(dsi_ctx);	/* Sony's fallback for unknown ids too */
++
++	mipi_dsi_dcs_set_tear_on_multi(dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
++}
++
++/* Sony: 81 MHz, 720x1280, hfp 30 / hsync 255 / hbp 30, vfp 11 / vsync 3 / vbp 7 (60.15 Hz). */
++static const struct drm_display_mode icx1298_mode = {
++	.hdisplay    = 720,
++	.hsync_start = 720 + 30,
++	.hsync_end   = 720 + 30 + 255,
++	.htotal	     = 720 + 30 + 255 + 30,
++	.vdisplay    = 1280,
++	.vsync_start = 1280 + 11,
++	.vsync_end   = 1280 + 11 + 3,
++	.vtotal	     = 1280 + 11 + 3 + 7,
++	.clock	     = 81000,
++	.flags	     = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
++	.width_mm    = 65,
++	.height_mm   = 117,
++};
++
++static const struct st7703_panel_desc icx1298_desc = {
++	.mode = &icx1298_mode,
++	.lanes = 4,
++	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_HSE |
++		      MIPI_DSI_MODE_VIDEO_SYNC_PULSE | MIPI_DSI_CLOCK_NON_CONTINUOUS |
++		      MIPI_DSI_MODE_NO_EOT_PACKET | MIPI_DSI_MODE_LPM,
++	.format = MIPI_DSI_FMT_RGB888,
++	.init_sequence = icx1298_init_sequence,
++};
++
+ static int st7703_enable(struct drm_panel *panel)
+ {
+ 	struct st7703 *ctx = panel_to_st7703(panel);
+@@ -920,6 +1083,7 @@ static const struct of_device_id st7703_of_match[] = {
+ 	{ .compatible = "powkiddy,rgb10max3-panel", .data = &rgb10max3_panel_desc },
+ 	{ .compatible = "powkiddy,rgb30-panel", .data = &rgb30panel_desc },
+ 	{ .compatible = "rocktech,jh057n00900", .data = &jh057n00900_panel_desc },
++	{ .compatible = "sony,icx1298-panel", .data = &icx1298_desc },
+ 	{ .compatible = "xingbangda,xbd599", .data = &xbd599_desc },
+ 	{ /* sentinel */ }
+ };

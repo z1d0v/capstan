@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+# Started and stopped by `capstan-sys bluetooth on|off`; never enabled on its own (no [Install]).
+[Unit]
+Description=Capstan Bluetooth UART bring-up (QCA9377 on ttymxc2, H4 relay)
+ConditionPathExists=/dev/ttymxc2
+Before=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/lib/capstan-radio/capstan-bt-uart
+Restart=no

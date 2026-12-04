@@ -1,0 +1,32 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Capstan Washi: washi paper, sumi ink, crimson seal, Zen Kaku Gothic New + Shippori Mincho, full-width home, five
+# painted wallpapers. The theme tree in theme/ is the source (player dev's round-4 package, not generated). Artwork,
+# seal, splash art, icons, palette and manifest CC0-1.0; Zen Kaku Gothic New and Shippori Mincho (unmodified upstream
+# TTFs from google/fonts, full character sets: ~30 MB installed) OFL-1.1 (theme/LICENSE, theme/fonts/OFL-*.txt).
+# 0.8.0-1 (Capstan 0.8.0): first release. Standalone: no inherits and no dependency on any other theme package.
+#   Same files as player dev's 20261201-1 build. splash/splash-washi.png is data only: capstan-splash does not use
+#   it (the boot splash is unchanged). [wallpaper] file is the default; the options list is for the wallpaper
+#   picker (not in 0.8.0) and is ignored until then.
+# 0.8.0-2: [look] seal enabled (the 0.8.0 UI draws it on About only, never the Home or lock screen).
+#   Keys the 0.8.0 UI ignores removed from theme.toml (capstan_ui.template.DEAD_KEYS).
+#   The [wallpaper] options now feed the Settings wallpaper picker (0.8.0 add-on 2). Wallpapers, fonts, icons,
+#   seal and splash unchanged; preview.png re-rendered with the 0.8.0 Home.
+pkgname=capstan-theme-washi
+pkgver=0.8.0
+pkgrel=3
+pkgdesc="Capstan Washi theme: washi paper, sumi ink and one crimson seal, with five painted ink landscapes."
+arch=('any')
+license=('CC0-1.0' 'OFL-1.1')
+optdepends=('capstan-theme: theme engine used to apply this palette'
+            'capstan-levels: live feed for the spectrum page')
+source=('LICENSE')
+sha256sums=('1610a638d5b96e6f5a0cf0bb3727cf2074b2a36d33df452455253105c820821c')
+
+package() {
+  install -d "$pkgdir/usr/share/capstan/themes"
+  cp -r --no-preserve=ownership "$startdir/theme" "$pkgdir/usr/share/capstan/themes/washi"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$startdir/theme/fonts/OFL-ZenKakuGothicNew.txt" "$pkgdir/usr/share/licenses/$pkgname/OFL-ZenKakuGothicNew.txt"
+  install -Dm644 "$startdir/theme/fonts/OFL-ShipporiMincho.txt" "$pkgdir/usr/share/licenses/$pkgname/OFL-ShipporiMincho.txt"
+}

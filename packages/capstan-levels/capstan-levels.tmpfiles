@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# capstan-levels: the capability file the player reads to show the spectrum page.
+d /run/capstan 0755 root root -
+f+ /run/capstan/capabilities.json 0644 root root - {"spectrum": true}

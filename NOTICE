@@ -1,0 +1,73 @@
+Capstan — Drive your own device.
+A lean Arch Linux ARM distro for the Sony NW-WM1AM2 and NW-WM1ZM2.
+Copyright (c) 2026 z1d0v. Not affiliated with, endorsed by, or sponsored by Sony Group Corporation or Omarchy.
+
+## Licensing Overview
+
+Capstan is a collection of components under compatible open-source licences. Each package directory has its own
+LICENSE file:
+
+- Capstan's own code (scripts, programs, PKGBUILDs, patches, CI, tools, UI): MIT (see root LICENSE).
+- Capstan's original theme artwork (emblems, icons, palettes, splash screens, wallpapers): CC0-1.0
+  (LICENSES/CC0-1.0.txt).
+- Third-party software built by packages here keeps its own upstream licence (listed below). Only Capstan's
+  patches and packaging live in this repository; upstream licences apply to those patches as well.
+
+## Third-Party Components
+
+Unless stated, upstream sources are fetched at build time and not stored in this repository.
+
+Fetched and built (Capstan carries only patches or packaging):
+- Linux 6.18.37 kernel, NXP linux-imx (tag lf-6.18.37-2.1.0, https://github.com/nxp-imx/linux-imx): GPL-2.0.
+  Built with Capstan's patch series and device trees under kernel/.
+- Legacy Linux 5.4.233 kernel, Sony GPL release 20240528_1.09.00 (https://oss.sony.net/Products/Linux/Audio/):
+  GPL-2.0. Built unmodified apart from config.fragment; devices/am2/kernel/kernel.env pins the source.
+- Android clang r383902b (Apache-2.0 with LLVM exception), used to build the legacy 5.4 kernel.
+- systemd 259.5 (LGPL-2.1-or-later) with Arch Linux ARM's packaging (0BSD): packages/capstan-systemd.
+- sway & wlroots (MIT), Arch Linux packaging (0BSD): packages/capstan-sway, packages/capstan-wlroots.
+- aquamarine 0.16.0 (BSD-3-Clause), Arch Linux packaging (0BSD), one Capstan patch: packages/capstan-aquamarine.
+- MPD 0.24.19 (GPL-2.0-or-later and others), Arch Linux packaging (0BSD), Capstan patches: packages/capstan-mpd.
+  fmt 12.0.0 (MIT) is linked statically.
+- bluez-alsa (MIT): packages/capstan-bluealsa.
+- wireless-regdb (ISC): packages/capstan-regdb.
+- wvkbd 0.21 (GPL-3.0-or-later): packages/capstan-wvkbd.
+- BusyBox 1.37.0, Debian busybox-static (GPL-2.0), placed in the initramfs.
+- i.MX SDMA firmware sdma-imx7d.bin from linux-firmware (NXP licence, redistributable), in the initramfs.
+- AOSP mkbootimg, tag android-11.0.0_r1 (Apache-2.0), used to assemble boot.img.
+- Arch Linux ARM (various licences): the root filesystem base.
+
+Bundled open-source fonts (SIL Open Font License 1.1):
+- Inter (SIL OFL 1.1, Copyright 2020 The Inter Project Authors): packages/capstan-theme-modern/theme/fonts/.
+- IBM Plex Sans (SIL OFL 1.1, Copyright © 2017 IBM Corp., Reserved Font Name "Plex"): Regular, Medium, and Light,
+  in themes/fonts/ibm-plex-sans/ and shipped by Midnight Gold, Tokyo Night, and Sage Bureau.
+- Josefin Sans v2.000 (SIL OFL 1.1, Copyright 2010 The Josefin Sans Project Authors, Reserved Font Name
+  "Josefin Sans"): Light, Regular, and SemiBold, in packages/capstan-theme-atlas-liner/theme/fonts/.
+- Zen Kaku Gothic New (SIL OFL 1.1, Copyright 2022 The Zen Kaku Gothic Project Authors) and Shippori Mincho
+  (SIL OFL 1.1, Copyright 2021 The Shippori Mincho Project Authors): in packages/capstan-theme-washi/theme/fonts/.
+
+Palettes and design references:
+- Omarchy (https://github.com/basecamp/omarchy, MIT, Copyright (c) David Heinemeier Hansson):
+  the tokyo-night palette (tag v4.5.0) and the theme directory conventions.
+- Tokyo Night by enkia and contributors (MIT).
+
+Effect tables:
+- The DC Phase Linearizer and 10-band EQ coefficient tables in packages/capstan-effects-am2/
+  (dcpl_tables.h, sony_eq_tables.h) were derived from the NW-WM1AM2 firmware for interoperability, so that Capstan
+  reproduces the hardware's sound effects on the same device. No Sony code or library is included.
+
+In this repository but not Capstan's:
+- Linux DRM UAPI headers (packages/capstan-splash/drm*.h): MIT, see their headers.
+- Math functions in packages/capstan-effects-am2/dsee/libm/ (used by the DSEE wrapper plugin): from AOSP bionic
+  android-11.0.0_r1: FreeBSD msun (Sun Microsystems permissive notice, kept in each file), Arm Optimized
+  Routines (MIT, Arm Limited), and bionic's freebsd-compat.h (Apache-2.0, dsee/libm/LICENSE.Apache-2.0). Each
+  file keeps its upstream licence header; dsee/libm/README.md lists their origins.
+
+Not in this repository and never redistributed:
+- Sony's proprietary files (the MD6000 FPGA bitstream, DAC tables, touchscreen/Wi-Fi/BT firmware, DSEE Ultimate
+  library and model, and Vinyl coefficient table). Each owner extracts them from their own device; see
+  docs/VENDOR-FILES.md.
+
+Trademarks:
+- Sony, Walkman, NW-WM1AM2, NW-WM1ZM2, S-Master HX, DSEE Ultimate, Vinyl Processor, DC Phase Linearizer, and LDAC
+  are trademarks of Sony Group Corporation. Hi-Res Audio is a trademark of the Japan Audio Society. TIDAL and
+  Qobuz are trademarks of their respective owners. See docs/TRADEMARKS.md.

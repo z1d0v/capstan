@@ -1,0 +1,14 @@
+Atlas liner (Capstan theme)
+
+Wallpapers, splash art, icons, palette and manifest: CC0 1.0 Universal
+https://creativecommons.org/publicdomain/zero/1.0/
+
+backgrounds/cassette-deck-portrait-720x1280.png (new in 0.8.0-3): made for Capstan (image-generator frame repainted
+in code, light matched to the 0.8.0-2 painting); CC0 1.0 like the other wallpapers. The small model line on the
+player is set in Barlow Semi Condensed (SIL OFL 1.1; rendered into the pixels, no font file shipped). Reference
+photos were only measured; no third-party pixels are included.
+
+fonts/JosefinSans-{Light,Regular,SemiBold}.ttf: Josefin Sans v2.000, Copyright 2010 The Josefin Sans
+Project Authors, SIL Open Font License 1.1 with Reserved Font Name "Josefin Sans" (full text in fonts/OFL.txt).
+Shipped unmodified, byte-for-byte the upstream static files
+(github.com/ThomasJockin/JosefinSansFont-master, fonts/ttf/).

@@ -1,0 +1,1227 @@
+From f46ce7c7ec3bfe7b39f96de73e8e087278392677 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 09:09:26 +0000
+Subject: [PATCH 02/60] arm64: dts: imx8mp: add Sony NW-WM1AM2 (ICX1298)
+ phase-1 board
+
+Ported from Sony's GPL 5.4 imx8mp-dmp1/-icx1298-5 board files to
+mainline bindings: PMIC, eMMC/SD, USB device mode, LCDIF+DSIM+ST7703,
+PWM backlight, cyttsp5 touch, gpio-keys + hold switch, QCA9377 Wi-Fi
+(SDIO) and BT (UART3), wdog1. Sony-only blocks (codec, DSD FPGA,
+charger, fuel gauge, Type-C, SNVS/Trusty) are disabled.
+
+Signed-off-by: z1d0v <142060150+z1d0v@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/freescale/Makefile        |   1 +
+ .../dts/freescale/imx8mp-icx1298-pinctrl.dtsi | 538 +++++++++++++++
+ .../boot/dts/freescale/imx8mp-icx1298.dts     | 644 ++++++++++++++++++
+ 3 files changed, 1183 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/freescale/imx8mp-icx1298-pinctrl.dtsi
+ create mode 100644 arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+
+diff --git a/arch/arm64/boot/dts/freescale/Makefile b/arch/arm64/boot/dts/freescale/Makefile
+index 1eba413cb..cb423f5ad 100644
+--- a/arch/arm64/boot/dts/freescale/Makefile
++++ b/arch/arm64/boot/dts/freescale/Makefile
+@@ -275,6 +275,7 @@ dtb-$(CONFIG_ARCH_MXC) += imx8mp-dhcom-pdk2.dtb
+ dtb-$(CONFIG_ARCH_MXC) += imx8mp-dhcom-pdk3.dtb
+ dtb-$(CONFIG_ARCH_MXC) += imx8mp-dhcom-picoitx.dtb
+ dtb-$(CONFIG_ARCH_MXC) += imx8mp-edm-g-wb.dtb
++dtb-$(CONFIG_ARCH_MXC) += imx8mp-icx1298.dtb
+ dtb-$(CONFIG_ARCH_MXC) += imx8mp-evk.dtb imx8mp-evk-rm67191.dtb imx8mp-evk-it6263-lvds-dual-channel.dtb \
+ 			  imx8mp-evk-rpmsg.dtb imx8mp-evk-ecspi-slave.dtb \
+ 			  imx8mp-evk-jdi-wuxga-lvds-panel.dtb imx8mp-evk-flexcan2.dtb \
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298-pinctrl.dtsi b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-pinctrl.dtsi
+new file mode 100644
+index 000000000..3cf72c225
+--- /dev/null
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-pinctrl.dtsi
+@@ -0,0 +1,538 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Sony NW-WM1AM2 (ICX1298) pin multiplexing, copied verbatim from Sony's GPL
++ * 5.4 board file arch/arm64/boot/dts/sony/imx8mp-dmp1.dts (release 1.09.00,
++ * Copyright 2020 Sony Home Entertainment & Sound Products Inc., 2021 Sony
++ * Corporation), lines 1762-2289. Only groups that a node references are
++ * applied; the rest (EVK leftovers: eqos, fec, flexcan, pcie, csi) are inert.
++ */
++
++&iomuxc {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_refclk>;
++
++	pinctrl_refclk: refclk {
++		fsl,pins = <
++			MX8MP_IOMUXC_GPIO1_IO00__ANAMIX_REF_CLK_32K	0x00
++		>;
++	};
++
++	pinctrl_pwm1: pwm1grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_GPIO1_IO01__PWM1_OUT	0x01
++		>;
++	};
++
++	pinctrl_pwm2: pwm2grp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_GPIO1_IO11__PWM2_OUT	0x116 */
++		>;
++	};
++
++	pinctrl_pwm4: pwm4grp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_SAI5_RXFS__PWM4_OUT	0x116 */
++		>;
++	};
++
++	pinctrl_ecspi2: ecspi2grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_ECSPI2_SCLK__ECSPI2_SCLK		0x82
++			MX8MP_IOMUXC_ECSPI2_MOSI__ECSPI2_MOSI		0x82
++			MX8MP_IOMUXC_ECSPI2_MISO__ECSPI2_MISO		0x82
++		>;
++	};
++
++	pinctrl_ecspi2_cs: ecspi2cs {
++		fsl,pins = <
++			MX8MP_IOMUXC_ECSPI2_SS0__GPIO5_IO13		0x40000
++		>;
++	};
++
++	pinctrl_eqos: eqosgrp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_ENET_MDC__ENET_QOS_MDC	0x3 */
++		/*	MX8MP_IOMUXC_ENET_MDIO__ENET_QOS_MDIO	0x3 */
++		/*	MX8MP_IOMUXC_ENET_RD0__ENET_QOS_RGMII_RD0	0x91 */
++		/*	MX8MP_IOMUXC_ENET_RD1__ENET_QOS_RGMII_RD1	0x91 */
++		/*	MX8MP_IOMUXC_ENET_RD2__ENET_QOS_RGMII_RD2	0x91 */
++		/*	MX8MP_IOMUXC_ENET_RD3__ENET_QOS_RGMII_RD3	0x91 */
++		/*	MX8MP_IOMUXC_ENET_RXC__CCM_ENET_QOS_CLOCK_GENERATE_RX_CLK	0x91 */
++		/*	MX8MP_IOMUXC_ENET_RX_CTL__ENET_QOS_RGMII_RX_CTL	0x91 */
++		/*	MX8MP_IOMUXC_ENET_TD0__ENET_QOS_RGMII_TD0		0x1f */
++		/*	MX8MP_IOMUXC_ENET_TD1__ENET_QOS_RGMII_TD1		0x1f */
++		/*	MX8MP_IOMUXC_ENET_TD2__ENET_QOS_RGMII_TD2		0x1f */
++		/*	MX8MP_IOMUXC_ENET_TD3__ENET_QOS_RGMII_TD3		0x1f */
++		/*	MX8MP_IOMUXC_ENET_TX_CTL__ENET_QOS_RGMII_TX_CTL	0x1f */
++		/*	MX8MP_IOMUXC_ENET_TXC__CCM_ENET_QOS_CLOCK_GENERATE_TX_CLK	0x1f */
++		/*	MX8MP_IOMUXC_SAI2_RXC__GPIO4_IO22		0x19 */
++		>;
++	};
++
++	pinctrl_fec: fecgrp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_SAI1_RXD2__ENET1_MDC		0x3 */
++		/*	MX8MP_IOMUXC_SAI1_RXD3__ENET1_MDIO		0x3 */
++		/*	MX8MP_IOMUXC_SAI1_RXD4__ENET1_RGMII_RD0		0x91 */
++		/*	MX8MP_IOMUXC_SAI1_RXD5__ENET1_RGMII_RD1		0x91 */
++		/*	MX8MP_IOMUXC_SAI1_RXD6__ENET1_RGMII_RD2		0x91 */
++		/*	MX8MP_IOMUXC_SAI1_RXD7__ENET1_RGMII_RD3		0x91 */
++		/*	MX8MP_IOMUXC_SAI1_TXC__ENET1_RGMII_RXC		0x91 */
++		/*	MX8MP_IOMUXC_SAI1_TXFS__ENET1_RGMII_RX_CTL	0x91 */
++		/*	MX8MP_IOMUXC_SAI1_TXD0__ENET1_RGMII_TD0		0x1f */
++		/*	MX8MP_IOMUXC_SAI1_TXD1__ENET1_RGMII_TD1		0x1f */
++		/*	MX8MP_IOMUXC_SAI1_TXD2__ENET1_RGMII_TD2		0x1f */
++		/*	MX8MP_IOMUXC_SAI1_TXD3__ENET1_RGMII_TD3		0x1f */
++		/*	MX8MP_IOMUXC_SAI1_TXD4__ENET1_RGMII_TX_CTL	0x1f */
++		/*	MX8MP_IOMUXC_SAI1_TXD5__ENET1_RGMII_TXC		0x1f */
++			MX8MP_IOMUXC_SAI1_RXD0__GPIO4_IO02		0x19
++		>;
++	};
++
++	pinctrl_flexcan1: flexcan1grp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_SPDIF_RX__CAN1_RX          0x154 */
++		/*	MX8MP_IOMUXC_SPDIF_TX__CAN1_TX          0x154 */
++		>;
++	};
++
++	pinctrl_flexcan2: flexcan2grp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_SAI5_MCLK__CAN2_RX		0x154 */
++			MX8MP_IOMUXC_SAI5_RXD3__CAN2_TX		0x154
++		>;
++	};
++
++	pinctrl_flexcan1_reg: flexcan1reggrp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_SPDIF_EXT_CLK__GPIO5_IO05	0x154 */	/* CAN1_STBY */
++		>;
++	};
++
++	pinctrl_flexcan2_reg: flexcan2reggrp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_SAI2_MCLK__GPIO4_IO27	0x154 */	/* CAN2_STBY */
++		>;
++	};
++
++	pinctrl_flexspi0: flexspi0grp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_NAND_ALE__FLEXSPI_A_SCLK		0x1c2 */
++		/*	MX8MP_IOMUXC_NAND_CE0_B__FLEXSPI_A_SS0_B	0x82 */
++		/*	MX8MP_IOMUXC_NAND_DATA00__FLEXSPI_A_DATA00	0x82 */
++		/*	MX8MP_IOMUXC_NAND_DATA01__FLEXSPI_A_DATA01	0x82 */
++		/*	MX8MP_IOMUXC_NAND_DATA02__FLEXSPI_A_DATA02	0x82 */
++		/*	MX8MP_IOMUXC_NAND_DATA03__FLEXSPI_A_DATA03	0x82 */
++		>;
++	};
++
++	pinctrl_gpio_key: gpiokeygrp {
++		fsl,pins = <
++			MX8MP_IOMUXC_ENET_RX_CTL__GPIO1_IO24	0x80
++			MX8MP_IOMUXC_ENET_TXC__GPIO1_IO23	0x80
++			MX8MP_IOMUXC_ENET_RXC__GPIO1_IO25	0x80
++			MX8MP_IOMUXC_ENET_TX_CTL__GPIO1_IO22	0x80
++			MX8MP_IOMUXC_ENET_TD0__GPIO1_IO21	0x80
++		>;
++	};
++
++	pinctrl_gpio_led: gpioledgrp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_NAND_READY_B__GPIO3_IO16	0x19 */
++		>;
++	};
++
++	pinctrl_hold: holdgrp {
++		fsl,pins = <
++			MX8MP_IOMUXC_ENET_TD1__GPIO1_IO20	0x80
++		>;
++	};
++
++	pinctrl_i2c1: i2c1grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_I2C1_SCL__I2C1_SCL		0x40000083
++			MX8MP_IOMUXC_I2C1_SDA__I2C1_SDA		0x40000083
++		>;
++	};
++
++	pinctrl_i2c2: i2c2grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_I2C2_SCL__I2C2_SCL			0x40000083
++			MX8MP_IOMUXC_I2C2_SDA__I2C2_SDA			0x40000083
++		>;
++	};
++
++	pinctrl_i2c3: i2c3grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_I2C3_SCL__I2C3_SCL			0x40000083
++			MX8MP_IOMUXC_I2C3_SDA__I2C3_SDA			0x40000083
++		>;
++	};
++
++	pinctrl_i2c4: i2c4grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_I2C4_SCL__I2C4_SCL			0x40000083
++			MX8MP_IOMUXC_I2C4_SDA__I2C4_SDA			0x40000083
++		>;
++	};
++
++	pinctrl_acc: accgrp {
++		fsl,pins = <
++			MX8MP_IOMUXC_HDMI_CEC__GPIO3_IO28		0x146
++			MX8MP_IOMUXC_HDMI_HPD__GPIO3_IO29		0x146
++		>;
++	};
++
++	pinctrl_mipi_dsi_en: mipi_dsi_en {
++		fsl,pins = <
++			MX8MP_IOMUXC_GPIO1_IO08__GPIO1_IO08	0x00
++		>;
++	};
++
++	pinctrl_pcie: pciegrp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_I2C4_SCL__PCIE_CLKREQ_B		0x61 */ /* open drain, pull up */
++		/*	MX8MP_IOMUXC_SD1_DATA4__GPIO2_IO06		0x41 */
++		/*	MX8MP_IOMUXC_SD1_DATA5__GPIO2_IO07		0x41 */
++		>;
++	};
++
++	pinctrl_pmic: pmicirq {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_GPIO1_IO03__GPIO1_IO03	0x41 */
++		>;
++	};
++
++	pinctrl_typec: typec1grp {
++		fsl,pins = <
++			/* USBC_XINT */
++			MX8MP_IOMUXC_GPIO1_IO15__GPIO1_IO15	0x1c0 /* (in), pu, hys */
++		>;
++	};
++
++	pinctrl_typec_mux: typec1muxgrp {
++		fsl,pins = <
++			/* USBC_BUS_SEL_XEN */
++			MX8MP_IOMUXC_GPIO1_IO12__GPIO1_IO12	0x000 /* (out), most weak. */
++			/* USBC_BUS_SEL_ACXAB  */
++			MX8MP_IOMUXC_GPIO1_IO13__GPIO1_IO13	0x000 /* (out), most weak. */
++		>;
++	};
++
++	pinctrl_typec_cc_protector0: typec1cc_protector0grp {
++		fsl,pins = <
++			/* USBC_CCP_XINT */
++			MX8MP_IOMUXC_GPIO1_IO14__GPIO1_IO14	0x1c0 /* (in), pu, hys */
++		>;
++	};
++
++	pinctrl_pdm: pdmgrp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SAI1_RXC__AUDIOMIX_PDM_CLK  0xd6
++			MX8MP_IOMUXC_SAI1_RXD0__AUDIOMIX_PDM_BIT_STREAM00 	0xd6
++		>;
++	};
++
++	pinctrl_sai2: sai2grp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_SAI2_TXC__AUDIOMIX_SAI2_TX_BCLK	0xd6 */
++		/*	MX8MP_IOMUXC_SAI2_TXFS__AUDIOMIX_SAI2_TX_SYNC	0xd6 */
++		/*	MX8MP_IOMUXC_SAI2_TXD0__AUDIOMIX_SAI2_TX_DATA00 0xd6 */
++		/*	MX8MP_IOMUXC_SAI2_RXD0__AUDIOMIX_SAI2_RX_DATA00 0xd6 */
++		>;
++	};
++
++	pinctrl_i2c2_synaptics_dsx_io: synaptics_dsx_iogrp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_GPIO1_IO09__GPIO1_IO09		0x16 */
++		>;
++	};
++
++	pinctrl_uart1: uart1grp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_UART1_RXD__UART1_DCE_RX	0x140 */
++		/*	MX8MP_IOMUXC_UART1_TXD__UART1_DCE_TX	0x140 */
++		/*	MX8MP_IOMUXC_UART3_RXD__UART1_DCE_CTS	0x140 */
++		/*	MX8MP_IOMUXC_UART3_TXD__UART1_DCE_RTS	0x140 */
++		>;
++	};
++
++	pinctrl_uart2: uart2grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_UART2_RXD__UART2_DCE_RX	0x49
++			MX8MP_IOMUXC_UART2_TXD__UART2_DCE_TX	0x49
++		>;
++	};
++
++	pinctrl_uart3: uart3grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SD1_DATA6__UART3_DCE_TX		0x140
++			MX8MP_IOMUXC_SD1_DATA7__UART3_DCE_RX		0x140
++			MX8MP_IOMUXC_SD1_RESET_B__UART3_DCE_RTS		0x140
++			MX8MP_IOMUXC_SD1_STROBE__UART3_DCE_CTS		0x140
++		>;
++	};
++
++	pinctrl_uart4: uart4grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_UART4_RXD__UART4_DCE_RX	0x49
++			MX8MP_IOMUXC_UART4_TXD__UART4_DCE_TX	0x49
++		>;
++	};
++
++	pinctrl_otg_en: otgengrp {
++		fsl,pins = <
++			/* OTG_EN */
++			MX8MP_IOMUXC_ENET_MDIO__GPIO1_IO17	0x000 /* (out), most weak. */
++		>;
++	};
++
++	pinctrl_usdhc1: usdhc1grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SD1_CLK__USDHC1_CLK	0x190
++			MX8MP_IOMUXC_SD1_CMD__USDHC1_CMD	0x1d0
++			MX8MP_IOMUXC_SD1_DATA0__USDHC1_DATA0	0x1d0
++			MX8MP_IOMUXC_SD1_DATA1__USDHC1_DATA1	0x1d0
++			MX8MP_IOMUXC_SD1_DATA2__USDHC1_DATA2	0x1d0
++			MX8MP_IOMUXC_SD1_DATA3__USDHC1_DATA3	0x1d0
++		>;
++	};
++
++	pinctrl_usdhc1_100mhz: usdhc1grp-100mhz {
++		fsl,pins = <
++			MX8MP_IOMUXC_SD1_CLK__USDHC1_CLK	0x194
++			MX8MP_IOMUXC_SD1_CMD__USDHC1_CMD	0x1d4
++			MX8MP_IOMUXC_SD1_DATA0__USDHC1_DATA0	0x1d4
++			MX8MP_IOMUXC_SD1_DATA1__USDHC1_DATA1	0x1d4
++			MX8MP_IOMUXC_SD1_DATA2__USDHC1_DATA2	0x1d4
++			MX8MP_IOMUXC_SD1_DATA3__USDHC1_DATA3	0x1d4
++		>;
++	};
++
++	pinctrl_usdhc1_200mhz: usdhc1grp-200mhz {
++		fsl,pins = <
++			MX8MP_IOMUXC_SD1_CLK__USDHC1_CLK	0x196
++			MX8MP_IOMUXC_SD1_CMD__USDHC1_CMD	0x1d6
++			MX8MP_IOMUXC_SD1_DATA0__USDHC1_DATA0	0x1d6
++			MX8MP_IOMUXC_SD1_DATA1__USDHC1_DATA1	0x1d6
++			MX8MP_IOMUXC_SD1_DATA2__USDHC1_DATA2	0x1d6
++			MX8MP_IOMUXC_SD1_DATA3__USDHC1_DATA3	0x1d6
++		>;
++	};
++
++	pinctrl_usdhc2_gpio: usdhc2grp-gpio {
++		fsl,pins = <
++			MX8MP_IOMUXC_ENET_TD2__GPIO1_IO19	0x0   /* SD_INS in */
++			MX8MP_IOMUXC_SD2_RESET_B__GPIO2_IO19	0x0   /* CARD_EN out */
++		>;
++	};
++
++	pinctrl_usdhc2: usdhc2grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SD2_CLK__USDHC2_CLK	0x190
++			MX8MP_IOMUXC_SD2_CMD__USDHC2_CMD	0x1d0
++			MX8MP_IOMUXC_SD2_DATA0__USDHC2_DATA0	0x1d0
++			MX8MP_IOMUXC_SD2_DATA1__USDHC2_DATA1	0x1d0
++			MX8MP_IOMUXC_SD2_DATA2__USDHC2_DATA2	0x1d0
++			MX8MP_IOMUXC_SD2_DATA3__USDHC2_DATA3	0x1d0
++			MX8MP_IOMUXC_GPIO1_IO04__USDHC2_VSELECT	0x0
++		>;
++	};
++
++	pinctrl_usdhc2_100mhz: usdhc2grp-100mhz {
++		fsl,pins = <
++			MX8MP_IOMUXC_SD2_CLK__USDHC2_CLK	0x194
++			MX8MP_IOMUXC_SD2_CMD__USDHC2_CMD	0x1d4
++			MX8MP_IOMUXC_SD2_DATA0__USDHC2_DATA0	0x1d4
++			MX8MP_IOMUXC_SD2_DATA1__USDHC2_DATA1	0x1d4
++			MX8MP_IOMUXC_SD2_DATA2__USDHC2_DATA2	0x1d4
++			MX8MP_IOMUXC_SD2_DATA3__USDHC2_DATA3	0x1d4
++			MX8MP_IOMUXC_GPIO1_IO04__USDHC2_VSELECT 0x0
++		>;
++	};
++
++	pinctrl_usdhc2_200mhz: usdhc2grp-200mhz {
++		fsl,pins = <
++			MX8MP_IOMUXC_SD2_CLK__USDHC2_CLK	0x192
++			MX8MP_IOMUXC_SD2_CMD__USDHC2_CMD	0x1d2
++			MX8MP_IOMUXC_SD2_DATA0__USDHC2_DATA0	0x1d2
++			MX8MP_IOMUXC_SD2_DATA1__USDHC2_DATA1	0x1d2
++			MX8MP_IOMUXC_SD2_DATA2__USDHC2_DATA2	0x1d2
++			MX8MP_IOMUXC_SD2_DATA3__USDHC2_DATA3	0x1d2
++			MX8MP_IOMUXC_GPIO1_IO04__USDHC2_VSELECT 0x0
++		>;
++	};
++
++	pinctrl_usdhc3: usdhc3grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_NAND_WE_B__USDHC3_CLK	0x190
++			MX8MP_IOMUXC_NAND_WP_B__USDHC3_CMD	0x1d0
++			MX8MP_IOMUXC_NAND_DATA04__USDHC3_DATA0	0x1d0
++			MX8MP_IOMUXC_NAND_DATA05__USDHC3_DATA1	0x1d0
++			MX8MP_IOMUXC_NAND_DATA06__USDHC3_DATA2	0x1d0
++			MX8MP_IOMUXC_NAND_DATA07__USDHC3_DATA3	0x1d0
++			MX8MP_IOMUXC_NAND_RE_B__USDHC3_DATA4	0x1d0
++			MX8MP_IOMUXC_NAND_CE2_B__USDHC3_DATA5	0x1d0
++			MX8MP_IOMUXC_NAND_CE3_B__USDHC3_DATA6	0x1d0
++			MX8MP_IOMUXC_NAND_CLE__USDHC3_DATA7	0x1d0
++			MX8MP_IOMUXC_NAND_CE1_B__USDHC3_STROBE	0x190
++		>;
++	};
++
++	pinctrl_usdhc3_100mhz: usdhc3grp-100mhz {
++		fsl,pins = <
++			MX8MP_IOMUXC_NAND_WE_B__USDHC3_CLK	0x194
++			MX8MP_IOMUXC_NAND_WP_B__USDHC3_CMD	0x1d4
++			MX8MP_IOMUXC_NAND_DATA04__USDHC3_DATA0	0x1d4
++			MX8MP_IOMUXC_NAND_DATA05__USDHC3_DATA1	0x1d4
++			MX8MP_IOMUXC_NAND_DATA06__USDHC3_DATA2	0x1d4
++			MX8MP_IOMUXC_NAND_DATA07__USDHC3_DATA3	0x1d4
++			MX8MP_IOMUXC_NAND_RE_B__USDHC3_DATA4	0x1d4
++			MX8MP_IOMUXC_NAND_CE2_B__USDHC3_DATA5	0x1d4
++			MX8MP_IOMUXC_NAND_CE3_B__USDHC3_DATA6	0x1d4
++			MX8MP_IOMUXC_NAND_CLE__USDHC3_DATA7	0x1d4
++			MX8MP_IOMUXC_NAND_CE1_B__USDHC3_STROBE	0x194
++		>;
++	};
++
++	pinctrl_usdhc3_200mhz: usdhc3grp-200mhz {
++		fsl,pins = <
++			MX8MP_IOMUXC_NAND_WE_B__USDHC3_CLK	0x196
++			MX8MP_IOMUXC_NAND_WP_B__USDHC3_CMD	0x1d4
++			MX8MP_IOMUXC_NAND_DATA04__USDHC3_DATA0	0x1d4
++			MX8MP_IOMUXC_NAND_DATA05__USDHC3_DATA1	0x1d4
++			MX8MP_IOMUXC_NAND_DATA06__USDHC3_DATA2	0x1d4
++			MX8MP_IOMUXC_NAND_DATA07__USDHC3_DATA3	0x1d4
++			MX8MP_IOMUXC_NAND_RE_B__USDHC3_DATA4	0x1d4
++			MX8MP_IOMUXC_NAND_CE2_B__USDHC3_DATA5	0x1d4
++			MX8MP_IOMUXC_NAND_CE3_B__USDHC3_DATA6	0x1d4
++			MX8MP_IOMUXC_NAND_CLE__USDHC3_DATA7	0x1d4
++			MX8MP_IOMUXC_NAND_CE1_B__USDHC3_STROBE	0x194
++		>;
++	};
++
++	pinctrl_wdog: wdoggrp {
++		fsl,pins = <
++			MX8MP_IOMUXC_GPIO1_IO02__WDOG1_WDOG_B	0x06
++		>;
++	};
++
++	pinctrl_csi0_pwn: csi0_pwn_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SD1_STROBE__GPIO2_IO11	0x19
++		>;
++	};
++
++	pinctrl_csi0_rst: csi0_rst_grp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_GPIO1_IO06__GPIO1_IO06		0x19 */
++		>;
++	};
++
++	pinctrl_csi_mclk: csi_mclk_grp {
++		fsl,pins = <
++		/*	MX8MP_IOMUXC_GPIO1_IO15__CCM_CLKO2		0x59 */
++		>;
++	};
++
++	pinctrl_wl: wl_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_HDMI_DDC_SCL__GPIO3_IO26 0x0
++		>;
++	};
++
++	pinctrl_bt: bt_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_HDMI_DDC_SDA__GPIO3_IO27   0x0
++		>;
++	};
++
++	pinctrl_panel_gpio1: panel_gpio1_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_GPIO1_IO07__GPIO1_IO07	0x0
++		>;
++	};
++
++	pinctrl_panel_gpio3: panel_gpio3_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_NAND_DATA02__GPIO3_IO08	0x0
++			MX8MP_IOMUXC_NAND_DATA03__GPIO3_IO09	0x0
++		>;
++	};
++
++	pinctrl_bl: bl_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_GPIO1_IO11__GPIO1_IO11	0x00
++		>;
++	};
++
++	pinctrl_cxd3778gf: cxd3778gf_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SAI1_RXFS__GPIO4_IO00	0x06
++			MX8MP_IOMUXC_SAI1_RXD1__GPIO4_IO03	0x06
++			MX8MP_IOMUXC_SAI1_RXD2__GPIO4_IO04	0x06
++			MX8MP_IOMUXC_SAI1_RXD3__GPIO4_IO05	0x06
++			MX8MP_IOMUXC_SAI1_RXD4__GPIO4_IO06	0x06
++			MX8MP_IOMUXC_SAI1_RXD5__GPIO4_IO07	0x06
++			MX8MP_IOMUXC_SAI1_RXD6__GPIO4_IO08	0x06
++			MX8MP_IOMUXC_SAI1_RXD7__GPIO4_IO09	0x06
++			MX8MP_IOMUXC_SAI1_TXFS__GPIO4_IO10	0x06
++			MX8MP_IOMUXC_SAI1_TXC__GPIO4_IO11	0x06
++			MX8MP_IOMUXC_SAI1_TXD0__GPIO4_IO12	0x06
++			MX8MP_IOMUXC_SAI1_TXD2__GPIO4_IO14	0x86
++			MX8MP_IOMUXC_SAI1_TXD3__GPIO4_IO15	0x06
++			MX8MP_IOMUXC_SAI1_TXD4__GPIO4_IO16	0x06
++			MX8MP_IOMUXC_SAI1_TXD5__GPIO4_IO17	0x06
++			MX8MP_IOMUXC_SAI1_TXD6__GPIO4_IO18	0x06
++		>;
++	};
++
++	pinctrl_cxd3778gf_guidance: cxd3778gf_guidance_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SAI5_RXD1__AUDIOMIX_SAI5_TX_SYNC		0x06
++			MX8MP_IOMUXC_SAI5_RXD2__AUDIOMIX_SAI5_TX_BCLK		0x06
++			MX8MP_IOMUXC_SAI5_RXD3__AUDIOMIX_SAI5_TX_DATA00		0x00
++		>;
++	};
++
++	pinctrl_cxd3778gf_hi_res: cxd3778gf_hi_res_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SAI3_TXFS__AUDIOMIX_SAI3_TX_SYNC		0x06
++			MX8MP_IOMUXC_SAI3_TXC__AUDIOMIX_SAI3_TX_BCLK		0x06
++			MX8MP_IOMUXC_SAI3_TXD__AUDIOMIX_SAI3_TX_DATA00		0x00
++//			MX8MP_IOMUXC_SAI3_MCLK__AUDIOMIX_SAI3_MCLK		0x06
++		>;
++	};
++
++	pinctrl_cxd3778gf_dsd: cxd3778gf_dsd_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SAI3_TXFS__AUDIOMIX_SAI3_TX_DATA01		0x06
++			MX8MP_IOMUXC_SAI3_TXC__AUDIOMIX_SAI3_TX_BCLK		0x06
++			MX8MP_IOMUXC_SAI3_TXD__AUDIOMIX_SAI3_TX_DATA00		0x06
++//			MX8MP_IOMUXC_SAI3_MCLK__AUDIOMIX_SAI3_MCLK		0x06
++		>;
++	};
++
++	pinctrl_lif_md6000: lif_md6000_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_SPDIF_TX__GPIO5_IO03			0x06
++			MX8MP_IOMUXC_SPDIF_RX__GPIO5_IO04			0X06
++			MX8MP_IOMUXC_SPDIF_EXT_CLK__GPIO5_IO05		0x06
++		>;
++	};
++
++	pinctrl_tp: tp_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_GPIO1_IO09__GPIO1_IO09	0x00
++			MX8MP_IOMUXC_GPIO1_IO10__GPIO1_IO10	0x00
++		>;
++	};
++
++	pinctrl_charger1: charger1_grp {
++		fsl,pins = <
++			MX8MP_IOMUXC_NAND_ALE__GPIO3_IO00			0x140
++		>;
++	};
++};
++
++
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+new file mode 100644
+index 000000000..4bbff8509
+--- /dev/null
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -0,0 +1,644 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Sony NW-WM1AM2 (ICX1298, production board revision 5 "PVT2"), Capstan
++ * 6.18 bring-up device tree, phase 1.
++ *
++ * Ported from Sony's GPL 5.4 tree (release 1.09.00): imx8mp-dmp1.dts,
++ * imx8mp-dmp1-ndm.dts, imx8mp-icx1298-common.dts and imx8mp-icx1298-5.dts
++ * (Copyright 2020 Sony Home Entertainment & Sound Products Inc., 2021 Sony
++ * Corporation, 2021 NXP), rewritten for mainline / NXP lf-6.18 bindings.
++ *
++ * Phase 1 = boot to a shell over USB (NCM, 10.55.0.1) from the same SD-card
++ * rootfs, plus display, touch, backlight, keys and Wi-Fi/BT where mainline
++ * drivers exist. Sony-only blocks are disabled; see capstan618/STUBBED.md.
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/usb/pd.h>
++#include "imx8mp.dtsi"
++#include "imx8mp-nominal.dtsi"	/* Sony runs the NDM (nominal drive mode) clocks */
++
++/ {
++	model = "Sony NW-WM1AM2 (ICX1298)";
++	compatible = "sony,icx1298", "fsl,imx8mp";
++
++	chosen {
++		stdout-path = &uart2;
++	};
++
++	/*
++	 * 4 GiB LPDDR4. kexec does not take the memory node from the running
++	 * kernel: bundle/fdt-from-5.4.sh overwrites this node (and the reserved
++	 * regions below) with the values U-Boot gave the running 5.4 kernel
++	 * (/sys/firmware/fdt) before the test. These defaults are the i.MX8MP
++	 * 4 GiB map, not read from the device.
++	 */
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0x0 0x40000000 0 0xc0000000>,
++		      <0x1 0x00000000 0 0x40000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* Cortex-M7 (Sony mcu_os keeps running) and rpmsg memory, as on 5.4. */
++		m7_reserved: m7@80000000 {
++			reg = <0 0x80000000 0 0x1000000>;
++			no-map;
++		};
++
++		rpmsg_reserved: rpmsg@55800000 {
++			reg = <0 0x55800000 0 0x800000>;
++			no-map;
++		};
++
++		vdev0vring0: vdev0vring0@55000000 {
++			reg = <0 0x55000000 0 0x8000>;
++			no-map;
++		};
++
++		vdev0vring1: vdev0vring1@55008000 {
++			reg = <0 0x55008000 0 0x8000>;
++			no-map;
++		};
++
++		vdevbuffer: vdevbuffer@55400000 {
++			compatible = "shared-dma-pool";
++			reg = <0 0x55400000 0 0x100000>;
++			no-map;
++		};
++
++		/* Sony audio DMA pool (CXD3778GF / LPA); unused until the audio port. */
++		audio_reserved: audio@81000000 {
++			reg = <0 0x81000000 0 0x10000000>;
++			no-map;
++		};
++
++		/* Sony pstore/pmem page */
++		pmem@94400000 {
++			reg = <0 0x94400000 0 0x10000>;
++			no-map;
++		};
++
++		linux,cma {
++			compatible = "shared-dma-pool";
++			reusable;
++			size = <0 0x10000000>;	/* 256 MiB (Sony: 880 MiB, for Android) */
++			linux,cma-default;
++		};
++	};
++
++	reg_3v3_vext: regulator-3v3-vext {
++		compatible = "regulator-fixed";
++		regulator-name = "3V3_VEXT";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		regulator-always-on;
++	};
++
++	/* WLAN_EN (QCA9377 SDIO power) */
++	reg_sd1_vmmc: regulator-wlan-en {
++		compatible = "regulator-fixed";
++		regulator-name = "WLAN_EN";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		gpio = <&gpio3 26 GPIO_ACTIVE_HIGH>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_wl>;
++		off-on-delay-us = <20000>;
++		startup-delay-us = <100>;
++		enable-active-high;
++	};
++
++	reg_usdhc2_vmmc: regulator-usdhc2 {
++		compatible = "regulator-fixed";
++		regulator-name = "VSD_3V3";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		gpio = <&gpio2 19 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <100>;
++		off-on-delay-us = <12000>;
++	};
++
++	/* Codec/analogue supply; Sony keeps it always on. Left on so 5.4 state is unchanged. */
++	reg_audio_pwr: regulator-audio-pwr {
++		compatible = "regulator-fixed";
++		regulator-name = "audio-pwr";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		gpio = <&gpio4 29 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-always-on;
++	};
++
++	/* Panel rails: Sony drives LCD_PWRP / LCD_PWRN as plain GPIOs (pwrp first, then pwrn). */
++	reg_lcd_pwrp: regulator-lcd-pwrp {
++		compatible = "regulator-fixed";
++		regulator-name = "LCD_PWRP";
++		gpio = <&gpio3 9 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <5000>;
++	};
++
++	reg_lcd_pwrn: regulator-lcd-pwrn {
++		compatible = "regulator-fixed";
++		regulator-name = "LCD_PWRN";
++		gpio = <&gpio3 8 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <5000>;
++	};
++
++	/* Production boards (rev 5/6) use PWM1 + BL_EN, not the LM3630A. */
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&pwm1 0 11111 0>;
++		enable-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_bl>;
++		post-pwm-on-delay-ms = <30>;
++		pwm-off-delay-ms = <60>;
++		/* Sony's table: 0, then 6..255 linear (index 0..255 -> duty/255). */
++		brightness-levels = <0 255>;
++		num-interpolated-steps = <255>;
++		default-brightness-level = <77>;
++	};
++
++	leds {
++		compatible = "gpio-leds";
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_gpio_led>;
++
++		led-status {
++			label = "status";
++			gpios = <&gpio3 16 GPIO_ACTIVE_HIGH>;
++			default-state = "keep";
++		};
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_gpio_key>, <&pinctrl_hold>;
++
++		key-play {
++			label = "play";
++			linux,code = <KEY_PLAYPAUSE>;
++			gpios = <&gpio1 24 GPIO_ACTIVE_LOW>;
++			debounce-interval = <40>;
++			wakeup-source;
++			linux,can-disable;
++		};
++
++		key-volume-up {
++			label = "volume_up";
++			linux,code = <KEY_VOLUMEUP>;
++			gpios = <&gpio1 23 GPIO_ACTIVE_LOW>;
++			debounce-interval = <40>;
++			wakeup-source;
++			linux,can-disable;
++		};
++
++		key-volume-down {
++			label = "volume_down";
++			linux,code = <KEY_VOLUMEDOWN>;
++			gpios = <&gpio1 25 GPIO_ACTIVE_LOW>;
++			debounce-interval = <40>;
++			wakeup-source;
++			linux,can-disable;
++		};
++
++		key-ff {
++			label = "ff";
++			linux,code = <KEY_NEXTSONG>;
++			gpios = <&gpio1 22 GPIO_ACTIVE_LOW>;
++			debounce-interval = <40>;
++			wakeup-source;
++			linux,can-disable;
++		};
++
++		key-fr {
++			label = "fr";
++			linux,code = <KEY_PREVIOUSSONG>;
++			gpios = <&gpio1 21 GPIO_ACTIVE_LOW>;
++			debounce-interval = <40>;
++			wakeup-source;
++			linux,can-disable;
++		};
++
++		/*
++		 * Hold switch (Sony: sony,hold_switch platform driver with a sysfs
++		 * "state"). Here an EV_SW switch; capstan-input must read it from
++		 * evdev instead of /sys/bus/platform/devices/hold_switch/state.
++		 */
++		switch-hold {
++			label = "hold";
++			linux,input-type = <EV_SW>;
++			linux,code = <SW_KEYPAD_SLIDE>;
++			gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;
++			debounce-interval = <40>;
++		};
++	};
++};
++
++#include "imx8mp-icx1298-pinctrl.dtsi"
++
++&A53_0 {
++	cpu-supply = <&buck2_reg>;
++};
++
++&A53_1 {
++	cpu-supply = <&buck2_reg>;
++};
++
++&A53_2 {
++	cpu-supply = <&buck2_reg>;
++};
++
++&A53_3 {
++	cpu-supply = <&buck2_reg>;
++};
++
++&pwm1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_pwm1>;
++	status = "okay";
++};
++
++&i2c1 {
++	/* i.MX8MP errata: keep I2C under 375 kHz (Sony) */
++	clock-frequency = <375000>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_i2c1>;
++	status = "okay";
++
++	/*
++	 * Sony's node says "nxp,pca9450" with no variant. No BUCK3 is used, so
++	 * B or C; C is the usual i.MX8MP part. Verify DEV_ID (reg 0x00) from 5.4
++	 * before the first test: `i2cget -f -y 0 0x25 0x00` (C = 0x3x, B = 0x2x).
++	 */
++	pmic: pmic@25 {
++		compatible = "nxp,pca9450c";
++		reg = <0x25>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_pmic>;
++		interrupt-parent = <&gpio1>;
++		interrupts = <3 IRQ_TYPE_LEVEL_LOW>;
++
++		regulators {
++			buck1_reg: BUCK1 {
++				regulator-name = "BUCK1";
++				regulator-min-microvolt = <600000>;
++				regulator-max-microvolt = <2187500>;
++				regulator-boot-on;
++				regulator-always-on;
++				regulator-ramp-delay = <3125>;
++			};
++
++			buck2_reg: BUCK2 {
++				regulator-name = "BUCK2";
++				regulator-min-microvolt = <600000>;
++				regulator-max-microvolt = <2187500>;
++				regulator-boot-on;
++				regulator-always-on;
++				regulator-ramp-delay = <3125>;
++				nxp,dvs-run-voltage = <950000>;
++				nxp,dvs-standby-voltage = <850000>;
++			};
++
++			buck4_reg: BUCK4 {
++				regulator-name = "BUCK4";
++				regulator-min-microvolt = <600000>;
++				regulator-max-microvolt = <3400000>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			buck5_reg: BUCK5 {
++				regulator-name = "BUCK5";
++				regulator-min-microvolt = <600000>;
++				regulator-max-microvolt = <3400000>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			buck6_reg: BUCK6 {
++				regulator-name = "BUCK6";
++				regulator-min-microvolt = <600000>;
++				regulator-max-microvolt = <3400000>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			ldo1_reg: LDO1 {
++				regulator-name = "LDO1";
++				regulator-min-microvolt = <1600000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			ldo2_reg: LDO2 {
++				regulator-name = "LDO2";
++				regulator-min-microvolt = <800000>;
++				regulator-max-microvolt = <1150000>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			ldo3_reg: LDO3 {
++				regulator-name = "LDO3";
++				regulator-min-microvolt = <800000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			ldo4_reg: LDO4 {
++				regulator-name = "LDO4";
++				regulator-min-microvolt = <800000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			ldo5_reg: LDO5 {
++				regulator-name = "LDO5";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <3300000>;
++			};
++		};
++	};
++};
++
++&i2c2 {
++	/*
++	 * USB-C (FUSB307 TCPC @0x50 per Sony, FUSB251 protector), LC709204
++	 * fuel gauge: no mainline drivers. Bus left off in phase 1 so nothing
++	 * touches the Type-C/charging path; 5.4's settings stay latched.
++	 */
++	status = "disabled";
++};
++
++&i2c3 {
++	/* CXD3778GF codec + LIF-MD6000 control: Sony-only drivers, phase 4. */
++	status = "disabled";
++};
++
++&i2c4 {
++	clock-frequency = <375000>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_i2c4>;
++	status = "okay";
++
++	touchscreen@24 {
++		compatible = "cypress,tt21000";
++		reg = <0x24>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_tp>;
++		interrupt-parent = <&gpio1>;
++		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
++		vdd-supply = <&reg_3v3_vext>;
++	};
++
++	/* LM3630A: present on early boards only (Sony rev 5 disables it). */
++	lm3630a: backlight@38 {
++		compatible = "ti,lm3630a";
++		reg = <0x38>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "disabled";
++
++		led@0 {
++			reg = <0>;
++			led-sources = <0 1>;
++			label = "lcd";
++			default-brightness = <77>;
++			max-brightness = <255>;
++		};
++	};
++
++	/*
++	 * Not described (no mainline driver): BMA422 accelerometer @0x19
++	 * (Bosch bma4xy), BQ25898 charger @0x6b (bq25890_charger lacks the
++	 * 25898 id; must not be probed with defaults - phase 3, read-only first).
++	 */
++};
++
++&mipi_dsi {
++	#address-cells = <1>;
++	#size-cells = <0>;
++	samsung,esc-clock-frequency = <10000000>;
++	status = "okay";
++
++	panel@0 {
++		compatible = "sony,icx1298-panel";
++		reg = <0>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_panel_gpio1>, <&pinctrl_mipi_dsi_en>, <&pinctrl_panel_gpio3>;
++		/* Sony: reset-gpios ACTIVE_HIGH with "0 = in reset"; mainline asserts reset as logical 1. */
++		reset-gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
++		iovcc-supply = <&reg_lcd_pwrp>;
++		vcc-supply = <&reg_lcd_pwrn>;
++		backlight = <&backlight>;
++	};
++};
++
++&lcdif1 {
++	status = "okay";
++};
++
++&gpu3d {
++	status = "okay";
++};
++
++&gpu2d {
++	status = "okay";
++};
++
++&snvs {
++	/*
++	 * Sony routes SNVS (power key, RTC) through Trusty SMCs on 5.4. Whether
++	 * the normal world may touch SNVS MMIO is unknown, so the whole block is
++	 * off until it is probed (phase 2). Power key = no input in phase 1.
++	 */
++	status = "disabled";
++};
++
++&uart2 {
++	/* Debug UART (not brought out on retail boards as far as we know) */
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_uart2>;
++	status = "okay";
++};
++
++&uart3 {
++	/* QCA9377 Bluetooth (H4/QCA over UART3, RTS/CTS) */
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_uart3>, <&pinctrl_bt>;
++	assigned-clocks = <&clk IMX8MP_CLK_UART3>;
++	assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_80M>;
++	uart-has-rtscts;
++	status = "okay";
++
++	bluetooth {
++		compatible = "qcom,qca9377-bt";
++		/* Sony qca9377_bt_rfkill: bt-power GPIO3_IO27, high = on */
++		enable-gpios = <&gpio3 27 GPIO_ACTIVE_HIGH>;
++		max-speed = <3000000>;
++	};
++};
++
++&usb3_phy0 {
++	fsl,phy-tx-preemp-amp-tune-microamp = <1800>;
++	status = "okay";
++};
++
++&usb3_0 {
++	status = "okay";
++};
++
++&usb_dwc3_0 {
++	/*
++	 * Device mode only, no Type-C stack: the FUSB307/TCPM/CBTU02043 mux are
++	 * Sony drivers. USB 2.0 only, since the SuperSpeed lanes go through the
++	 * CBTU02043 orientation mux that nothing drives here. Gadget = NCM
++	 * (10.55.0.1) set up by the initramfs / rootfs as today.
++	 */
++	dr_mode = "peripheral";
++	maximum-speed = "high-speed";
++	snps,usb2-lpm-disable;
++	snps,has-lpm-erratum;
++	snps,lpm-nyet-threshold = /bits/ 8 <0x0f>;
++	assigned-clocks = <&clk IMX8MP_CLK_HSIO_AXI>;
++	assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_800M>;
++	assigned-clock-rates = <400000000>;
++	status = "okay";
++};
++
++/* QCA9377 Wi-Fi, SDIO (ath10k_sdio + ath10k/QCA9377/hw1.0/firmware-sdio-5.bin) */
++&usdhc1 {
++	pinctrl-names = "default", "state_100mhz", "state_200mhz";
++	pinctrl-0 = <&pinctrl_usdhc1>;
++	pinctrl-1 = <&pinctrl_usdhc1_100mhz>;
++	pinctrl-2 = <&pinctrl_usdhc1_200mhz>;
++	bus-width = <4>;
++	vmmc-supply = <&reg_sd1_vmmc>;
++	keep-power-in-suspend;
++	non-removable;
++	sdhci-caps-mask = <0x1 0x0>;	/* Sony: fsl,broken-sdr104 -> mask SDR104 */
++	status = "okay";
++};
++
++/* microSD (Capstan rootfs: AM2FAT p1, AM2ROOT p2) */
++&usdhc2 {
++	pinctrl-names = "default", "state_100mhz", "state_200mhz";
++	pinctrl-0 = <&pinctrl_usdhc2>, <&pinctrl_usdhc2_gpio>;
++	pinctrl-1 = <&pinctrl_usdhc2_100mhz>, <&pinctrl_usdhc2_gpio>;
++	pinctrl-2 = <&pinctrl_usdhc2_200mhz>, <&pinctrl_usdhc2_gpio>;
++	cd-gpios = <&gpio1 19 GPIO_ACTIVE_HIGH>;
++	vmmc-supply = <&reg_usdhc2_vmmc>;
++	bus-width = <4>;
++	keep-power-in-suspend;
++	wakeup-source;
++	status = "okay";
++};
++
++/* eMMC (Sony partitions; Capstan 6.18 tests never write it) */
++&usdhc3 {
++	pinctrl-names = "default", "state_100mhz", "state_200mhz";
++	pinctrl-0 = <&pinctrl_usdhc3>;
++	pinctrl-1 = <&pinctrl_usdhc3_100mhz>;
++	pinctrl-2 = <&pinctrl_usdhc3_200mhz>;
++	bus-width = <8>;
++	non-removable;
++	fsl,strobe-dll-delay-target = <11>;
++	status = "okay";
++};
++
++&wdog1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_wdog>;
++	fsl,ext-reset-output;
++	status = "okay";
++};
++
++/*
++ * Disabled (Sony-only drivers, ported in later phases):
++ *  - ecspi2 + LIF-MD6000 "RME" DSD FPGA, sai3/sai5 + rpmsg-i2s (LPA), the
++ *    CXD3778GF machine driver: phase 4.
++ *  - Cortex-M7 remoteproc / rpmsg: the M7 keeps running Sony's mcu_os; Linux
++ *    must not reload or stop it, so no imx_rproc node.
++ *  - micfil / xcvr / aud2htx: unused on the AM2 in Capstan.
++ * They are all "disabled" in imx8mp.dtsi, so nothing to override.
++ */
++
++/*
++ * Off for phase 1 because something else may own them on Sony's firmware:
++ *  - CAAM (crypto, job rings, secure memory, SNVS security violation): Sony's
++ *    5.4 never enables CONFIG_CRYPTO_DEV_FSL_CAAM; Trusty is the likely owner.
++ *  - MU1 (mailbox@30aa0000): the Cortex-M7 rpmsg channel. imx-mailbox resets
++ *    the MU control registers on probe, which would disturb Sony's mcu_os.
++ *  - busfreq (NXP DDR DVFS through ATF SIP calls): keep DDR where 5.4/ATF
++ *    left it until suspend/power work (phase 5).
++ *  - NPU, the galcore GPU subsystem node, VPUs, dewarp: unused.
++ */
++&crypto {
++	status = "disabled";
++};
++
++&caam_sm {
++	status = "disabled";
++};
++
++&irq_sec_vio {
++	status = "disabled";
++};
++
++&caam_snvs {
++	status = "disabled";
++};
++
++&mu {
++	status = "disabled";
++};
++
++&{/busfreq} {
++	status = "disabled";
++};
++
++&npu {
++	status = "disabled";
++};
++
++&mix_gpu_ml {
++	status = "disabled";
++};
++
++&vpu_v4l2 {
++	status = "disabled";
++};
++
++&vpu_g1 {
++	status = "disabled";
++};
++
++&vpu_g2 {
++	status = "disabled";
++};
++
++&vpu_vc8000e {
++	status = "disabled";
++};
++
++&dewarp {
++	status = "disabled";
++};

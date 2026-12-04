@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=sway on the Walkman panel (pixman renderer)
+After=capstan-display.service seatd.service systemd-user-sessions.service
+Requires=capstan-display.service
+Wants=seatd.service
+# One compositor at a time: starting this stops the Hyprland session and the other way round.
+Conflicts=capstan-hyprland.service
+ConditionPathExists=/run/capstan/panel-card
+[Service]
+Type=simple
+# The session user (image default: z1d0v). The image build adds a drop-in when CAPSTAN_USER is different.
+# No Group=: the session runs with the user's own primary group.
+User=z1d0v
+SupplementaryGroups=seat video input
+# A re-opened DRM primary fd is only authenticated with CAP_SYS_ADMIN (drm_file.c, 5.4 and 6.18 alike; the sway
+# trial ran with it, as the Hyprland session does). capstan-start-sway drops it again on Linux 6+ (see there).
+AmbientCapabilities=CAP_SYS_ADMIN
+PAMName=login
+# %U / %h resolve to the User= above. HOME, USER and LOGNAME are set by systemd from User=.
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=HOME=%h
+Environment=LANG=en_US.UTF-8
+Environment=WLR_RENDERER=pixman
+Environment=NO_AT_BRIDGE=1
+# No ExecStartPre: PAMName applies to every Exec line, so each would open its own login session.
+ExecStart=/usr/bin/capstan-start-sway
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

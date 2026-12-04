@@ -1,0 +1,24 @@
+[Unit]
+Description=Record Capstan splash milestone timings (rolling last 5 boots)
+Documentation=file:///usr/share/capstan/splash/README
+After=capstan-sway.service capstan-hyprland.service capstan-splash.service
+Before=shutdown.target
+ConditionPathExists=/usr/bin/capstan-splash
+
+[Service]
+Type=oneshot
+# The initramfs daemon cannot write or unlink the real /run after switch_root
+# (its root stays on the initramfs). This unit, running in the real root, waits
+# for that daemon to exit, then records late1/late2/takeover from its journal
+# lines (or from /run/capstan-splash.times if present) and unlinks leftover
+# pid/state. Never fails the boot ("-").
+# Hyprland's unit becomes active a few seconds before it takes the CRTC, so we
+# must wait for the exit, not only for a .times file.
+ExecStart=-/usr/bin/capstan-splash record --wait 60
+# SH-61: then keep the root-fs copy of the theme splash pack in step with AM2FAT's (idle I/O, copies only on change).
+ExecStartPost=-/usr/lib/capstan/capstan-splash-cache
+RemainAfterExit=yes
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

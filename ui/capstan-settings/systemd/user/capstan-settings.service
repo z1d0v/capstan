@@ -1,0 +1,19 @@
+[Unit]
+Description=Capstan full-screen settings (capstan-settings)
+After=graphical-session.target capstan-player-ui.service
+PartOf=graphical-session.target
+
+[Service]
+# Preloaded hidden at login by capstan-session.target (the session
+# package ships the wants link), so the first open is instant. Starts
+# hidden so login or a service restart does not pop the settings page.
+# OpenView / capstan-settings <page> raises the existing process.
+Type=simple
+ExecStart=/usr/bin/capstan-settings --hidden
+Restart=on-failure
+RestartSec=2
+
+[Install]
+# Pulled in by capstan-session.target; OpenView still starts it on
+# demand if it is not running.
+WantedBy=capstan-session.target

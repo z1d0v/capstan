@@ -1,0 +1,11 @@
+[Unit]
+Description=Save boot logs to AM2FAT 90 s and 15 min after boot
+[Timer]
+# Two copies per boot (bring-up and a settled system), no periodic run: the 10 min repeat wrote the whole journal to
+# the FAT partition and woke the player every 10 min for as long as it ran (SH-23 item 5, 29 Nov 2026).
+# Awake time only (monotonic), so a suspended player is never woken for it.
+OnBootSec=90s
+OnBootSec=15min
+AccuracySec=30s
+[Install]
+WantedBy=timers.target

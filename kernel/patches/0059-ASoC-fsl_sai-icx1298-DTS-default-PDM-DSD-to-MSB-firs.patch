@@ -1,0 +1,86 @@
+From 7d0631c2e34c8ee3a1db68dcb6d8463c3a4c6b0b Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:26:29 +0000
+Subject: [PATCH 59/60] ASoC: fsl_sai + icx1298 DTS: default PDM/DSD to
+ MSB-first with runtime pdm_lsb_first toggle
+
+Standard ALSA DSD_U32_LE (MPD, PipeWire, Roon, HQPlayer) packs oldest bits
+in MSB (bit 31). Drop fsl,pdm-lsb-first from &sai3 in imx8mp-icx1298.dts so
+lf-6.18 sends DSD MSB-first by default, and expose a runtime module_param
+snd_soc_fsl_sai.pdm_lsb_first (-1=DT, 0=MSB-first, 1=LSB-first) for live A/B.
+---
+ .../boot/dts/freescale/imx8mp-icx1298.dts     |  4 ++--
+ sound/soc/fsl/fsl_sai.c                       | 23 ++++++++++++++++---
+ 2 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 2098188f5..16f74a071 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -912,7 +912,8 @@ rme_write@0 {
+  * SAI3: hi-res PCM / native DSD / PCM-to-DSD, always clock consumer (the
+  * CXD3778GF drives BCLK). Datalines as 5.4: PCM on TX_DATA00, DSD on
+  * TX_DATA00/01 (pinctrl "dsd" muxes TXFS as DATA01). Multi-FIFO SDMA script
+- * (type 25) as Sony's "fsl,sai-multi-lane" setup; LSB-first DSD as lf-5.4.
++ * (type 25) as Sony's "fsl,sai-multi-lane" setup; standard ALSA MSB-first DSD
++ * (runtime-overridable via snd_soc_fsl_sai.pdm_lsb_first=1 if needed).
+  */
+ &sai3 {
+ 	pinctrl-names = "default", "dsd";
+@@ -925,7 +926,6 @@ &sai3 {
+ 		 <&clk IMX8MP_CLK_DUMMY>;
+ 	clock-names = "bus", "mclk0", "mclk1", "mclk2", "mclk3";
+ 	fsl,dataline = <1 0xff 0x03>, <2 0xff 0x03>;
+-	fsl,pdm-lsb-first;
+ 	dmas = <&sdma2 4 25 0>, <&sdma2 5 25 0>;
+ 	dma-names = "rx", "tx";
+ 	status = "okay";
+diff --git a/sound/soc/fsl/fsl_sai.c b/sound/soc/fsl/fsl_sai.c
+index 301f9520c..6051f5cf2 100644
+--- a/sound/soc/fsl/fsl_sai.c
++++ b/sound/soc/fsl/fsl_sai.c
+@@ -30,6 +30,21 @@
+ #define FSL_SAI_FLAGS (FSL_SAI_CSR_SEIE |\
+ 		       FSL_SAI_CSR_FEIE)
+ 
++/* Runtime override for PDM/DSD bit order: -1 = follow DT (fsl,pdm-lsb-first),
++ * 0 = force standard ALSA MSB-first, 1 = force legacy lf-5.4 LSB-first. */
++static int pdm_lsb_first = -1;
++module_param(pdm_lsb_first, int, 0644);
++MODULE_PARM_DESC(pdm_lsb_first, "PDM/DSD bit order: -1=DT default, 0=MSB-first (ALSA DSD_U32_LE), 1=LSB-first");
++
++static inline bool fsl_sai_pdm_is_lsb_first(const struct fsl_sai *sai)
++{
++	if (pdm_lsb_first == 0)
++		return false;
++	if (pdm_lsb_first > 0)
++		return true;
++	return sai->is_pdm_lsb_first;
++}
++
+ static const unsigned int fsl_sai_rates[] = {
+ 	8000, 11025, 12000, 16000, 22050,
+ 	24000, 32000, 44100, 48000, 64000,
+@@ -356,9 +371,11 @@ static int fsl_sai_set_dai_fmt_tr(struct snd_soc_dai *cpu_dai,
+ 	case SND_SOC_DAIFMT_PDM:
+ 		val_cr2 |= FSL_SAI_CR2_BCP;
+ 		sai->is_pdm_mode = true;
+-		/* fsl,pdm-lsb-first: DSD shifted LSB first, as the lf-5.4 driver did for every DSD stream */
+-		if (sai->is_pdm_lsb_first)
++		/* Standard ALSA DSD_U32_LE is MSB-first; optional LSB-first via DT or module_param */
++		if (fsl_sai_pdm_is_lsb_first(sai))
+ 			val_cr4 &= ~FSL_SAI_CR4_MF;
++		else
++			val_cr4 |= FSL_SAI_CR4_MF;
+ 		break;
+ 	case SND_SOC_DAIFMT_RIGHT_J:
+ 		/* To be done */
+@@ -642,7 +659,7 @@ static int fsl_sai_hw_params(struct snd_pcm_substream *substream,
+ 	val_cr5 |= FSL_SAI_CR5_WNW(slot_width);
+ 	val_cr5 |= FSL_SAI_CR5_W0W(slot_width);
+ 
+-	if (sai->is_lsb_first || (sai->is_pdm_mode && sai->is_pdm_lsb_first))
++	if (sai->is_lsb_first || (sai->is_pdm_mode && fsl_sai_pdm_is_lsb_first(sai)))
+ 		val_cr5 |= FSL_SAI_CR5_FBT(0);
+ 	else
+ 		val_cr5 |= FSL_SAI_CR5_FBT(word_width - 1);

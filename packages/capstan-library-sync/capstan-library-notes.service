@@ -1,0 +1,19 @@
+[Unit]
+Description=Capstan library notes: artist bios and album notes, only while charging on Wi-Fi
+Documentation=file:///usr/share/doc/capstan-library-sync/README.md
+# Started by capstan-library-sync.service when charging and Wi-Fi come together (or the library changed while
+# both hold), and by capstan-library-notes.timer as a backstop. The pass checks charging, Wi-Fi, low-power
+# playback and the rate limit itself (--check --due) and exits 75 at once when any says no; unplugging or
+# losing Wi-Fi stops it at the next lookup.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/capstan-library-sync notes --check --due
+# 75: not charging, no Wi-Fi, not due yet, or offline. Not a failure.
+SuccessExitStatus=75
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+MemoryHigh=96M
+# notes_max_minutes (20) caps a pass; this is the hard stop.
+TimeoutStartSec=30min

@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+dist/
+*.egg-info/
+*.srcinfo
+pkg/
+*.pkg.tar*
+.DS_Store
+
+# generated or local-only
+preview/
+tests/Music/

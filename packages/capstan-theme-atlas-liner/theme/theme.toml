@@ -1,0 +1,43 @@
+# Capstan theme manifest for Atlas liner.
+# Icons in icons/ are auto-discovered; only square-corner shape overrides differ from Modern.
+[theme]
+id = "atlas-liner"
+name = "Atlas liner"
+description = "Retro analog homage: petrol night, copper accent, limestone type and low-light paintings of 70s and 80s audio gear, from a jazz club stage to a reel-to-reel deck; full width like Modern."
+author = "Capstan"
+version = "4"
+license = "CC0 (Capstan wallpapers and splash art; Modern icons) + SIL OFL 1.1 (Josefin Sans)"
+
+[fonts]
+family = "Josefin Sans"
+body_weight = 400
+title_weight = 600
+content_weight = 300
+ui = "Josefin Sans"
+ui_weight = 400
+mono = "DejaVu Sans Mono"
+mono_weight = 400
+display = "Josefin Sans"
+display_weight = 700
+
+[layout]
+radius = 0
+radius_small = 0
+border_size = 0
+button_style = "square"
+control_style = "pads"
+
+[capstan]
+radius_tile = 0
+
+[wallpaper]
+default = "skyline"
+file = "backgrounds/skyline"
+mode = "fill"
+options = [
+  { id = "skyline",       name = "Skyline",       file = "backgrounds/skyline" },
+  { id = "jazz-club",     name = "Jazz club",     file = "backgrounds/jazz-club" },
+  { id = "receiver",      name = "Receiver",      file = "backgrounds/receiver" },
+  { id = "reel-to-reel",  name = "Reel-to-reel",  file = "backgrounds/reel-to-reel" },
+  { id = "cassette-deck", name = "Cassette deck", file = "backgrounds/cassette-deck" },
+]

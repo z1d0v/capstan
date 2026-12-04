@@ -1,0 +1,12 @@
+/workspace
+/home/[a-z]
+\.pw\b
+credentials\.txt
+BEGIN [A-Z ]*PRIVATE KEY
+\$(6|y|2b)\$[^ ]{8,}
+Capstan Walkman
+"SONY WALKMAN"
+Sony Hacker
+walkman-w\.svg
+walkman-wordmark\.svg
+\bsony\.svg\b

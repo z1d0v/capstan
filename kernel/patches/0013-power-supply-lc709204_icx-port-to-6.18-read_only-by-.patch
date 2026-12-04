@@ -1,0 +1,165 @@
+From cfd7e32f22e0fa59854b318a60c78a60f6d5be0b Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:33:29 +0000
+Subject: [PATCH 13/60] power: supply: lc709204_icx: port to 6.18, read_only by
+ default
+
+- of_property_for_each_u32() without the property/cursor arguments
+- DEFINE_SEMAPHORE(name, count), single-argument i2c probe, void remove,
+  vmalloc.h, include its own header for the exported proxy
+- Kconfig LC709204_ICX selects CRC8
+
+New module parameter read_only (default 1): no initializer writes after
+a gauge power-on reset (logged instead), no alarm clear in the IRQ
+handler, and the regs sysfs file refuses writes. Every read path, the
+"battery" power supply and its properties are as on 5.4; read_only=0
+gives the 5.4 behaviour.
+---
+ drivers/power/supply/lc709204_icx.c | 48 +++++++++++++++++++++--------
+ 1 file changed, 36 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/power/supply/lc709204_icx.c b/drivers/power/supply/lc709204_icx.c
+index 3b91478dc..31ba7542e 100644
+--- a/drivers/power/supply/lc709204_icx.c
++++ b/drivers/power/supply/lc709204_icx.c
+@@ -24,6 +24,8 @@
+ #include <linux/moduleparam.h>
+ #include <linux/init.h>
+ #include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/of.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/interrupt.h>
+@@ -37,6 +39,7 @@
+ #include <linux/atomic.h>
+ #if defined(CONFIG_CHARGER_BQ25898_ICX) || defined(CONFIG_CHARGER_BQ25898_ICX_MODULE)
+ #include <linux/power/bq25898_icx_charger.h>
++#include <linux/power/lc709204_icx.h>
+ #endif
+ 
+ /*
+@@ -57,6 +60,16 @@
+ #define BATTERY_STATUS_INITIALIZED	(1 << 7)
+ #define BATTERY_STATUS_DISCHARGING	(1 << 6)
+ 
++/*
++ * Capstan 6.18: the first 6.18 test kernels only read the gauge. With
++ * read_only=1 (default) the driver never writes the chip: no initializer
++ * after a gauge power-on reset, no alarm clear, no writes through the
++ * "regs" sysfs file. read_only=0 restores the 5.4 behaviour exactly.
++ */
++static bool read_only = true;
++module_param(read_only, bool, 0444);
++MODULE_PARM_DESC(read_only, "never write the LC709204 (default 1; 0 = 5.4 behaviour)");
++
+ #define lib_failure(ctx, name, err) \
+ 	dev_err(&ctx->i2c->dev, "%s error %d occurred.\n", name, err)
+ 
+@@ -100,7 +113,7 @@ struct lc709204_proxy {
+ };
+ 
+ /* Semaphore to lock proxy */
+-DEFINE_SEMAPHORE(lc709204_proxy_sem);
++static DEFINE_SEMAPHORE(lc709204_proxy_sem, 1);
+ 
+ static struct lc709204_proxy lc709204_proxy = {
+ 	.status = -EPROBE_DEFER,
+@@ -320,6 +333,13 @@ static int lc709204_initialize_chip(
+ 	if (rv < 0 || (battery_status & BATTERY_STATUS_INITIALIZED) == 0)
+ 		goto out;
+ 
++	if (read_only) {
++		dev_warn(&ctx->i2c->dev,
++			"gauge reports INITIALIZED (power-on reset); read_only=1, not writing the %zu initializer registers\n",
++			ctx->initializer_size / 2);
++		goto out;
++	}
++
+ 	for (i = 0; i < ctx->initializer_size; i += 2) {
+ 		reg = ctx->initializer[i];
+ 		value = ctx->initializer[i + 1];
+@@ -473,7 +493,8 @@ static irqreturn_t lc709204_irq_handler_thread(int irq, void *private)
+ 	dev_info(&ctx->i2c->dev, "alarm: status=%.4X\n", status);
+ 
+ 	/* clear alarm */
+-	rv = lc709204_write_reg(ctx, LC709204_BATTERY_STATUS, 0);
++	if (!read_only)
++		rv = lc709204_write_reg(ctx, LC709204_BATTERY_STATUS, 0);
+ 
+ 	if (status & BATTERY_STATUS_LOW_LOW_RSOC) {
+ 		u16 rsoc = 0;
+@@ -790,6 +811,10 @@ static ssize_t lc709204_regs_store(
+ 	const char *bp, *bp2;
+ 	char *ep, *tmp = vmalloc(PAGE_SIZE);
+ 
++	if (read_only) {
++		vfree(tmp);
++		return -EPERM;
++	}
+ 	if (!tmp)
+ 		return -ENOMEM;
+ 	for (bp = buf; bp && bp < buf + size; bp = bp2) {
+@@ -803,8 +828,11 @@ static ssize_t lc709204_regs_store(
+ 		if ((ep = memchr(tmp, '=', len)) == NULL)
+ 			continue;
+ 		*ep++ = 0;
+-		(void)kstrtol(tmp, 0, &addr);
+-		(void)kstrtol(ep, 0, &value);
++		/* as 5.4: a field that does not parse stays 0 */
++		if (kstrtol(tmp, 0, &addr))
++			addr = 0;
++		if (kstrtol(ep, 0, &value))
++			value = 0;
+ 		lc709204_write_reg(ctx, addr, value);
+ 	}
+ 	vfree(tmp);
+@@ -916,8 +944,6 @@ static int lc709204_parse_dt(struct device *dev)
+ 	struct device_node *node = dev->of_node;
+ 	struct lc709204_context *ctx = dev_get_drvdata(dev);
+ 	u32 value;
+-	struct property *prop;
+-	__be32 *p;
+ 	size_t n = 0;
+ 
+ 	if (!node)
+@@ -935,7 +961,7 @@ static int lc709204_parse_dt(struct device *dev)
+ 		ctx->status_interval = value;
+ 	if (of_property_read_u32(node, "full_battery_capacity", &value) == 0)
+ 		ctx->full_battery_capacity = value;
+-	of_property_for_each_u32(node, "initializer", prop, p, value) {
++	of_property_for_each_u32(node, "initializer", value) {
+ 		if (n >= sizeof(ctx->initializer) / sizeof(u32)) {
+ 			dev_warn(dev, "initializer size exceeds limit\n");
+ 			break;
+@@ -1005,8 +1031,7 @@ int lc709204_get_property_proxy(
+ EXPORT_SYMBOL(lc709204_get_property_proxy);
+ 
+ static int lc709204_probe(
+-	struct i2c_client *i2c,
+-	const struct i2c_device_id *id)
++	struct i2c_client *i2c)
+ {
+ 	struct i2c_adapter *adapter = to_i2c_adapter(i2c->dev.parent);
+ 	struct power_supply_config psy_cfg = {};
+@@ -1131,7 +1156,7 @@ static int lc709204_probe(
+ 	return error;
+ }
+ 
+-static int lc709204_remove(struct i2c_client *i2c)
++static void lc709204_remove(struct i2c_client *i2c)
+ {
+ 	struct lc709204_context *ctx;
+ 
+@@ -1153,10 +1178,9 @@ static int lc709204_remove(struct i2c_client *i2c)
+ 
+ 	devm_free_irq(&i2c->dev, i2c->irq, ctx);
+ 	power_supply_unregister(ctx->battery);
+-	return 0;
+ }
+ 
+-static struct i2c_device_id lc709204_i2c_id[] = {
++static const struct i2c_device_id lc709204_i2c_id[] = {
+ 	{ "lc709204", 0 },
+ 	{}
+ };

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT
+# Vendor modules that can't be rebuilt (Sony's wlan.ko) are copied from another kernel's tree, then depmod runs.
+_krel=5.4.233-capstan1
+
+_vendor() {
+  local f rel
+  for f in /usr/lib/modules/*/extra/stock/*.ko; do
+    [ -f "$f" ] || continue
+    case $f in "/usr/lib/modules/$_krel/"*) continue ;; esac
+    rel=${f#/usr/lib/modules/*/}
+    [ -f "/usr/lib/modules/$_krel/$rel" ] && continue
+    install -Dm644 "$f" "/usr/lib/modules/$_krel/$rel"
+    echo ">>> $rel: copied from ${f%%/extra/*}"
+  done
+}
+
+post_install() {
+  _vendor
+  depmod "$_krel"
+  [ -f "/usr/lib/modules/$_krel/extra/stock/wlan.ko" ] || echo ">>> no extra/stock/wlan.ko found: Wi-Fi won't work on $_krel (docs/VENDOR-FILES.md)"
+}
+
+post_upgrade() {
+  post_install
+}
+
+post_remove() {
+  rm -f "/usr/lib/modules/$_krel"/extra/stock/*.ko
+  rm -f "/usr/lib/modules/$_krel"/modules.{alias,alias.bin,builtin.alias.bin,builtin.bin,dep,dep.bin,devname,softdep,symbols,symbols.bin,weakdep}
+  rmdir "/usr/lib/modules/$_krel/extra/stock" "/usr/lib/modules/$_krel/extra" "/usr/lib/modules/$_krel" 2>/dev/null || true
+}

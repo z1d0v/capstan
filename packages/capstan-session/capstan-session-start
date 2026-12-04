@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# capstan-session-start DESKTOP: run by the compositor once its Wayland socket is up (sway: `exec` in
+# /usr/share/capstan/sway/config). Hands the compositor's environment to the user manager and D-Bus, then
+# starts the session units without waiting for them (--no-block: capstan-shell is Type=dbus and needs Wayland,
+# so a blocking start from the compositor's own exec could stall it).
+# graphical-session.target has RefuseManualStart=yes; capstan-session.target pulls it in (BindsTo).
+desktop=${1:-sway}
+export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP="$desktop" NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}"
+vars="WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS NO_AT_BRIDGE"
+case $desktop in
+  sway) vars="$vars SWAYSOCK"; stale=HYPRLAND_INSTANCE_SIGNATURE ;;
+  Hyprland) vars="$vars HYPRLAND_INSTANCE_SIGNATURE"; stale=SWAYSOCK ;;
+  *) stale= ;;
+esac
+# A session started after the other compositor (switching without a reboot) must not inherit its socket name.
+[ -z "$stale" ] || systemctl --user unset-environment "$stale"
+# shellcheck disable=SC2086
+systemctl --user import-environment $vars
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  # shellcheck disable=SC2086
+  dbus-update-activation-environment --systemd $vars || true
+fi
+# capstan-player and capstan-widgets (home screen), capstan-shell (bar, shade, OSD, lock) and the wallpaper:
+# on Hyprland the player and shell hooks start these from their Lua snippets; sway has no such hooks, so they
+# are named here. Starting a unit that is already running is a no-op. capstan-wallpaper-wayland.path is not
+# started: it fired swaybg on the Wayland socket before capstan-player-ui; capstan-wallpaper.service queued here is
+# ordered After=capstan-player-ui.service (frame 1 first).
+systemctl --user --no-block start capstan-session.target \
+  capstan-player.service capstan-widgets.service capstan-shell.service \
+  capstan-wallpaper.service capstan-wallpaper.path

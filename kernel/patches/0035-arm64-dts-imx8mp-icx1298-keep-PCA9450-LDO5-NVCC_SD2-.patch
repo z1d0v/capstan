@@ -1,0 +1,35 @@
+From 33ce717e11d3f2ab6a2177b3f1e5d7f1a3df5c38 Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 20:10:26 +0000
+Subject: [PATCH 35/60] arm64: dts: imx8mp-icx1298: keep PCA9450 LDO5
+ (NVCC_SD2, microSD I/O) always on
+
+Sony's 5.4 DT does not describe LDO5, so 5.4 never touches it. Listed here
+without a consumer or always-on, regulator_late_cleanup switched it off 30 s
+after boot and the microSD (usdhc2/mmc1, the Capstan rootfs) stopped
+answering 2 s later (bundle-618-7 run r7a).
+---
+ arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 10a821e2d..79706d9c2 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -481,6 +481,16 @@ ldo5_reg: LDO5 {
+ 				regulator-name = "LDO5";
+ 				regulator-min-microvolt = <1800000>;
+ 				regulator-max-microvolt = <3300000>;
++				/*
++				 * bundle-618-8: LDO5 is NVCC_SD2, the microSD (usdhc2) I/O rail; the
++				 * card's 3.3/1.8 V switch is the USDHC2_VSELECT pin -> PMIC SD_VSEL.
++				 * Sony's 5.4 DT does not describe LDO5 at all, so 5.4 never touches it.
++				 * With no consumer and no always-on, 6.18's regulator_late_cleanup
++				 * switched it off at ~31.7 s ("LDO5: disabling") and mmc1 (the Capstan
++				 * rootfs) died 2 s later (r7a). Keep it on, voltage untouched.
++				 */
++				regulator-boot-on;
++				regulator-always-on;
+ 			};
+ 		};
+ 	};

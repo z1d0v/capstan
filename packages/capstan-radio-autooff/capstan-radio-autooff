@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""capstan-radio-autooff: Wi-Fi and Bluetooth turn themselves off after a while unused.
+
+Each radio has an "auto turn-off" switch (Settings > Wireless > Wi-Fi / Bluetooth). With it on, a radio that the
+user left on is switched off after idle_min (10) minutes without use, through the normal `capstan-sys wifi|bluetooth
+off` path: the chip is powered down (Wi-Fi: iwd stopped, SDIO host unbound, WLAN_EN off; Bluetooth: adapter powered
+down, bluetoothd stopped, hci rfkill soft-blocked) and the saved choice becomes "off", so it also stays off after a
+reboot. Nothing here ever switches a radio on: once off, the user turns it on again.
+
+"Unused":
+  * Wi-Fi: over the last poll, wlan0 sent less than wifi_tx_bytes_per_min and received less than
+    wifi_rx_bytes_per_min (beacon-level chatter, DHCP renewals, NTP, mDNS stay under those), no TCP connection to or
+    from one of wlan0's addresses is open or opening (an SSH session, a notes fetch, a download), and no hold is
+    active (below).
+  * Bluetooth: no device is connected (no ACL/LE link in /sys/class/bluetooth: a connected or streaming headphone
+    always has one), the adapter is not discovering (a scan or pairing from Settings), and no hold is active.
+  * Holds: /run/capstan/radio-hold/<radio>.<name>, made with `capstan-radio-autooff hold <radio> [--name N]
+    [--pid P]`. A hold counts as use while its file is younger than hold_ttl_s, or for as long as the pid written
+    in it is alive. The settings app touches one whenever its Wi-Fi or Bluetooth page is shown, so looking at the
+    page restarts the 10 minutes.
+The idle time counts awake time only (CLOCK_MONOTONIC): time spent suspended is not "unused" time.
+It starts again when a radio is switched on, when its auto turn-off is switched on, and at every use.
+Wi-Fi is never switched off while capstan-sys has it down for a suspend (/run/capstan/wifi-off-for-suspend), so the
+resume can't switch back on a radio the user would see as off.
+
+Defaults: /etc/capstan/radio-autooff.conf ([autooff] wifi = yes, bluetooth = yes: on for a fresh install). The
+user's choice from the settings switches is kept in /var/lib/capstan-radio-autooff/settings.json, which no package
+upgrade touches; the defaults only apply to a radio whose switch was never changed.
+
+  capstan-radio-autooff watch                     the daemon (capstan-radio-autooff.service, root)
+  capstan-radio-autooff status [--json]           settings, and the daemon's idle timers
+  capstan-radio-autooff set wifi|bluetooth on|off the auto turn-off switch (root; re-runs itself with sudo -n)
+  capstan-radio-autooff hold wifi|bluetooth [--name N] [--pid P]   mark a radio as in use (any user)
+
+Files: /run/capstan/radio-autooff.json (settings for the UI, rewritten only when they change),
+/run/capstan-radio-autooff/runtime.json (idle timers, every poll; outside /run/capstan so the UI's status watch
+doesn't wake for it).
+"""
+from __future__ import annotations
+
+import argparse
+import configparser
+import fcntl
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+E = os.environ.get
+CONF_PATH = E("CAPSTAN_AUTOOFF_CONF", "/etc/capstan/radio-autooff.conf")
+SETTINGS_PATH = E("CAPSTAN_AUTOOFF_SETTINGS", "/var/lib/capstan-radio-autooff/settings.json")
+STATUS_PATH = E("CAPSTAN_AUTOOFF_STATUS", "/run/capstan/radio-autooff.json")
+RUNTIME_PATH = E("CAPSTAN_AUTOOFF_RUNTIME", "/run/capstan-radio-autooff/runtime.json")
+HOLD_DIR = E("CAPSTAN_AUTOOFF_HOLD_DIR", "/run/capstan/radio-hold")
+SYS_STATE_DIR = E("CAPSTAN_AUTOOFF_SYS_STATE", "/var/lib/capstan")   # capstan-sys: wifi_enabled, bluetooth_enabled
+SUSPEND_FLAG = E("CAPSTAN_AUTOOFF_SUSPEND_FLAG", "/run/capstan/wifi-off-for-suspend")
+SYSROOT = E("CAPSTAN_AUTOOFF_SYSROOT", "")   # tests point /sys and /proc reads at a fake tree
+CAPSTAN_SYS = E("CAPSTAN_AUTOOFF_CAPSTAN_SYS", "/usr/bin/capstan-sys")
+SELF = "/usr/bin/capstan-radio-autooff"
+
+RADIOS = ("wifi", "bluetooth")
+DEFAULTS = {
+    "wifi": True,
+    "bluetooth": True,
+    "idle_min": 10.0,
+    "poll_s": 30.0,
+    "poll_idle_s": 60.0,
+    "wifi_interface": "wlan0",
+    "wifi_tx_bytes_per_min": 16384,
+    "wifi_rx_bytes_per_min": 262144,
+    "hold_ttl_s": 120.0,
+    "retry_s": 300.0,
+}
+TCP_LIVE = {"01", "02", "03"}   # ESTABLISHED, SYN_SENT, SYN_RECV
+HCI_CONN_RE = re.compile(r"^hci\d+:\d+$")
+SIOCGIFADDR = 0x8915
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def p(path):
+    return SYSROOT + path if SYSROOT else path
+
+
+def rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def atomic_write(path, text, mode=0o644):
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------------ config and settings
+def load_conf(path=None):
+    cfg = dict(DEFAULTS)
+    cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+    try:
+        with open(path or CONF_PATH) as f:
+            cp.read_string("[autooff]\n" + f.read())
+    except (OSError, configparser.Error):
+        return cfg
+    if not cp.has_section("autooff"):
+        return cfg
+    sec = cp["autooff"]
+    for key, default in DEFAULTS.items():
+        if key not in sec:
+            continue
+        try:
+            if isinstance(default, bool):
+                cfg[key] = sec.getboolean(key)
+            elif isinstance(default, int):
+                cfg[key] = int(sec.get(key))
+            elif isinstance(default, float):
+                cfg[key] = float(sec.get(key))
+            else:
+                cfg[key] = sec.get(key).strip()
+        except ValueError:
+            log(f"radio-autooff.conf: bad {key}; using {default}")
+    cfg["idle_min"] = max(1.0, cfg["idle_min"])
+    cfg["poll_s"] = max(5.0, cfg["poll_s"])
+    cfg["poll_idle_s"] = max(cfg["poll_s"], cfg["poll_idle_s"])
+    return cfg
+
+
+def read_settings(path=None):
+    """The user's own choices: {"wifi": bool, "bluetooth": bool}, only the radios whose switch was changed."""
+    try:
+        with open(path or SETTINGS_PATH) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {r: raw[r] for r in RADIOS if isinstance(raw.get(r), bool)}
+
+
+def effective(cfg, settings):
+    """Auto turn-off per radio: the user's choice, else the packaged default (on)."""
+    return {r: settings[r] if r in settings else bool(cfg[r]) for r in RADIOS}
+
+
+def status_doc(cfg, settings):
+    eff = effective(cfg, settings)
+    return {"available": True, "idle_min": cfg["idle_min"],
+            "wifi": {"auto_off": eff["wifi"], "user_set": "wifi" in settings},
+            "bluetooth": {"auto_off": eff["bluetooth"], "user_set": "bluetooth" in settings}}
+
+
+def write_status(cfg, settings, path=None):
+    """/run/capstan/radio-autooff.json for the settings app; only rewritten when its content changes."""
+    path = path or STATUS_PATH
+    text = json.dumps(status_doc(cfg, settings), sort_keys=True) + "\n"
+    if rd(path, None) == text.strip():
+        return False
+    atomic_write(path, text)
+    return True
+
+
+def save_setting(radio, on, path=None):
+    path = path or SETTINGS_PATH
+    cur = read_settings(path)
+    cur[radio] = bool(on)
+    atomic_write(path, json.dumps({**cur, "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, sort_keys=True) + "\n")
+    return cur
+
+
+# ------------------------------------------------------------------ probes (all cheap: sysfs, procfs, one busctl)
+def radio_enabled(radio):
+    """capstan-sys's saved choice: the radio is on because the user switched it on."""
+    return rd(os.path.join(SYS_STATE_DIR, f"{radio}_enabled"), "0") == "1"
+
+
+def wifi_counters(iface):
+    base = p(f"/sys/class/net/{iface}/statistics")
+    try:
+        return int(rd(f"{base}/rx_bytes")), int(rd(f"{base}/tx_bytes"))
+    except ValueError:
+        return None
+
+
+def ipv4_of(iface):
+    if SYSROOT:   # tests: a plain file with the address
+        return rd(p(f"/sys/class/net/{iface}/test_ipv4")) or None
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        raw = fcntl.ioctl(s.fileno(), SIOCGIFADDR, struct.pack("256s", iface[:15].encode()))
+        return socket.inet_ntoa(raw[20:24])
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def ipv6_of(iface):
+    """/proc/net/if_inet6 addresses of iface, as the 32-hex-digit strings /proc/net/tcp6 uses (byte-swapped per
+    32-bit word), link-local included."""
+    out = set()
+    for line in rd(p("/proc/net/if_inet6")).splitlines():
+        f = line.split()
+        if len(f) >= 6 and f[5] == iface and len(f[0]) == 32:
+            out.add(_v6_to_proc(f[0]))
+    return out
+
+
+def _v6_to_proc(hex32):
+    words = [hex32[i:i + 8] for i in range(0, 32, 8)]
+    return "".join("".join(reversed([w[j:j + 2] for j in range(0, 8, 2)])) for w in words).upper()
+
+
+def _v4_to_proc(addr):
+    return "".join(f"{int(b):02X}" for b in reversed(addr.split(".")))
+
+
+def tcp_live_on(iface):
+    """Number of TCP connections open or opening on one of iface's addresses (listening sockets don't count)."""
+    v4 = ipv4_of(iface)
+    v4hex = _v4_to_proc(v4) if v4 else None
+    v6 = ipv6_of(iface)
+    if v4hex:
+        v6.add("0000000000000000FFFF0000" + v4hex)   # v4-mapped on a dual-stack socket
+    n = 0
+    for name, want in (("tcp", {v4hex} if v4hex else set()), ("tcp6", v6)):
+        if not want:
+            continue
+        for line in rd(p(f"/proc/net/{name}")).splitlines()[1:]:
+            f = line.split()
+            if len(f) < 4:
+                continue
+            local = f[1].split(":")[0].upper()
+            if f[3] in TCP_LIVE and local in want:
+                n += 1
+    return n
+
+
+def bt_connections():
+    try:
+        return sorted(n for n in os.listdir(p("/sys/class/bluetooth")) if HCI_CONN_RE.match(n))
+    except OSError:
+        return []
+
+
+def bt_discovering(run=subprocess.run):
+    """Adapter1.Discovering on any hci adapter (a scan, or pairing from Settings)."""
+    try:
+        adapters = sorted(n for n in os.listdir(p("/sys/class/bluetooth")) if re.match(r"^hci\d+$", n))
+    except OSError:
+        return False
+    for hci in adapters:
+        try:
+            r = run(["busctl", "--system", "get-property", "org.bluez", f"/org/bluez/{hci}", "org.bluez.Adapter1",
+                     "Discovering"], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0 and r.stdout.strip() == "b true":
+            return True
+    return False
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        return True
+
+
+def active_holds(radio, ttl, now_wall=None):
+    now_wall = time.time() if now_wall is None else now_wall
+    out = []
+    try:
+        names = sorted(os.listdir(HOLD_DIR))
+    except OSError:
+        return out
+    for name in names:
+        if not (name == radio or name.startswith(radio + ".")) or ".tmp" in name:
+            continue
+        path = os.path.join(HOLD_DIR, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        pid = rd(path).split()[:1]
+        if pid and pid[0].isdigit():
+            if pid_alive(pid[0]):
+                out.append(name)
+            continue
+        if now_wall - st.st_mtime < ttl:
+            out.append(name)
+    return out
+
+
+def make_hold(radio, name="", pid=None):
+    os.makedirs(HOLD_DIR, exist_ok=True)
+    fname = radio + (f".{re.sub(r'[^A-Za-z0-9_-]', '_', name)}" if name else "")
+    path = os.path.join(HOLD_DIR, fname)
+    with open(path + f".tmp{os.getpid()}", "w") as f:
+        f.write(f"{int(pid)}\n" if pid else "")
+    os.replace(path + f".tmp{os.getpid()}", path)
+    try:
+        os.chmod(path, 0o666)
+    except OSError:
+        pass
+    return path
+
+
+# ------------------------------------------------------------------ the daemon
+class Watcher:
+    """One radio's idle timer. step() returns the reasons it was in use, or [] when idle."""
+
+    def __init__(self, radio, cfg, probe):
+        self.radio = radio
+        self.cfg = cfg
+        self.probe = probe
+        self.idle_since = None      # monotonic; None = radio off or auto turn-off off
+        self.last_counters = None   # (monotonic, rx, tx) for Wi-Fi
+        self.last_use = []
+        self.retry_at = 0.0
+        self.last_off = None
+        self.suspend_logged = False
+
+    def reset(self, now):
+        self.idle_since = now
+        self.last_counters = None
+
+    def uses(self, now):
+        """What counts as use right now (list of short reasons)."""
+        why = []
+        why += [f"hold:{h}" for h in self.probe.holds(self.radio, self.cfg["hold_ttl_s"])]
+        if self.radio == "wifi":
+            iface = self.cfg["wifi_interface"]
+            c = self.probe.counters(iface)
+            if c is not None:
+                if self.last_counters is not None:
+                    t0, rx0, tx0 = self.last_counters
+                    dt = max(1.0, now - t0)
+                    drx, dtx = c[0] - rx0, c[1] - tx0
+                    if drx >= 0 and dtx >= 0:   # negative: the interface came back (counters restart)
+                        if dtx * 60.0 / dt >= self.cfg["wifi_tx_bytes_per_min"]:
+                            why.append(f"traffic:tx {int(dtx * 60 / dt)} B/min")
+                        elif drx * 60.0 / dt >= self.cfg["wifi_rx_bytes_per_min"]:
+                            why.append(f"traffic:rx {int(drx * 60 / dt)} B/min")
+                self.last_counters = (now, c[0], c[1])
+            else:
+                self.last_counters = None
+            n = self.probe.tcp(iface)
+            if n:
+                why.append(f"tcp:{n}")
+        else:
+            conns = self.probe.bt_conns()
+            if conns:
+                why.append("connected:" + ",".join(conns))
+            elif self.probe.bt_discovering():
+                why.append("discovering")
+        return why
+
+
+class Probe:
+    """The real probes; tests swap in a fake."""
+
+    def enabled(self, radio):
+        return radio_enabled(radio)
+
+    def suspending(self):
+        return os.path.exists(SUSPEND_FLAG)
+
+    def holds(self, radio, ttl):
+        return active_holds(radio, ttl)
+
+    def counters(self, iface):
+        return wifi_counters(iface)
+
+    def tcp(self, iface):
+        return tcp_live_on(iface)
+
+    def bt_conns(self):
+        return bt_connections()
+
+    def bt_discovering(self):
+        return bt_discovering()
+
+    def switch_off(self, radio):
+        """capstan-sys <radio> off: the same path as the settings switch (saved choice off, chip powered down)."""
+        try:
+            r = subprocess.run([CAPSTAN_SYS, radio, "off"], capture_output=True, text=True, timeout=150)
+        except (OSError, subprocess.SubprocessError) as e:
+            return False, str(e)
+        if r.returncode != 0:
+            return False, (r.stderr or r.stdout).strip()[-300:]
+        try:
+            st = json.loads(r.stdout or "{}")
+            if isinstance(st, dict) and st.get("ok") is False:
+                return False, str(st.get("error") or "capstan-sys refused")
+        except ValueError:
+            pass
+        return True, ""
+
+
+class Daemon:
+    def __init__(self, probe=None, clock=time.monotonic, conf_path=None, settings_path=None, status_path=None,
+                 runtime_path=None):
+        self.probe = probe or Probe()
+        self.clock = clock
+        self.conf_path = conf_path
+        self.settings_path = settings_path
+        self.status_path = status_path
+        self.runtime_path = runtime_path
+        self.cfg = load_conf(conf_path)
+        self.watchers = {r: Watcher(r, self.cfg, self.probe) for r in RADIOS}
+        self.prev_on = {r: False for r in RADIOS}
+        self.prev_auto = {r: False for r in RADIOS}
+        self.events = []
+
+    def reload(self):
+        self.cfg = load_conf(self.conf_path)
+        for w in self.watchers.values():
+            w.cfg = self.cfg
+
+    def step(self):
+        """One poll. Returns the seconds to sleep until the next one."""
+        now = self.clock()
+        settings = read_settings(self.settings_path)
+        try:
+            write_status(self.cfg, settings, self.status_path)
+        except OSError as e:
+            log(f"status: {e}")
+        auto = effective(self.cfg, settings)
+        idle_limit = self.cfg["idle_min"] * 60.0
+        runtime = {}
+        any_live = False
+        for radio, w in self.watchers.items():
+            on = self.probe.enabled(radio)
+            if not on or not auto[radio]:
+                w.idle_since = None
+                w.last_counters = None
+                runtime[radio] = {"on": on, "auto_off": auto[radio], "idle_s": None, "off_in_s": None,
+                                  "last_auto_off": w.last_off}
+                self.prev_on[radio], self.prev_auto[radio] = on, auto[radio]
+                continue
+            any_live = True
+            if w.idle_since is None or not self.prev_on[radio] or not self.prev_auto[radio]:
+                w.reset(now)      # just switched on, auto turn-off just switched on, or daemon start
+                if radio == "wifi":
+                    w.uses(now)   # baseline for the traffic counters
+            else:
+                why = w.uses(now)
+                w.last_use = why
+                if why:
+                    w.idle_since = now
+            self.prev_on[radio], self.prev_auto[radio] = on, auto[radio]
+            idle = now - w.idle_since
+            if idle >= idle_limit and now >= w.retry_at:
+                if radio == "wifi" and self.probe.suspending():
+                    if not w.suspend_logged:
+                        log("wifi: idle, but down for a suspend; not switched off now")
+                        w.suspend_logged = True
+                else:
+                    w.suspend_logged = False
+                    ok, err = self.probe.switch_off(radio)
+                    if ok:
+                        w.last_off = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                        log(f"{radio}: off after {idle / 60:.0f} min unused (auto turn-off)")
+                        self.events.append((radio, "off"))
+                        w.idle_since = None
+                        self.prev_on[radio] = False
+                    else:
+                        w.retry_at = now + self.cfg["retry_s"]
+                        log(f"{radio}: auto turn-off failed: {err}; next try in {self.cfg['retry_s']:.0f} s")
+                        self.events.append((radio, "failed"))
+            idle_s = None if w.idle_since is None else now - w.idle_since
+            runtime[radio] = {"on": self.probe.enabled(radio), "auto_off": True,
+                              "idle_s": None if idle_s is None else round(idle_s),
+                              "off_in_s": None if idle_s is None else max(0, round(idle_limit - idle_s)),
+                              "in_use": w.last_use, "last_auto_off": w.last_off}
+        doc = {"pid": os.getpid(), "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **runtime}
+        try:
+            atomic_write(self.runtime_path or RUNTIME_PATH, json.dumps(doc, sort_keys=True) + "\n")
+        except OSError:
+            pass
+        return self.cfg["poll_s"] if any_live else self.cfg["poll_idle_s"]
+
+    def run(self):
+        """The loop. SIGTERM stops, SIGHUP re-reads the config; both are taken with sigtimedwait, so the process
+        sleeps the whole poll interval (no 1 s ticks)."""
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
+        try:
+            os.makedirs(HOLD_DIR, exist_ok=True)
+            os.chmod(HOLD_DIR, 0o1777)   # any session tool may mark a radio in use; sticky like /tmp
+        except OSError as e:
+            log(f"{HOLD_DIR}: {e}")
+        eff = effective(self.cfg, read_settings(self.settings_path))
+        log(f"started: idle {self.cfg['idle_min']:g} min; wifi auto turn-off {'on' if eff['wifi'] else 'off'}, "
+            f"bluetooth {'on' if eff['bluetooth'] else 'off'}")
+        while True:
+            try:
+                wait = self.step()
+            except Exception as e:   # noqa: BLE001  never die on one bad poll
+                log(f"poll failed: {e!r}")
+                wait = self.cfg["poll_s"]
+            info = signal.sigtimedwait({signal.SIGTERM, signal.SIGHUP, signal.SIGINT}, wait)
+            if info is None:
+                continue
+            if info.si_signo == signal.SIGHUP:
+                self.reload()
+                log("config reloaded")
+                continue
+            break
+        log("stopped")
+        return 0
+
+
+# ------------------------------------------------------------------ CLI
+def cmd_status(args):
+    cfg = load_conf()
+    settings = read_settings()
+    doc = status_doc(cfg, settings)
+    try:
+        with open(RUNTIME_PATH) as f:
+            doc["runtime"] = json.load(f)
+    except (OSError, ValueError):
+        doc["runtime"] = None
+    if args.json:
+        print(json.dumps(doc, indent=2, sort_keys=True))
+        return 0
+    rt = doc["runtime"] or {}
+    print(f"idle limit: {cfg['idle_min']:g} min (daemon {'running' if rt else 'not running'})")
+    for r in RADIOS:
+        b = doc[r]
+        x = rt.get(r) or {}
+        line = f"{r}: auto turn-off {'on' if b['auto_off'] else 'off'}{'' if b['user_set'] else ' (default)'}"
+        if x:
+            line += f"; radio {'on' if x.get('on') else 'off'}"
+            if x.get("off_in_s") is not None:
+                line += f", idle {x.get('idle_s')} s, off in {x.get('off_in_s')} s"
+            if x.get("in_use"):
+                line += f", in use: {' '.join(x['in_use'])}"
+            if x.get("last_auto_off"):
+                line += f", last auto off {x['last_auto_off']}"
+        print(line)
+    return 0
+
+
+def cmd_set(args):
+    if os.geteuid() != 0 and not E("CAPSTAN_AUTOOFF_NO_SUDO"):
+        exe = SELF if os.path.exists(SELF) else os.path.abspath(sys.argv[0])
+        r = subprocess.run(["sudo", "-n", "--", exe, "set", args.radio, args.value])
+        return r.returncode
+    on = args.value == "on"
+    settings = save_setting(args.radio, on)
+    cfg = load_conf()
+    try:
+        write_status(cfg, settings)
+    except OSError as e:
+        print(f"status: {e}", file=sys.stderr)
+    print(json.dumps({"ok": True, **status_doc(cfg, settings)}))
+    return 0
+
+
+def cmd_hold(args):
+    try:
+        path = make_hold(args.radio, args.name, args.pid)
+    except OSError as e:
+        print(f"hold: {e}", file=sys.stderr)
+        return 1
+    print(path)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="capstan-radio-autooff", description="Wi-Fi and Bluetooth auto turn-off")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("watch")
+    s = sub.add_parser("status")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("set")
+    s.add_argument("radio", choices=RADIOS)
+    s.add_argument("value", choices=("on", "off"))
+    s = sub.add_parser("hold")
+    s.add_argument("radio", choices=RADIOS)
+    s.add_argument("--name", default="")
+    s.add_argument("--pid", type=int)
+    args = ap.parse_args(argv)
+    if args.cmd == "watch":
+        return Daemon().run()
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd == "set":
+        return cmd_set(args)
+    return cmd_hold(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

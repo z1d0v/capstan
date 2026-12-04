@@ -1,0 +1,14 @@
+Capstan theme: modern (bundled fallback keys)
+
+The palette values and theme.toml keys in this directory were made
+for Capstan and are dedicated to the public domain under CC0 1.0
+(https://creativecommons.org/publicdomain/zero/1.0/).
+
+No fonts or artwork ship here. The full capstan-theme-modern package
+also carries the Inter fonts (Copyright (c) 2016 The Inter Project
+Authors, https://github.com/rsms/inter), under the SIL Open Font
+License 1.1; see fonts/OFL.txt in that package. No Sony (SST) or
+other proprietary fonts are included.
+
+This is not a Sony asset, logo or official theme, and Capstan is
+not affiliated with Sony.

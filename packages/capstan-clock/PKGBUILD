@@ -1,0 +1,33 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# capstan-clock 0.7.0-1: Capstan 0.7.0 release of 0.6.0-3.
+# capstan-clock: the clock without a battery-backed reference. At boot, a clock the RTC brought up behind the last
+# known good time is put back to it; when Wi-Fi gets a default route the time is read from ntp_servers with SNTP,
+# corrected and written to the RTC, at most once per min_interval_min (60) across reboots. Opt-in (usb = yes): the
+# same from the computer over USB (its capstan-time-server or NTP server). /etc/capstan/clock.conf turns it off.
+# 0.6.0-3 (integ/features-20261129): renumbered only (0.6.0-1/-2 were built on 27 Nov); same code as 0.6.0-2.
+# 0.6.0-2: USB off by default (usb = no): nothing can be assumed to run on the computer; Wi-Fi (NTP) and the boot
+#          guard stay on. Opt in with usb = yes once the computer runs capstan-time-server or an NTP server.
+# 0.6.0-1: first release.
+pkgname=capstan-clock
+pkgver=0.7.0
+pkgrel=2
+pkgdesc="Capstan clock: restore the time at boot, set it from NTP on Wi-Fi (or, opt-in, the computer over USB), write the RTC"
+arch=('any')
+license=('MIT')
+depends=('python' 'systemd' 'util-linux' 'iproute2' 'capstan-base')
+backup=('etc/capstan/clock.conf')
+source=('capstan-clock' 'capstan-clock.service' 'clock.conf' 'README.md' 'LICENSE')
+sha256sums=('aae8ea5ff29889f2e644d5f2be979642b79842f29eedc47482a8f67faec9834a'
+            '9db705682c051ea21e20eed84e2045058ce2f59547ddcdaa8482c41158a7ffd4'
+            '4d187a7dc94823fbfc0c83aba6f5fb8ec7af2b35729bbfb86ea222a382fb65c0'
+            '372a2cf15ca7777c719f5e62719d6fa552546b156809952e408e622bcfc79b9d'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+package() {
+  install -Dm755 capstan-clock "$pkgdir/usr/bin/capstan-clock"
+  install -Dm644 capstan-clock.service "$pkgdir/usr/lib/systemd/system/capstan-clock.service"
+  install -Dm644 clock.conf "$pkgdir/etc/capstan/clock.conf"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

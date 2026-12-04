@@ -1,0 +1,38 @@
+From 6860da08568c68e015a0986f2798e7aff5151326 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:18:08 +0000
+Subject: [PATCH 10/60] ASoC: lif-md6000-rme: add SPI id/of module tables
+
+6.18's SPI core warns when an OF-matched driver has no spi_device_id
+entry. Add one, and export both tables so the module also autoloads from
+the ecspi2 device. Probe and matching are unchanged.
+---
+ sound/soc/fsl/lif-md6000-rme.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/sound/soc/fsl/lif-md6000-rme.c b/sound/soc/fsl/lif-md6000-rme.c
+index ef2edd4ec..706573e14 100644
+--- a/sound/soc/fsl/lif-md6000-rme.c
++++ b/sound/soc/fsl/lif-md6000-rme.c
+@@ -587,6 +587,13 @@ static const struct of_device_id md6000_spi_match_table[] = {
+ 	{.compatible = "lattice,lifmd6000" },
+ 	{},
+ };
++MODULE_DEVICE_TABLE(of, md6000_spi_match_table);
++
++static const struct spi_device_id md6000_spi_ids[] = {
++	{ "lifmd6000" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, md6000_spi_ids);
+ 
+ static struct spi_driver md6000_spi_driver = {
+ 	.driver = {
+@@ -595,6 +602,7 @@ static struct spi_driver md6000_spi_driver = {
+ 		.of_match_table = md6000_spi_match_table,
+ 		.pm = &md6000_spi_pm_ops,
+ 	},
++	.id_table =	md6000_spi_ids,
+ 	.probe    =	md6000_spi_probe,
+ 	.remove   =	md6000_spi_remove,
+ 	.shutdown =	md6000_spi_shutdown,

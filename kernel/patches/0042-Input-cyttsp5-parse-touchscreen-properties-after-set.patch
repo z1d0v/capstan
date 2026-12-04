@@ -1,0 +1,43 @@
+From bc3624d37fd28703d20296212f1336a088484936 Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 23:58:31 +0000
+Subject: [PATCH 42/60] Input: cyttsp5 - parse touchscreen properties after
+ setting the axis ranges
+
+touchscreen_parse_properties() takes the inverted-axis maximum from the
+current ABS_MT_POSITION_X/Y range. cyttsp5_probe() parsed the properties
+before cyttsp5_setup_input_device() set the ranges from the sensing
+configuration, so the maximum was 0 and an inverted axis was reported as
+-x (seen on the NW-WM1AM2 with touchscreen-inverted-x/-y: -210,-929).
+Parse them in cyttsp5_setup_input_device(), after the ranges and before
+the device is registered.
+---
+ drivers/input/touchscreen/cyttsp5.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/input/touchscreen/cyttsp5.c b/drivers/input/touchscreen/cyttsp5.c
+index 071b7c9bf..ffb5392fd 100644
+--- a/drivers/input/touchscreen/cyttsp5.c
++++ b/drivers/input/touchscreen/cyttsp5.c
+@@ -393,6 +393,12 @@ static int cyttsp5_setup_input_device(struct device *dev)
+ 	input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0, MAX_AREA, 0, 0);
+ 	input_set_abs_params(ts->input, ABS_MT_TOUCH_MINOR, 0, MAX_AREA, 0, 0);
+ 
++	/*
++	 * After the axis ranges: touchscreen-inverted-x/y mirror against the max that is set here
++	 * (parsed before it, max was 0 and an inverted axis came out as -x).
++	 */
++	touchscreen_parse_properties(ts->input, true, &ts->prop);
++
+ 	error = input_mt_init_slots(ts->input, si->tch_abs[CY_TCH_T].max,
+ 				    INPUT_MT_DROP_UNUSED | INPUT_MT_DIRECT);
+ 	if (error)
+@@ -904,8 +910,6 @@ static int cyttsp5_probe(struct device *dev, struct regmap *regmap, int irq,
+ 		return error;
+ 	}
+ 
+-	touchscreen_parse_properties(ts->input, true, &ts->prop);
+-
+ 	__set_bit(EV_KEY, ts->input->evbit);
+ 	for (i = 0; i < si->num_btns; i++)
+ 		__set_bit(si->key_code[i], ts->input->keybit);

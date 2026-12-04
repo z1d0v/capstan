@@ -1,0 +1,2 @@
+[Unit]
+Description=Capstan deferred user services (started by capstan-ui-ready after the player UI is visible)

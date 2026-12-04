@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "id": "sony-nw-wm1am2",
+  "model": "NW-WM1AM2",
+  "vendor": "Sony",
+  "board": "icx1298",
+  "soc": "NXP i.MX 8M Plus",
+  "dtb": "imx8mp-icx1298",
+  "dt_compatible": ["fsl,imx8mp-evk", "fsl,imx8mp"],
+  "dt_model": "ICX1298",
+  "display": {
+    "width": 720,
+    "height": 1280,
+    "scale": 2,
+    "rotation": 0,
+    "connector": "DSI-1",
+    "panel": "ST7703",
+    "touch": "cyttsp5_mt",
+    "touch_alt": ["cyttsp5"]
+  },
+  "outputs": [
+    {"id": "se", "label": "3.5 mm", "kind": "analog", "jack_control": "jack status se"},
+    {"id": "btl", "label": "4.4 mm balanced", "kind": "analog_balanced", "jack_control": "jack status btl"}
+  ],
+  "audio": {
+    "dac": "CXD3778GF",
+    "alsa_card": "imxaudiocxd3778"
+  },
+  "radios": {
+    "wifi": {"chip": "QCA9377", "iface": "wlan0"},
+    "bluetooth": {"chip": "QCA9377", "rfkill": "qca9377-bt"}
+  },
+  "keys": [
+    {"id": "power", "code": 116, "name": "KEY_POWER", "input": "30370000.snvs:snvs-powerkey"},
+    {"id": "volume_up", "code": 115, "name": "KEY_VOLUMEUP", "input": "gpio-keys"},
+    {"id": "volume_down", "code": 114, "name": "KEY_VOLUMEDOWN", "input": "gpio-keys"},
+    {"id": "play_pause", "code": 164, "name": "KEY_PLAYPAUSE", "input": "gpio-keys"},
+    {"id": "next", "code": 163, "name": "KEY_NEXT", "input": "gpio-keys"},
+    {"id": "previous", "code": 165, "name": "KEY_PREV", "input": "gpio-keys"}
+  ],
+  "switches": [
+    {"id": "hold", "path": "/sys/bus/platform/devices/hold_switch/state"}
+  ],
+  "battery": {
+    "supply": "battery",
+    "gauge": "LC709204",
+    "charger": "bq25898-charger",
+    "charger_chip": "BQ25898",
+    "care_mode_path": "/sys/bus/i2c/devices/3-006b/care_mode",
+    "care_default": true,
+    "charge_voltage_mv": 4320,
+    "care_charge_voltage_mv": 4208
+  },
+  "backlight": {
+    "device": "pwm_backlight",
+    "max": 255,
+    "floor_pct": 5,
+    "step_pct": 5
+  },
+  "splash": {
+    "background": "/usr/share/capstan/splash/fallback-modern.pack",
+    "device_line": "NW-WM1AM2",
+    "logos": []
+  }
+}

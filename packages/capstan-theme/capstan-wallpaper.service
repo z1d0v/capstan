@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Capstan wallpaper (swaybg)
+# graphical-session.target can be reached before the compositor has a
+# Wayland socket. First start comes from capstan-wallpaper-wayland.path
+# (socket appears) and from the session start hook (sway's
+# capstan-session-start, Hyprland's hyprland.lua) after import-environment. Theme changes still go through
+# capstan-wallpaper.path -> capstan-wallpaper-refresh.service.
+# perf/boot-tier1: after the player UI's first frame (the full-screen player covers the wallpaper).
+After=graphical-session.target capstan-player-ui.service
+PartOf=graphical-session.target
+ConditionPathExists=%h/.config/capstan/theme/background
+ConditionPathExistsGlob=%t/wayland-[0-9]
+
+[Service]
+Type=simple
+# capstan-wallpaper waits for the Wayland socket, then probes the
+# compositor with `capstan-compositor wait` (bounded retries). Exit 1 if the
+# compositor never becomes ready; Restart=on-failure tries again.
+ExecStart=/usr/bin/capstan-wallpaper
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

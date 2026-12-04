@@ -1,0 +1,28 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Device package for the Sony NW-WM1AM2: /usr/share/capstan/device.json (schema 1, docs/device.md), the
+# description the shared packages read instead of hard-coding the AM2. Data only. Every shared package keeps
+# the AM2 values as fallbacks, so installing or removing this changes nothing on screen.
+pkgname=capstan-device-am2
+pkgver=0.7.0
+pkgrel=2
+pkgdesc="Capstan device description (device.json) for the Sony NW-WM1AM2"
+arch=('any')
+url="https://github.com/z1d0v/capstan"
+license=('MIT')
+provides=('capstan-device')
+conflicts=('capstan-device')
+checkdepends=('python')
+source=('device.json' 'LICENSE')
+sha256sums=('51b2a80cec327fe806aeb8d74c264302895b6015c5a264fd1401f3fb460cdffe'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+check() {
+  python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["schema"] == 1 and d["id"] == "sony-nw-wm1am2"' \
+    device.json
+}
+
+package() {
+  install -Dm644 device.json "$pkgdir/usr/share/capstan/device.json"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,103 @@
+Capstan: ReplayGain from a ".capstan-replaygain" sidecar (no tag writing)
+
+When ReplayGain is enabled and a local file has no APE ReplayGain, read the
+row for its basename from ".capstan-replaygain" in the same directory and
+submit it. Decoder plugins submit tag ReplayGain later, so tags still win.
+The parser is src/decoder/CapstanReplayGain.hxx (copied in by the PKGBUILD).
+SPDX-License-Identifier: GPL-2.0-or-later
+
+--- a/src/decoder/Thread.cxx
++++ b/src/decoder/Thread.cxx
+@@ -25,11 +25,13 @@
+ #include "util/StringCompare.hxx"
+ #include "thread/Name.hxx"
+ #include "tag/ApeReplayGain.hxx"
++#include "CapstanReplayGain.hxx"
+ #include "Log.hxx"
+ 
+ #include <stdexcept>
+ #include <functional>
+ #include <memory>
++#include <fstream>
+ 
+ static constexpr Domain decoder_thread_domain("decoder_thread");
+ 
+@@ -272,12 +274,47 @@
+  * Attempt to load replay gain data, and pass it to
+  * DecoderClient::SubmitReplayGain().
+  */
+-static void
++static bool
+ LoadReplayGain(DecoderClient &client, InputStream &is)
+ {
+ 	ReplayGainInfo info;
+-	if (replay_gain_ape_read(is, info))
+-		client.SubmitReplayGain(&info);
++	if (!replay_gain_ape_read(is, info))
++		return false;
++	client.SubmitReplayGain(&info);
++	return true;
++}
++
++/**
++ * Capstan: ReplayGain from ".capstan-replaygain" next to a local file
++ * (format in CapstanReplayGain.hxx).  Decoder plugins submit tag
++ * ReplayGain later, so tags still take precedence.
++ */
++static void
++LoadSidecarReplayGain(DecoderClient &client, Path path_fs)
++{
++	const std::string_view dir = PathTraitsFS::GetParent(path_fs.c_str());
++	std::ifstream f(std::string(dir) + "/.capstan-replaygain");
++	if (!f)
++		return;
++
++	capstan_rg::Gains g;
++	switch (capstan_rg::Find(f, PathTraitsFS::GetBase(path_fs.c_str()), g)) {
++	case capstan_rg::Result::NO_FILE_OR_HEADER:
++		FmtDebug(decoder_thread_domain, "capstan-rg: no valid header in {:?}", dir);
++		return;
++	case capstan_rg::Result::NOT_FOUND:
++		return;
++	case capstan_rg::Result::FOUND:
++		break;
++	}
++
++	if (!g.IsDefined())
++		return;
++
++	ReplayGainInfo info;
++	info.track = {g.track_gain, g.track_peak};
++	info.album = {g.album_gain, g.album_peak};
++	client.SubmitReplayGain(&info);
+ }
+ 
+ /**
+@@ -285,7 +322,7 @@
+  * the I/O overhead when the user is not interested in the feature.
+  */
+ static void
+-MaybeLoadReplayGain(DecoderBridge &bridge, InputStream &is)
++MaybeLoadReplayGain(DecoderBridge &bridge, InputStream &is, Path path_fs=nullptr)
+ {
+ 	if (!bridge.dc.LockIsReplayGainEnabled())
+ 		/* ReplayGain is disabled */
+@@ -298,7 +335,8 @@
+ 		   contain tags */
+ 		return;
+ 
+-	LoadReplayGain(bridge, is);
++	if (!LoadReplayGain(bridge, is) && !path_fs.IsNull())
++		LoadSidecarReplayGain(bridge, path_fs);
+ }
+ 
+ /**
+@@ -473,7 +511,7 @@
+ 
+ 	assert(input_stream);
+ 
+-	MaybeLoadReplayGain(bridge, *input_stream);
++	MaybeLoadReplayGain(bridge, *input_stream, path_fs);
+ 
+ 	DecodeResult result = DecodeResult::NO_PLUGIN;
+ 	for (const auto &plugin : GetEnabledDecoderPlugins()) {

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Mark this A/B slot as successfully booted
+After=multi-user.target capstan-sway.service capstan-hyprland.service
+Requires=capstan-display.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 20
+ExecStart=/usr/bin/capstan-boot-success
+
+[Install]
+WantedBy=multi-user.target

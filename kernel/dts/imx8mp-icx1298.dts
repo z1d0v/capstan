@@ -1,0 +1,1204 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Sony NW-WM1AM2 (ICX1298, production board revision 5 "PVT2"), Capstan
+ * 6.18 bring-up device tree, phase 1.
+ *
+ * Ported from Sony's GPL 5.4 tree (release 1.09.00): imx8mp-dmp1.dts,
+ * imx8mp-dmp1-ndm.dts, imx8mp-icx1298-common.dts and imx8mp-icx1298-5.dts
+ * (Copyright 2020 Sony Home Entertainment & Sound Products Inc., 2021 Sony
+ * Corporation, 2021 NXP), rewritten for mainline / NXP lf-6.18 bindings.
+ *
+ * Phase 1 = boot to a shell over USB (NCM, 10.55.0.1) from the same SD-card
+ * rootfs, plus display, touch, backlight, keys and Wi-Fi/BT where mainline
+ * drivers exist. Phase 4 (bundle-618-2) adds the audio stack (CXD3778GF on
+ * i2c3, LIF-MD6000 on ecspi2 + i2c3, SAI3/SAI5, imx-cxd3778gf card) and the
+ * Sony hold switch. Remaining Sony-only blocks are disabled; see
+ * capstan618/STUBBED.md.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/usb/pd.h>
+#include "imx8mp.dtsi"
+#include "imx8mp-nominal.dtsi"	/* Sony runs the NDM (nominal drive mode) clocks */
+
+/ {
+	model = "Sony NW-WM1AM2 (ICX1298)";
+	compatible = "sony,icx1298", "fsl,imx8mp";
+
+	chosen {
+		stdout-path = &uart2;
+	};
+
+	/*
+	 * 4 GiB LPDDR4. kexec does not take the memory node from the running
+	 * kernel: bundle/fdt-from-5.4.sh overwrites this node (and the reserved
+	 * regions below) with the values U-Boot gave the running 5.4 kernel
+	 * (/sys/firmware/fdt) before the test. These defaults are the i.MX8MP
+	 * 4 GiB map, not read from the device.
+	 */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0 0xc0000000>,
+		      <0x1 0x00000000 0 0x40000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* Cortex-M7 (Sony mcu_os keeps running) and rpmsg memory, as on 5.4. */
+		m7_reserved: m7@80000000 {
+			reg = <0 0x80000000 0 0x1000000>;
+			no-map;
+		};
+
+		rpmsg_reserved: rpmsg@55800000 {
+			reg = <0 0x55800000 0 0x800000>;
+			no-map;
+		};
+
+		vdev0vring0: vdev0vring0@55000000 {
+			reg = <0 0x55000000 0 0x8000>;
+			no-map;
+		};
+
+		vdev0vring1: vdev0vring1@55008000 {
+			reg = <0 0x55008000 0 0x8000>;
+			no-map;
+		};
+
+		vdevbuffer: vdevbuffer@55400000 {
+			compatible = "shared-dma-pool";
+			reg = <0 0x55400000 0 0x100000>;
+			no-map;
+		};
+
+		/* Sony audio DMA pool (LPA / rpmsg-i2s); the card asks for it like 5.4 did. */
+		audio_reserved: audio@81000000 {
+			reg = <0 0x81000000 0 0x10000000>;
+			no-map;
+		};
+
+		/* Sony pstore/pmem page */
+		pmem@94400000 {
+			reg = <0 0x94400000 0 0x10000>;
+			no-map;
+		};
+
+		/*
+		 * Capstan debug windows (bundle-618-6). Inside the 32 MiB that Sony's 5.4 DT reserves for the
+		 * (disabled) HiFi4 DSP at 0x92400000 and never touches, above our dsp_reserved_heap (ends 0x942effff),
+		 * below Sony's pmem page. 5.4 can read both after a warm reset (capstan-physdump.ko).
+		 *   0x94300000 +0x3f000  ramcon earlycon ring (earlycon=ramcon,0x94300000)
+		 *   0x9433f000 +0x1000   head.S boot markers (CONFIG_CAPSTAN_BOOT_MARKER_PA)
+		 *   0x94340000 +0xc0000  ramoops (pstore): console 512K, pmsg 64K, 3 x 64K dmesg records
+		 */
+		ramcon@94300000 {
+			reg = <0 0x94300000 0 0x40000>;
+			no-map;
+		};
+
+		ramoops@94340000 {
+			compatible = "ramoops";
+			reg = <0 0x94340000 0 0xc0000>;
+			record-size = <0x10000>;
+			console-size = <0x80000>;
+			pmsg-size = <0x10000>;
+			ecc-size = <0>;
+			no-map;
+		};
+
+		linux,cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0 0x10000000>;	/* 256 MiB (Sony: 880 MiB, for Android) */
+			linux,cma-default;
+		};
+	};
+
+	reg_3v3_vext: regulator-3v3-vext {
+		compatible = "regulator-fixed";
+		regulator-name = "3V3_VEXT";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	/* WLAN_EN (QCA9377 SDIO power) */
+	reg_sd1_vmmc: regulator-wlan-en {
+		compatible = "regulator-fixed";
+		regulator-name = "WLAN_EN";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio3 26 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_wl>;
+		off-on-delay-us = <20000>;
+		startup-delay-us = <100>;
+		enable-active-high;
+	};
+
+	reg_usdhc2_vmmc: regulator-usdhc2 {
+		compatible = "regulator-fixed";
+		regulator-name = "VSD_3V3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio2 19 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <100>;
+		off-on-delay-us = <12000>;
+	};
+
+	/* Codec/analogue supply; Sony keeps it always on. Left on so 5.4 state is unchanged. */
+	reg_audio_pwr: regulator-audio-pwr {
+		compatible = "regulator-fixed";
+		regulator-name = "audio-pwr";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio4 29 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+	};
+
+	/* VBUS source (BQ25898 OTG boost enable), used by the FUSB307 TCPC. */
+	reg_otg_en: regulator-otg-en {
+		compatible = "regulator-fixed";
+		regulator-name = "OTG_EN";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_otg_en>;
+		regulator-min-microvolt = <5062000>;
+		regulator-max-microvolt = <5062000>;
+		gpio = <&gpio1 17 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	/* CBTU02043 SuperSpeed orientation mux (Sony cbtu02043-icx-switch). */
+	cbtu02043 {
+		compatible = "shes,cbtu02043-icx";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_typec_mux>;
+		/* hiz-fix: absent = follow the connection state (as on 5.4) */
+		/* hiz-gpios ACTIVE_HIGH: high = Hi-Z, low = on */
+		hiz-gpios = <&gpio1 12 GPIO_ACTIVE_HIGH>;
+		/* switch-gpios ACTIVE_LOW: low = CC1 (normal), high = CC2 (reverse) */
+		switch-gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
+		orientation-switch;
+		status = "okay";
+
+		port {
+			usbc_bus_sel_acxab: endpoint {
+				remote-endpoint = <&typec_con_ss>;
+			};
+		};
+	};
+
+	/* Sony virtual USB phy: forwards the gadget's vbus_draw to the charger. */
+	usbphynop1: usbphynop1 {
+		compatible = "svs,usb-nop-xceiv-icx";
+	};
+
+	/* Panel rails: Sony drives LCD_PWRP / LCD_PWRN as plain GPIOs (pwrp first, then pwrn). */
+	reg_lcd_pwrp: regulator-lcd-pwrp {
+		compatible = "regulator-fixed";
+		regulator-name = "LCD_PWRP";
+		gpio = <&gpio3 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <5000>;
+	};
+
+	reg_lcd_pwrn: regulator-lcd-pwrn {
+		compatible = "regulator-fixed";
+		regulator-name = "LCD_PWRN";
+		gpio = <&gpio3 8 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <5000>;
+	};
+
+	/* Production boards (rev 5/6) use PWM1 + BL_EN, not the LM3630A. */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm1 0 11111 0>;
+		enable-gpios = <&gpio1 11 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_bl>;
+		post-pwm-on-delay-ms = <30>;
+		pwm-off-delay-ms = <60>;
+		/* Sony's table: 0, then 6..255 linear (index 0..255 -> duty/255). */
+		brightness-levels = <0 255>;
+		num-interpolated-steps = <255>;
+		default-brightness-level = <77>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led-status {
+			label = "status";
+			gpios = <&gpio3 16 GPIO_ACTIVE_HIGH>;
+			default-state = "keep";
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_gpio_key>;
+
+		key-play {
+			label = "play";
+			linux,code = <KEY_PLAYPAUSE>;
+			gpios = <&gpio1 24 GPIO_ACTIVE_LOW>;
+			debounce-interval = <40>;
+			wakeup-source;
+			linux,can-disable;
+		};
+
+		key-volume-up {
+			label = "volume_up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&gpio1 23 GPIO_ACTIVE_LOW>;
+			debounce-interval = <40>;
+			wakeup-source;
+			linux,can-disable;
+		};
+
+		key-volume-down {
+			label = "volume_down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&gpio1 25 GPIO_ACTIVE_LOW>;
+			debounce-interval = <40>;
+			wakeup-source;
+			linux,can-disable;
+		};
+
+		key-ff {
+			label = "ff";
+			linux,code = <KEY_NEXTSONG>;
+			gpios = <&gpio1 22 GPIO_ACTIVE_LOW>;
+			debounce-interval = <40>;
+			wakeup-source;
+			linux,can-disable;
+		};
+
+		key-fr {
+			label = "fr";
+			linux,code = <KEY_PREVIOUSSONG>;
+			gpios = <&gpio1 21 GPIO_ACTIVE_LOW>;
+			debounce-interval = <40>;
+			wakeup-source;
+			linux,can-disable;
+		};
+
+	};
+
+	/*
+	 * Sony hold switch driver (drivers/misc/hold_switch.c): keeps
+	 * /sys/bus/platform/devices/hold_switch/state and the HOLD_STATE uevent
+	 * that capstan-input uses on 5.4. The node name gives the device name.
+	 */
+	hold_switch {
+		compatible = "sony,hold_switch";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_hold>;
+		hold-gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;
+		debounce-interval = <40>;
+	};
+
+	/*
+	 * Cortex-M7 low-power playback (Sony rpmsg-i2s, LPA). No 6.18 driver
+	 * and the M7/rpmsg stack is not brought up, so it stays disabled; the
+	 * card then skips its CXD3778GF_ICX_LOW_POWER link (hw:N,2) and keeps
+	 * hw:N,0/1/3 numbered as on 5.4.
+	 */
+	rpmsg_i2s: rpmsg-i2s {
+		compatible = "sony,imx8mp-rpmsg-i2s";
+		fsl,audioindex = <0>;
+		fsl,dma-buffer-size = <0x6000000>;
+		fsl,enable-lpa;
+		power-domains = <&pgc_audio>;
+		status = "disabled";
+	};
+
+	sound-cxd3778gf {
+		compatible = "fsl,imx-audio-cxd3778gf";
+		model = "imx-audio-cxd3778gf";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_cxd3778gf>;
+		audio-cpu = <&sai3>, <&sai5>, <&rpmsg_i2s>;
+		memory-region = <&audio_reserved>;
+		audio-codec = <&cxd3778gf>;
+	};
+
+	/*
+	 * PDM microphone interface as on Sony 5.4 (card "imx-audio-micfil", capture only, unused by Capstan).
+	 * 5.4 used NXP's fsl,imx-audio-micfil machine driver; 6.18 uses the generic imx-card with the same model
+	 * string, so the ALSA card id stays "imxaudiomicfil".
+	 */
+	sound-micfil {
+		compatible = "fsl,imx-audio-card";
+		model = "imx-audio-micfil";
+
+		pri-dai-link {
+			link-name = "micfil hifi";
+			format = "i2s";
+
+			cpu {
+				sound-dai = <&micfil>;
+			};
+		};
+	};
+};
+
+#include "imx8mp-icx1298-pinctrl.dtsi"
+
+&A53_0 {
+	cpu-supply = <&buck2_reg>;
+};
+
+&A53_1 {
+	cpu-supply = <&buck2_reg>;
+};
+
+&A53_2 {
+	cpu-supply = <&buck2_reg>;
+};
+
+&A53_3 {
+	cpu-supply = <&buck2_reg>;
+};
+
+&pwm1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_pwm1>;
+	status = "okay";
+};
+
+&i2c1 {
+	/* i.MX8MP errata: keep I2C under 375 kHz (Sony) */
+	clock-frequency = <375000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c1>;
+	status = "okay";
+
+	/*
+	 * Sony's node says "nxp,pca9450" with no variant. No BUCK3 is used, so
+	 * B or C; C is the usual i.MX8MP part. Verify DEV_ID (reg 0x00) from 5.4
+	 * before the first test: `i2cget -f -y 0 0x25 0x00` (C = 0x3x, B = 0x2x).
+	 */
+	pmic: pmic@25 {
+		compatible = "nxp,pca9450c";
+		reg = <0x25>;
+		/*
+		 * bundle-618-6 debug: WDOG_B = warm reset (Sony/U-Boot: 0xa1 = cold, all rails but LDO1/2 cycled,
+		 * which wipes DRAM and with it ramcon/ramoops). U-Boot SPL programs RESET_CTRL again on every boot.
+		 */
+		nxp,wdog_b-warm-reset;
+		/*
+		 * bundle-618-7: the 6.18 driver rewrites PWRCTRL/RESET_CTRL timings at probe; pin them to
+		 * what 5.4 runs with (PWRCTRL 0x4c, RESET_CTRL debounce 50 ms) instead of driver defaults.
+		 */
+		npx,pmic-rst-b-debounce-ms = <50>;
+		nxp,pmic-on-req-on-debounce-us = <20000>;
+		nxp,pmic-on-req-off-debounce-us = <120>;
+		nxp,power-on-step-ms = <2>;
+		nxp,power-down-step-ms = <8>;
+		nxp,restart-ms = <250>;
+		interrupt-parent = <&gpio1>;
+		interrupts = <3 IRQ_TYPE_LEVEL_LOW>;
+
+		regulators {
+			buck1_reg: BUCK1 {
+				regulator-name = "BUCK1";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <2187500>;
+				regulator-boot-on;
+				regulator-always-on;
+				regulator-ramp-delay = <3125>;
+			};
+
+			buck2_reg: BUCK2 {
+				regulator-name = "BUCK2";
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <1000000>;
+				regulator-boot-on;
+				regulator-always-on;
+				regulator-ramp-delay = <3125>;
+				/*
+				 * bundle-618-7: no nxp,dvs-run/standby-voltage. Writing DVS0 = 0.95 V at
+				 * probe under-volts the A53 if 5.4 left it at 1.8 GHz (1.0 V); the OPP
+				 * table sets the voltage. The PMIC caps BUCK2 at 1.0 V (BUCK2OUT_LIMIT
+				 * 0x20 on 5.4), so does the constraint.
+				 */
+			};
+
+			buck4_reg: BUCK4 {
+				regulator-name = "BUCK4";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <3400000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			buck5_reg: BUCK5 {
+				regulator-name = "BUCK5";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <3400000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			buck6_reg: BUCK6 {
+				regulator-name = "BUCK6";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <3400000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo1_reg: LDO1 {
+				regulator-name = "LDO1";
+				regulator-min-microvolt = <1600000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo2_reg: LDO2 {
+				regulator-name = "LDO2";
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <1150000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo3_reg: LDO3 {
+				regulator-name = "LDO3";
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo4_reg: LDO4 {
+				regulator-name = "LDO4";
+				regulator-min-microvolt = <800000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			ldo5_reg: LDO5 {
+				regulator-name = "LDO5";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+				/*
+				 * bundle-618-8: LDO5 is NVCC_SD2, the microSD (usdhc2) I/O rail; the
+				 * card's 3.3/1.8 V switch is the USDHC2_VSELECT pin -> PMIC SD_VSEL.
+				 * Sony's 5.4 DT does not describe LDO5 at all, so 5.4 never touches it.
+				 * With no consumer and no always-on, 6.18's regulator_late_cleanup
+				 * switched it off at ~31.7 s ("LDO5: disabling") and mmc1 (the Capstan
+				 * rootfs) died 2 s later (r7a). Keep it on, voltage untouched.
+				 */
+				regulator-boot-on;
+				regulator-always-on;
+			};
+		};
+	};
+};
+
+&i2c2 {
+	/* I2C clock is limited to 375kHz for imx8m-plus errata */
+	clock-frequency = <375000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c2>;
+	status = "okay";
+
+	/*
+	 * Fuel gauge + the Type-C port (FUSB251 CC protector, FUSB307 TCPC),
+	 * as on 5.4. lc709204_icx runs read_only=1 by default (no writes to
+	 * the gauge).
+	 */
+	gauge: fuel-gauge@b {
+		compatible = "shes,lc709204";
+		reg = <0x0b>;
+		/* IRQ: GPIO3_IO1, falling edge (no pinctrl, as in Sony's DT) */
+		interrupt-parent = <&gpio3>;
+		interrupts = <1 IRQ_TYPE_EDGE_FALLING>;
+		initializer = <
+			0x0B 0x2125 /* APA */
+			0x12 0x0003 /* Change Of The Parameter */
+			0x1C 0x000E /* Termination current rate (0.14C) */
+			0x1E 0x000A /* ITE Offset (1.0%) */
+			0x06 0x0D6B /* TSENSE Thermistor B (3435K) */
+			0x0C 0x001E /* APT */
+			0x16 0x0001 /* Status Bit (Controls TSENSE thermistor=1) */
+			0x07 0xAA55 /* Initial RSOC */
+			0x13 0x0001 /* Alarm Low RSOC (1%) */
+			0x14 0x0D16 /* Alarm Low Cell Voltage (3.350V) */
+			0x0A 0x0000 /* Current Direction (Auto mode */
+			0x15 0x0001 /* IC Power Mode (Operational mode) */
+		>;
+		adjust_interval = <60>; /* sec */
+		shutdown_voltage = <3350000>; /* uV */
+		startup_guard_time = <90>; /* sec */
+		startup_guard_voltage = <3200000>; /* uV */
+		status_interval = <1800>; /* sec */
+		full_battery_capacity = <3000000>; /* uAh */
+	};
+
+	/* FUSB251 Type-C CC line protector */
+	fusb251_0: fusb251@28 {
+		compatible = "shes,fusb251";
+		reg = <0x28>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_typec_cc_protector0>;
+		interrupt-parent = <&gpio1>;
+		interrupts = <14 IRQ_TYPE_LEVEL_LOW>;	/* GPIO1_IO14 */
+		status = "okay";
+	};
+
+	/* FUSB307 Type-C port controller (Sony fusb307_icx + tcpm_icx). */
+	fusb307: fusb307@50 {
+		compatible = "shes,fusb307_icx";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_typec>;
+		reg = <0x50>;
+		interrupt-parent = <&gpio1>;
+		interrupts = <15 IRQ_TYPE_LEVEL_LOW>;	/* GPIO1_IO15 */
+		/* orient-by-tcpm: absent, orientation is driven by the CBTU02043 GPIOs */
+		toggling-restart = <0x00000001>;	/* restart toggling when CCx are open */
+		snk-default-current-limit = <500>;	/* mA */
+		vbus-src-suspend;
+		vbus-src-supply = <&reg_otg_en>;
+		status = "okay";
+
+		port {
+			typec_dr_sw: endpoint {
+				remote-endpoint = <&usb3_drd_sw>;
+			};
+		};
+
+		usb_con: connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			power-role = "dual";
+			data-role = "dual";
+			try-power-role = "sink";
+			pr-swap-cc-debounce =   <200>; /* ms */
+			src-vbus-ramped-up =    <250>; /* ms */
+			caps-count-max =        < 10>; /* times */
+			caps-count-enough =     < 10>; /* times */
+			typec-send-source-cap = <150>; /* ms */
+			snk-try-wait-vbus =     <250>; /* ms */
+			unattached-snk-hold =   <500>; /* ms */
+			unattached-src-hold =     <0>; /* ms */
+			src-attach-wait-hold =  <160>; /* ms */
+			src-attach-wait-hold-to-try =  <150>; /* ms */
+			src_trywait_debounce =  <160>; /* ms */
+			try-role-unattached = <0>;	/* 0: Try.SNK */
+			reject-pr-swap-source;
+			disable-pr-set-source;
+			request-max-ma;
+			vconn-to-open;
+			source-pdos = <PDO_FIXED(5000, 900,
+					PDO_FIXED_USB_COMM |
+					PDO_FIXED_SUSPEND |
+					PDO_FIXED_DUAL_ROLE |
+					PDO_FIXED_DATA_SWAP)>;
+			sink-pdos = <PDO_FIXED(5000, 500,
+					PDO_FIXED_USB_COMM |
+					PDO_FIXED_DUAL_ROLE |
+					PDO_FIXED_DATA_SWAP)>;
+			/*
+			 * Discover Identity response, values of 5.4's
+			 * VDO_ID_HEADER(host, device, UFP PDUSB peripheral,
+			 * no modal, DFP undefined, connector 0, VID 0x054c),
+			 * Cert STAT 0, VDO_PRODUCT(0x0e00, 0x0100).
+			 */
+			discover-identity-vdo = <0xd000054c 0x00000000 0x0e000100>;
+			op-sink-microwatt = <2500000>;
+			self-powered;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@1 {
+					reg = <1>;
+					typec_con_ss: endpoint {
+						remote-endpoint = <&usbc_bus_sel_acxab>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&i2c3 {
+	/* I2C clock speed is limited to 375kHz due to imx8m-plus errata */
+	clock-frequency = <375000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c3>;
+	status = "okay";
+
+	/* GPIO names/polarities exactly as Sony's DT (the driver looks them up by these names) */
+	cxd3778gf: cxd3778gf@4e {
+		compatible = "sony,cxd3778gf";
+		reg = <0x4e>;
+		au_avdd_pwr_en-gpios = <&gpio4 0 GPIO_ACTIVE_HIGH>;
+		au_se_pwr_neg2v_en-gpios = <&gpio4 3 GPIO_ACTIVE_HIGH>;
+		au_se_pwr_neg3v_en-gpios = <&gpio4 4 GPIO_ACTIVE_HIGH>;
+		au_se_pwr_pos2v_en-gpios = <&gpio4 5 GPIO_ACTIVE_HIGH>;
+		au_btl_pwr5v_en-gpios = <&gpio4 6 GPIO_ACTIVE_HIGH>;
+		au_btl_pwr7v_en-gpios = <&gpio4 7 GPIO_ACTIVE_HIGH>;
+		da_ldo_en-gpios = <&gpio4 8 GPIO_ACTIVE_HIGH>;
+		da_xrst-gpios = <&gpio4 9 GPIO_ACTIVE_HIGH>;
+		da_xint-gpios = <&gpio4 10 GPIO_ACTIVE_HIGH>;
+		da_hp_xdet-gpios = <&gpio4 13 GPIO_ACTIVE_HIGH>;
+		hp_btl_det-gpios = <&gpio4 14 GPIO_ACTIVE_HIGH>;
+		hp_se_xmute-gpios = <&gpio4 15 GPIO_ACTIVE_HIGH>;
+		hp_se_mute_cp_on-gpios = <&gpio4 16 GPIO_ACTIVE_HIGH>;
+		hp_btl_mute_off-gpios = <&gpio4 17 GPIO_ACTIVE_HIGH>;
+		hp_btl_mute_on-gpios = <&gpio4 18 GPIO_ACTIVE_HIGH>;
+		osc_fs441_en-gpios = <&gpio4 11 GPIO_ACTIVE_HIGH>;
+		osc_fs480_en-gpios = <&gpio4 12 GPIO_ACTIVE_HIGH>;
+
+		hp-debounce-interval = <50>;
+		pwm_phdly_btl = <0x03>;
+		pwm_phdly_se = <0x08>;
+	};
+
+	/* LIF-MD6000 runtime registers (the bitstream goes over ecspi2) */
+	lif_md6000_rme: lif_md6000_rme@41 {
+		compatible = "sony,lif-md6000-rme";
+		reg = <0x41>;
+	};
+};
+
+&i2c4 {
+	clock-frequency = <375000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_i2c4>;
+	status = "okay";
+
+	touchscreen@24 {
+		compatible = "cypress,tt21000";
+		reg = <0x24>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_tp>;
+		interrupt-parent = <&gpio1>;
+		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+		vdd-supply = <&reg_3v3_vext>;
+		/* Sony 5.4 cyttsp5_mt: cy,flags = <0x30> (CY_MT_FLAG_INV_X | CY_MT_FLAG_INV_Y); the controller reports
+		 * from the bottom-right corner, so both axes are mirrored to put (0,0) at the top left of the panel. */
+		touchscreen-inverted-x;
+		touchscreen-inverted-y;
+	};
+
+	/* LM3630A: present on early boards only (Sony rev 5 disables it). */
+	lm3630a: backlight@38 {
+		compatible = "ti,lm3630a";
+		reg = <0x38>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "disabled";
+
+		led@0 {
+			reg = <0>;
+			led-sources = <0 1>;
+			label = "lcd";
+			default-brightness = <77>;
+			max-brightness = <255>;
+		};
+	};
+
+	/* BMA422 accelerometer (Sony's bma4xy build, module bma4xy) */
+	accelerometer4: bma422@19 {
+		reg = <0x19>;
+		compatible = "bosch,bma4xy";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_acc>;
+		bma4xy,irq1-gpios = <&gpio3 28 GPIO_ACTIVE_LOW>;
+		bma4xy,irq2-gpios = <&gpio3 29 GPIO_ACTIVE_LOW>;
+		bma4xy,axis_map = "-x", "+y", "-z";	/* ICX1298-5 (PVT2) */
+		status = "okay";
+	};
+
+	/*
+	 * BQ25898 charger @0x6b: Sony's node as on 5.4 (PVT2 boards use the
+	 * dmp1 values) with its extcon sources. Disabled in this DTB; the
+	 * imx8mp-icx1298-charger.dtb variant enables it. The driver resets
+	 * the chip on probe and clamps to the 5.4 maxima (limit_54=1).
+	 */
+
+	charger1: charger@6b {
+		/* Charger/Boost controller. */
+		reg = <0x6b>;
+		compatible = "ti,bq25898-icx";
+		pinctrl-0 = <&pinctrl_charger1>;
+		/* IRQ: GPIO3_IO0, Fall edge sense. */
+		interrupt-parent = <&gpio3>;
+		interrupts = <0 IRQ_TYPE_EDGE_FALLING>;	/* IO0, EDGE_FALLING */
+		/* otg-en-gpios = <&gpio4 19 GPIO_ACTIVE_HIGH>; */
+		/* Link from extcon sources USB AC detector,
+		 *	Type-C detector, and USB PHY (USB state).
+		 */
+		extcon = <&usb3_phy0>, <&fusb307>, <&usbphynop1>;
+		ti,charge-current = <(1984 * 1000)>;
+		ti,charge-current-warm = <(1377 * 1000)>;
+		ti,precharge-current = <(256 * 1000)>;
+		ti,battery-regulation-voltage = <4320000>; /* 4.320V */
+		ti,battery-regulation-voltage-care = <4208000>; /* 4.208V */
+		ti,battery-regulation-voltage-warm = <4176000>; /* 4.176V */
+		ti,jeita-high-temp-voltage = <0>; /* 0mV */
+		ti,boost-max-current = <(1000 * 1000)>;
+		ti,fast-charge-timer = <12>;
+		/* bq25898_icx_charger (limit_54=Y), on since bundle-618-14: see STUBBED.md */
+		status = "okay";
+		svs,dead-battery = <3500000>; /* 3.5V */
+		svs,dead-battery-time = <3600000>; /* 3600s */
+		svs,dead-battery-prepare = <3400000>; /* 3.4V */
+		svs,soft-warm-temp-low = <440>;
+		svs,soft-warm-temp-high = <450>;
+		svs,irq-wake;
+
+		svs,charge {
+			/* @note chg-config
+			 * Don't power off when CHG_CONFIG==0.
+			 * If you power off with CHG_CONFIG==0 and dead
+			 * battery condition. BQ25898 doesn't charge
+			 * battery until battery completely discharged.
+			 * Very low voltage on Vbat can retain BQ25898
+			 * register states and states may prevent charging
+			 * battery.
+			 */
+			none {
+				en-hiz =	<0>;
+				iinlim =	<(500 * 1000)>;
+				chg-config =	<1>;
+			};
+			sdp {
+				en-hiz =	<0>;
+				iinlim =	<(100 * 1000)>;
+				chg-config =	<1>;
+			};
+			suspend-pc {
+				en-hiz =	<0>;
+				iinlim =	<(100 * 1000)>;
+				chg-config =	<1>;
+			};
+			unconfig {
+				en-hiz =	<0>;
+				iinlim =	<(100 * 1000)>;
+				chg-config =	<1>;
+			};
+			config {
+				en-hiz =	<0>;
+				iinlim =	<(500 * 1000)>;
+				chg-config =	<1>;
+			};
+			config-900 {
+				en-hiz =	<0>;
+				iinlim =	<(900 * 1000)>;
+				chg-config =	<1>;
+			};
+			dead-battery {
+				en-hiz =	<0>;
+				iinlim =	<(500 * 1000)>;
+				chg-config =	<1>;
+			};
+			cdp {
+				en-hiz =	<0>;
+				iinlim =	<(1500 * 1000)>;
+				chg-config =	<1>;
+			};
+			dcp {
+				en-hiz =	<0>;
+				iinlim =	<(1500 * 1000)>;
+				chg-config =	<1>;
+			};
+			typec-100 {
+				en-hiz =	<0>;
+				iinlim =	<(100 * 1000)>;
+				chg-config =	<1>;
+			};
+			typec-500 {
+				en-hiz =	<0>;
+				iinlim =	<(500 * 1000)>;
+				chg-config =	<1>;
+			};
+			typec-1500 {
+				en-hiz =	<0>;
+				iinlim =	<(1500 * 1000)>;
+				chg-config =	<1>;
+			};
+			typec-3000 {
+				en-hiz =	<0>;
+				iinlim =	<(2600 * 1000)>;
+				chg-config =	<1>;
+			};
+			typec-suspend {
+				en-hiz =	<0>;
+				iinlim =	<(100 * 1000)>;
+				chg-config =	<1>;
+			};
+			usb-misc {
+				en-hiz =	<0>;
+				iinlim =	<(500 * 1000)>;
+				chg-config =	<1>;
+			};
+			usb-apple {
+				en-hiz =	<0>;
+				iinlim =	<(500 * 1000)>;
+				chg-config =	<1>;
+			};
+			full-suspend {
+				en-hiz =	<0>;
+				iinlim =	<(100 * 1000)>;
+				chg-config =	<1>;
+			};
+			chrg-fault {
+				en-hiz =	<0>;
+				iinlim =	<(~0U)>; /* keep */
+				chg-config =	<1>;
+			};
+			bat-fault {
+				en-hiz =	<0>;
+				iinlim =	<(~0U)>; /* keep */
+				chg-config =	<1>;
+			};
+			no-power {
+				en-hiz =	<0>;
+				iinlim =	<(100 * 1000)>;
+				chg-config =	<1>;
+			};
+			no-power-low {
+				en-hiz =	<0>;
+				iinlim =	<(500 * 1000)>;
+				chg-config =	<1>;
+			};
+		};
+	};
+};
+
+/* LIF-MD6000 configuration port: loads dsd_rme_fw.bit (SPI burst, needs SDMA RAM scripts) */
+&ecspi2 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_ecspi2>, <&pinctrl_ecspi2_cs>, <&pinctrl_lif_md6000>;
+	num-cs = <1>;
+	status = "okay";
+
+	/* cs/en/wkup/rst are driven by the driver itself, as on 5.4 (not the controller's cs-gpios) */
+	rme_write@0 {
+		compatible = "lattice,lifmd6000";
+		spi-max-frequency = <20000000>;
+		reg = <0>;
+		cs-gpios = <&gpio5 13 GPIO_ACTIVE_HIGH>;
+		en-gpios = <&gpio5 3 GPIO_ACTIVE_HIGH>;
+		wkup-gpios = <&gpio5 5 GPIO_ACTIVE_HIGH>;
+		rst-gpios = <&gpio5 4 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+/*
+ * SAI3: hi-res PCM / native DSD / PCM-to-DSD, always clock consumer (the
+ * CXD3778GF drives BCLK). Datalines as 5.4: PCM on TX_DATA00, DSD on
+ * TX_DATA00/01 (pinctrl "dsd" muxes TXFS as DATA01). Multi-FIFO SDMA script
+ * (type 25) as Sony's "fsl,sai-multi-lane" setup; standard ALSA MSB-first DSD
+ * (runtime-overridable via snd_soc_fsl_sai.pdm_lsb_first=1 if needed).
+ */
+&sai3 {
+	pinctrl-names = "default", "dsd";
+	pinctrl-0 = <&pinctrl_cxd3778gf_hi_res>;
+	pinctrl-1 = <&pinctrl_cxd3778gf_dsd>;
+	assigned-clocks = <&clk IMX8MP_CLK_SAI3>;
+	assigned-clock-parents = <&clk IMX8MP_AUDIO_PLL2_OUT>;
+	clocks = <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_SAI3_IPG>, <&clk IMX8MP_CLK_DUMMY>,
+		 <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_SAI3_MCLK1>, <&clk IMX8MP_CLK_DUMMY>,
+		 <&clk IMX8MP_CLK_DUMMY>;
+	clock-names = "bus", "mclk0", "mclk1", "mclk2", "mclk3";
+	fsl,dataline = <1 0xff 0x03>, <2 0xff 0x03>;
+	dmas = <&sdma2 4 25 0>, <&sdma2 5 25 0>;
+	dma-names = "rx", "tx";
+	status = "okay";
+};
+
+/* SAI5: the "standard" path (SDIN2, no FPGA), asynchronous, clock consumer */
+&micfil {
+	/* Sony 5.4: SAI1_RXC/RXD0 as PDM_CLK/BIT_STREAM0, PDM clock 196.608 MHz from AUDIO_PLL1 (already its rate) */
+	#sound-dai-cells = <0>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_pdm>;
+	assigned-clocks = <&clk IMX8MP_CLK_PDM>;
+	assigned-clock-parents = <&clk IMX8MP_AUDIO_PLL1_OUT>;
+	assigned-clock-rates = <196608000>;
+	status = "okay";
+};
+
+&sai5 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_cxd3778gf_guidance>;
+	assigned-clocks = <&clk IMX8MP_CLK_SAI5>;
+	assigned-clock-parents = <&clk IMX8MP_AUDIO_PLL1_OUT>;
+	clocks = <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_SAI5_IPG>, <&clk IMX8MP_CLK_DUMMY>,
+		 <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_SAI5_MCLK1>, <&clk IMX8MP_CLK_DUMMY>,
+		 <&clk IMX8MP_CLK_DUMMY>, <&clk IMX8MP_AUDIO_PLL1_OUT>,
+		 <&clk IMX8MP_AUDIO_PLL2_OUT>;
+	clock-names = "bus", "mclk0", "mclk1", "mclk2", "mclk3", "pll8k", "pll11k";
+	fsl,sai-asynchronous;
+	status = "okay";
+};
+
+&mipi_dsi {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	samsung,esc-clock-frequency = <10000000>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "sony,icx1298-panel";
+		reg = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_panel_gpio1>, <&pinctrl_mipi_dsi_en>, <&pinctrl_panel_gpio3>;
+		/* Sony: reset-gpios ACTIVE_HIGH with "0 = in reset"; mainline asserts reset as logical 1. */
+		reset-gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+		iovcc-supply = <&reg_lcd_pwrp>;
+		vcc-supply = <&reg_lcd_pwrn>;
+		backlight = <&backlight>;
+	};
+};
+
+&lcdif1 {
+	status = "okay";
+};
+
+&gpu3d {
+	status = "okay";
+};
+
+&gpu2d {
+	status = "okay";
+};
+
+/*
+ * SNVS power key + RTC. Sony's firmware runs Trusty in the secure world and
+ * its 5.4 drivers reach SNVS through Trusty SMC fast calls (entity 53:
+ * PROBE / REGS_OP / LPCR_OP) instead of MMIO. 6.18 has no Trusty driver;
+ * snvs_pwrkey and rtc-snvs issue the same SMCs directly when an available
+ * "android,trusty-smc-v1" node exists and SMC_SNVS_PROBE answers (lf-5.4
+ * rule; otherwise they fall back to MMIO like 5.4 did). This node only
+ * selects that mode; nothing binds to it on 6.18.
+ */
+/ {
+	trusty {
+		compatible = "android,trusty-smc-v1";
+	};
+};
+
+&snvs_pwrkey {
+	/* 5.4 "btn-press-disable": LPCR BPT = 3 (no long-press power-off), MMIO as on 5.4 */
+	power-off-time-sec = <0>;
+	status = "okay";
+};
+
+&uart2 {
+	/* Debug UART (not brought out on retail boards as far as we know) */
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_uart2>;
+	status = "okay";
+};
+
+/* bundle-618-7: SDMA3 (0x30e00000) stays off as on 5.4 (unused by Linux there) */
+&sdma3 {
+	status = "disabled";
+};
+
+&uart3 {
+	/* QCA9377 Bluetooth (H4/QCA over UART3, RTS/CTS) */
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_uart3>, <&pinctrl_bt>;
+	assigned-clocks = <&clk IMX8MP_CLK_UART3>;
+	assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_80M>;
+	uart-has-rtscts;
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,qca9377-bt";
+		/* Sony qca9377_bt_rfkill: bt-power GPIO3_IO27, high = on */
+		enable-gpios = <&gpio3 27 GPIO_ACTIVE_HIGH>;
+		max-speed = <3000000>;
+	};
+};
+
+&usb3_phy0 {
+	fsl,phy-tx-preemp-amp-tune-microamp = <1800>;
+	fsl,phy-pcs-tx-swing-full-percent = <100>;	/* 5.4: fsl,phy-pcs-tx-swing-full = <0x7f> */
+	vbus-power-supply = <&fusb307>;			/* 5.4: vbus-power-source */
+	status = "okay";
+};
+
+&usb3_0 {
+	status = "okay";
+};
+
+&usb_dwc3_0 {
+	/*
+	 * As on 5.4: dual role through Sony's TCPM (usb-role-switch, FUSB307
+	 * graph link), SuperSpeed through the CBTU02043 mux. Until tcpm_icx
+	 * sets a role, dwc3 stays in its default (peripheral) role, so the
+	 * NCM gadget (10.55.0.1) works as before.
+	 */
+	dr_mode = "otg";
+	hnp-disable;
+	srp-disable;
+	adp-disable;
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	snps,usb2-lpm-disable;
+	snps,has-lpm-erratum;
+	snps,lpm-nyet-threshold = /bits/ 8 <0x0f>;
+	shes,nop-phy = <&usbphynop1>;
+	/*
+	 * extcon index 2 = FUSB307 (used by 5.4's gadget PD-adaptive code);
+	 * 0 cells are placeholders, dwc3 ignores them (as on 5.4).
+	 */
+	extcon = <0>, <0>, <&fusb307>;
+	max-power-ss5g = <900>; /* mA, USB_GADGET_ICX_SS_MAXPOWER */
+	assigned-clocks = <&clk IMX8MP_CLK_HSIO_AXI>;
+	assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_800M>;
+	assigned-clock-rates = <400000000>;
+	status = "okay";
+
+	port {
+		usb3_drd_sw: endpoint {
+			remote-endpoint = <&typec_dr_sw>;
+		};
+	};
+};
+
+/* QCA9377 Wi-Fi, SDIO (ath10k_sdio + ath10k/QCA9377/hw1.0/firmware-sdio-5.bin) */
+&usdhc1 {
+	pinctrl-names = "default", "state_100mhz", "state_200mhz";
+	pinctrl-0 = <&pinctrl_usdhc1>;
+	pinctrl-1 = <&pinctrl_usdhc1_100mhz>;
+	pinctrl-2 = <&pinctrl_usdhc1_200mhz>;
+	bus-width = <4>;
+	vmmc-supply = <&reg_sd1_vmmc>;
+	keep-power-in-suspend;
+	non-removable;
+	sdhci-caps-mask = <0x1 0x0>;	/* Sony: fsl,broken-sdr104 -> mask SDR104 */
+	status = "okay";
+};
+
+/* microSD (Capstan rootfs: AM2FAT p1, AM2ROOT p2) */
+&usdhc2 {
+	pinctrl-names = "default", "state_100mhz", "state_200mhz";
+	pinctrl-0 = <&pinctrl_usdhc2>, <&pinctrl_usdhc2_gpio>;
+	pinctrl-1 = <&pinctrl_usdhc2_100mhz>, <&pinctrl_usdhc2_gpio>;
+	pinctrl-2 = <&pinctrl_usdhc2_200mhz>, <&pinctrl_usdhc2_gpio>;
+	cd-gpios = <&gpio1 19 GPIO_ACTIVE_HIGH>;
+	vmmc-supply = <&reg_usdhc2_vmmc>;
+	bus-width = <4>;
+	keep-power-in-suspend;
+	wakeup-source;
+	status = "okay";
+};
+
+/* eMMC (Sony partitions; Capstan 6.18 tests never write it) */
+&usdhc3 {
+	pinctrl-names = "default", "state_100mhz", "state_200mhz";
+	pinctrl-0 = <&pinctrl_usdhc3>;
+	pinctrl-1 = <&pinctrl_usdhc3_100mhz>;
+	pinctrl-2 = <&pinctrl_usdhc3_200mhz>;
+	bus-width = <8>;
+	non-removable;
+	fsl,strobe-dll-delay-target = <11>;
+	status = "okay";
+};
+
+&wdog1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_wdog>;
+	fsl,ext-reset-output;
+	status = "okay";
+};
+
+/*
+ * Disabled (Sony-only drivers, ported in later phases):
+ *  - rpmsg-i2s (LPA through the Cortex-M7): disabled above; needs the M7
+ *    rpmsg stack (phase 5).
+ *  - Cortex-M7 remoteproc / rpmsg: the M7 keeps running Sony's mcu_os; Linux
+ *    must not reload or stop it, so no imx_rproc node.
+ *  - xcvr / aud2htx: unused on the AM2 in Capstan (micfil is on since bundle-618-16, as on 5.4).
+ * They are all "disabled" in imx8mp.dtsi, so nothing to override.
+ */
+
+/*
+ * Off for phase 1 because something else may own them on Sony's firmware:
+ *  - CAAM (crypto, job rings, secure memory, SNVS security violation): Sony's
+ *    5.4 never enables CONFIG_CRYPTO_DEV_FSL_CAAM; Trusty is the likely owner.
+ *  - MU1 (mailbox@30aa0000): the Cortex-M7 rpmsg channel. imx-mailbox resets
+ *    the MU control registers on probe, which would disturb Sony's mcu_os.
+ *  - busfreq (NXP DDR DVFS through ATF SIP calls): keep DDR where 5.4/ATF
+ *    left it until suspend/power work (phase 5).
+ *  - NPU, the galcore GPU subsystem node, VPUs, dewarp: unused.
+ */
+&crypto {
+	status = "disabled";
+};
+
+&caam_sm {
+	status = "disabled";
+};
+
+&irq_sec_vio {
+	status = "disabled";
+};
+
+&caam_snvs {
+	status = "disabled";
+};
+
+&mu {
+	status = "disabled";
+};
+
+&{/busfreq} {
+	status = "disabled";
+};
+
+&npu {
+	status = "disabled";
+};
+
+&mix_gpu_ml {
+	status = "disabled";
+};
+
+&vpu_v4l2 {
+	status = "disabled";
+};
+
+&vpu_g1 {
+	status = "disabled";
+};
+
+&vpu_g2 {
+	status = "disabled";
+};
+
+&vpu_vc8000e {
+	status = "disabled";
+};
+
+&dewarp {
+	status = "disabled";
+};

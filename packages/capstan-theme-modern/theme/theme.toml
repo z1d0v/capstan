@@ -1,0 +1,46 @@
+# Capstan theme manifest for Modern (canonical default & base template).
+# Icons in icons/ are auto-discovered by logical name (no [icons] table needed).
+# Fixed layout choices (stage player, full-width settings/home, covers-only album
+# grid, near-full-width mini-player, typography scale) come from capstan_ui.template.
+[theme]
+id = "modern"
+name = "Modern"
+description = "Pure black: thin Inter type, no boxes, a muted gold for small accents and a plain wallpaper that lets the cover art and the music do the work; the full-width template the other themes follow."
+author = "Capstan"
+version = "2"
+license = "CC0 1.0 (Capstan artwork) + SIL OFL 1.1 (Inter)"
+
+[fonts]
+family = "Inter"
+body_weight = 400
+title_weight = 500
+content_weight = 300
+ui = "Inter"
+ui_weight = 400
+mono = "DejaVu Sans Mono"
+mono_weight = 400
+display = "Inter"
+display_weight = 300
+
+[layout]
+radius = 22
+radius_small = 14
+border_size = 0
+button_style = "pill"
+control_style = "pads"
+progress_height = 3
+
+[capstan]
+radius_tile = 22
+border_tile = 0
+border = 0
+border_thin = 1
+pad_tile = 16
+
+[wallpaper]
+default = "pure-black"
+file = "backgrounds/01-panel"
+mode = "fill"
+options = [
+  { id = "pure-black", name = "Pure black", file = "backgrounds/01-panel" },
+]

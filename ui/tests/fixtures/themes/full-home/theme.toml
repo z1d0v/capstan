@@ -1,0 +1,20 @@
+# Test fixture: the full-width home ([look] home_style = "full") on top of
+# the modern default, with the home screen switched on and a seal. Fixture
+# only: never shipped. The seal is an original CC0 drawing (seal/seal.png,
+# made by tests/fixtures/themes/full-home/make_seal.py).
+[theme]
+id = "full-home"
+name = "Full home"
+description = "Test fixture for the full-width home with a header seal."
+author = "Capstan (test fixture)"
+version = "1"
+license = "CC0"
+inherits = "modern"
+
+[layout]
+home = true
+
+[look]
+home_style = "full"
+header_rule = true
+seal = "seal/seal.png"

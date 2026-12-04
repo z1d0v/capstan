@@ -1,0 +1,15 @@
+# Options added on top of publishing/sony_dmp_android_defconfig (y = built in, m = module, n = off).
+# Built in: needed by systemd on a plain rootfs.
+DEVTMPFS y
+DEVTMPFS_MOUNT y
+FHANDLE y
+# Modules: never change the built-in kernel beyond the three above, so the stock vendor modules keep loading.
+AUTOFS4_FS m
+EXFAT_FS m
+SQUASHFS m
+SQUASHFS_XZ y
+SQUASHFS_ZSTD y
+BTRFS_FS m
+# Wi-Fi (iwd): AF_ALG hash/cipher sockets, as modules (af_alg, algif_hash, algif_skcipher).
+CRYPTO_USER_API_HASH m
+CRYPTO_USER_API_SKCIPHER m

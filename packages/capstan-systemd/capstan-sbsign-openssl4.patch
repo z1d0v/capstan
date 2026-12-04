@@ -1,0 +1,19 @@
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Subject: sbsign: build with OpenSSL 4 (opaque ASN1_STRING)
+
+OpenSSL 4 made ASN1_STRING opaque, so systemd 259.5's sbsign no longer compiles. Hand the buffer over with
+ASN1_STRING_set0(), which takes ownership exactly as the direct field writes did (available since OpenSSL 1.1.0).
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+--- a/src/sbsign/sbsign.c
++++ b/src/sbsign/sbsign.c
+@@ -262,8 +262,7 @@
+                 return log_error_errno(SYNTHETIC_ERRNO(EIO), "Failed to get SpcPeImageData object: %s",
+                                        ERR_error_string(ERR_get_error(), NULL));
+ 
+-        idc->data->value->value.sequence->data = TAKE_PTR(peidraw);
+-        idc->data->value->value.sequence->length = peidrawsz;
++        ASN1_STRING_set0(idc->data->value->value.sequence, TAKE_PTR(peidraw), peidrawsz);
+         idc->messageDigest->digestAlgorithm->algorithm = OBJ_nid2obj(NID_sha256);
+         if (!idc->messageDigest->digestAlgorithm->algorithm)
+                 return log_error_errno(SYNTHETIC_ERRNO(EIO), "Failed to get SHA256 object: %s",

@@ -1,0 +1,2138 @@
+From a600345aa5889540398057b42289d720160fc5da Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:08:36 +0000
+Subject: [PATCH 25/60] ASoC: fsl: import the NW-WM1AM2 rpmsg-i2s LPA stack
+ (5.4 source)
+
+Sony's 5.4 copies of NXP's legacy fsl_rpmsg_i2s, imx-i2s-rpmsg and
+imx-pcm-rpmsg (Cortex-M7 low-power playback, hw:N,2), saved under
+*_icx names so they don't clash with the 6.18 fsl_rpmsg stack.
+Unmodified; not built yet.
+---
+ sound/soc/fsl/fsl_rpmsg_i2s_icx.c | 648 ++++++++++++++++++++++++
+ sound/soc/fsl/fsl_rpmsg_i2s_icx.h | 469 ++++++++++++++++++
+ sound/soc/fsl/imx-i2s-rpmsg-icx.c | 189 +++++++
+ sound/soc/fsl/imx-pcm-rpmsg-icx.c | 787 ++++++++++++++++++++++++++++++
+ 4 files changed, 2093 insertions(+)
+ create mode 100755 sound/soc/fsl/fsl_rpmsg_i2s_icx.c
+ create mode 100755 sound/soc/fsl/fsl_rpmsg_i2s_icx.h
+ create mode 100755 sound/soc/fsl/imx-i2s-rpmsg-icx.c
+ create mode 100755 sound/soc/fsl/imx-pcm-rpmsg-icx.c
+
+diff --git a/sound/soc/fsl/fsl_rpmsg_i2s_icx.c b/sound/soc/fsl/fsl_rpmsg_i2s_icx.c
+new file mode 100755
+index 000000000..46b26eda7
+--- /dev/null
++++ b/sound/soc/fsl/fsl_rpmsg_i2s_icx.c
+@@ -0,0 +1,648 @@
++/*
++ * Freescale ALSA SoC rpmsg i2s driver.
++ *
++ * Copyright 2017 NXP
++ *
++ * This program is free software, you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 2 of the License, or(at your
++ * option) any later version.
++ *
++ */
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/dmaengine.h>
++#include <linux/module.h>
++#include <linux/of_device.h>
++#include <linux/of_address.h>
++#include <linux/pm_runtime.h>
++#include <linux/rpmsg.h>
++#include <linux/slab.h>
++
++#include <sound/core.h>
++#include <sound/dmaengine_pcm.h>
++#include <sound/pcm_params.h>
++
++#include "fsl_rpmsg_i2s.h"
++#include "imx-pcm.h"
++
++#define FSL_RPMSG_I2S_RATES	(SNDRV_PCM_RATE_8000|SNDRV_PCM_RATE_16000|\
++				SNDRV_PCM_RATE_48000)
++#define FSL_RPMSG_I2S_FORMATS	SNDRV_PCM_FMTBIT_S16_LE
++
++static int i2s_send_message(struct i2s_rpmsg *msg,
++			       struct i2s_info *info)
++{
++	int err = 0;
++
++	mutex_lock(&info->tx_lock);
++	if (!info->rpdev) {
++		dev_err(info->dev, "rpmsg channel not ready, m4 image ready?\n");
++		mutex_unlock(&info->tx_lock);
++		return -EINVAL;
++	}
++
++	dev_dbg(&info->rpdev->dev, "send cmd %d\n", msg->send_msg.header.cmd);
++
++	if (!(msg->send_msg.header.type == I2S_TYPE_C))
++		reinit_completion(&info->cmd_complete);
++
++	err = rpmsg_send(info->rpdev->ept, (void *)&msg->send_msg,
++			 sizeof(struct i2s_rpmsg_s));
++	if (err) {
++		dev_err(&info->rpdev->dev, "rpmsg_send failed: %d\n", err);
++		mutex_unlock(&info->tx_lock);
++		return err;
++	}
++
++	if (!(msg->send_msg.header.type == I2S_TYPE_C)) {
++		/* wait response from rpmsg */
++		err = wait_for_completion_timeout(&info->cmd_complete,
++					  msecs_to_jiffies(RPMSG_TIMEOUT));
++		if (!err) {
++			dev_err(&info->rpdev->dev,
++					"rpmsg_send cmd %d timeout!\n",
++					msg->send_msg.header.cmd);
++			mutex_unlock(&info->tx_lock);
++			return -ETIMEDOUT;
++		}
++		memcpy(&msg->recv_msg, &info->recv_msg,
++					sizeof(struct i2s_rpmsg_r));
++		memcpy(&info->rpmsg[msg->recv_msg.header.cmd].recv_msg,
++			&msg->recv_msg, sizeof(struct i2s_rpmsg_r));
++
++		/*
++		 * Reset the buffer pointer to be zero, actully we have
++		 * set the buffer pointer to be zero in imx_rpmsg_terminate_all
++		 * But if there is timer task queued in queue, after it is
++		 * executed the buffer pointer will be changed, so need to
++		 * reset it again with TERMINATE command.
++		 */
++
++		switch (msg->send_msg.header.cmd) {
++		case I2S_TX_TERMINATE:
++			info->rpmsg[I2S_TX_POINTER].recv_msg.param.buffer_offset = 0;
++			break;
++		case I2S_RX_TERMINATE:
++			info->rpmsg[I2S_RX_POINTER].recv_msg.param.buffer_offset = 0;
++			break;
++		default:
++			break;
++		}
++	}
++
++	dev_dbg(&info->rpdev->dev, "cmd:%d, resp %d\n",
++						msg->send_msg.header.cmd,
++						info->recv_msg.param.resp);
++	mutex_unlock(&info->tx_lock);
++
++	return 0;
++}
++
++static const unsigned int fsl_rpmsg_rates[] = {
++	8000, 11025, 16000, 22050, 44100,
++	32000, 48000, 96000, 88200, 176400, 192000,
++	352800, 384000, 705600, 768000, 1411200, 2822400,
++};
++
++static const struct snd_pcm_hw_constraint_list fsl_rpmsg_rate_constraints = {
++	.count = ARRAY_SIZE(fsl_rpmsg_rates),
++	.list = fsl_rpmsg_rates,
++};
++
++static int fsl_rpmsg_startup(struct snd_pcm_substream *substream,
++		struct snd_soc_dai *cpu_dai)
++{
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info *i2s_info = &rpmsg_i2s->i2s_info;
++	int ret;
++
++	ret = snd_pcm_hw_constraint_list(substream->runtime, 0,
++			SNDRV_PCM_HW_PARAM_RATE, &fsl_rpmsg_rate_constraints);
++
++	i2s_info->rpmsg_wakeup_source = wakeup_source_register(cpu_dai->dev,
++			"lpa_rpmsg_wakeup_source");
++	if (i2s_info->rpmsg_wakeup_source == NULL) {
++		dev_err(cpu_dai->dev, "rpmsg wakeup source register failed\n");
++		return -ENOMEM;
++	}
++	return ret;
++}
++
++static void fsl_rpmsg_shutdown(struct snd_pcm_substream *substream,
++		struct snd_soc_dai *cpu_dai)
++{
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info *i2s_info = &rpmsg_i2s->i2s_info;
++
++	if (i2s_info->rpmsg_wakeup_source){
++		wakeup_source_unregister(i2s_info->rpmsg_wakeup_source);
++		i2s_info->rpmsg_wakeup_source = NULL;
++	}
++}
++
++static int fsl_rpmsg_set_dai_fmt(struct snd_soc_dai *cpu_dai, unsigned int fmt)
++{
++	struct fsl_rpmsg_i2s       *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info            *i2s_info =  &rpmsg_i2s->i2s_info;
++
++	struct i2s_rpmsg *rpmsg;
++
++	rpmsg_i2s->dai_format = fmt;
++
++	rpmsg = &i2s_info->rpmsg[I2S_SAI_FORMAT];
++	rpmsg->send_msg.header.cmd = I2S_SAI_FORMAT;
++	rpmsg->send_msg.param.dai_format = fmt;
++
++	i2s_send_message(rpmsg, i2s_info);
++	return 0;
++}
++
++static int fsl_rpmsg_hw_params(struct snd_pcm_substream *substream,
++			       struct snd_pcm_hw_params *params,
++			       struct snd_soc_dai *dai)
++{
++	struct fsl_rpmsg_i2s *rpmsg_i2s = snd_soc_dai_get_drvdata(dai);
++	struct clk *p = rpmsg_i2s->mclk, *pll = 0, *npll = 0;
++	unsigned int rate = params_rate(params);
++	int ret;
++
++	if((rpmsg_i2s->mclk == NULL) ||  
++     	   (rpmsg_i2s->dai_format & SND_SOC_DAIFMT_MASTER_MASK)	== SND_SOC_DAIFMT_CBM_CFM )
++		return 0;
++
++	while (p && rpmsg_i2s->pll8k && rpmsg_i2s->pll11k) {
++		struct clk *pp = clk_get_parent(p);
++
++		if (clk_is_match(pp, rpmsg_i2s->pll8k) ||
++		    clk_is_match(pp, rpmsg_i2s->pll11k)) {
++			pll = pp;
++			break;
++		}
++		p = pp;
++	}
++
++	if (pll) {
++		npll = (do_div(rate, 8000) ? rpmsg_i2s->pll11k :
++			rpmsg_i2s->pll8k);
++		if (!clk_is_match(pll, npll)) {
++			ret = clk_set_parent(p, npll);
++			if (ret < 0)
++				dev_warn(dai->dev,
++					 "failed to set parent %s: %d\n",
++					 __clk_get_name(npll), ret);
++		}
++	}
++
++	ret = clk_prepare_enable(rpmsg_i2s->mclk);
++	if (ret)
++		dev_err(dai->dev, "failed to enable mclk: %d\n", ret);
++
++	return ret;
++}
++
++static int fsl_rpmsg_hw_free(struct snd_pcm_substream *substream,
++			     struct snd_soc_dai *dai)
++{
++	struct fsl_rpmsg_i2s *rpmsg_i2s = snd_soc_dai_get_drvdata(dai);
++
++	if((rpmsg_i2s->mclk == NULL) &&  
++     	   (rpmsg_i2s->dai_format & SND_SOC_DAIFMT_MASTER_MASK)	!= SND_SOC_DAIFMT_CBM_CFM )
++		clk_disable_unprepare(rpmsg_i2s->mclk);
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops fsl_rpmsg_dai_ops = {
++	.startup	= fsl_rpmsg_startup,
++        .shutdown       = fsl_rpmsg_shutdown,
++	.set_fmt	= fsl_rpmsg_set_dai_fmt,
++	.hw_params	= fsl_rpmsg_hw_params,
++	.hw_free	= fsl_rpmsg_hw_free,
++};
++
++static struct snd_soc_dai_driver fsl_rpmsg_i2s_dai = {
++	.playback = {
++		.stream_name = "CPU-Playback",
++		.channels_min = 2,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_KNOT,
++		.formats = FSL_RPMSG_I2S_FORMATS,
++	},
++	.capture = {
++		.stream_name = "CPU-Capture",
++		.channels_min = 2,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_KNOT,
++		.formats = FSL_RPMSG_I2S_FORMATS,
++	},
++	.symmetric_rates      = 1,
++	.symmetric_channels   = 1,
++	.symmetric_samplebits = 1,
++	.ops = &fsl_rpmsg_dai_ops,
++};
++
++static const struct snd_soc_component_driver fsl_component = {
++	.name           = "fsl-rpmsg-i2s",
++};
++
++static const struct of_device_id fsl_rpmsg_i2s_ids[] = {
++	{ .compatible = "fsl,imx7ulp-rpmsg-i2s"},
++	{ .compatible = "fsl,imx8mq-rpmsg-i2s"},
++	{ .compatible = "fsl,imx8qxp-rpmsg-i2s"},
++	{ .compatible = "fsl,imx8qm-rpmsg-i2s"},
++	{ .compatible = "fsl,imx8mn-rpmsg-i2s"},
++	{ .compatible = "fsl,imx8mp-rpmsg-i2s"},
++	{ .compatible = "fsl,imx8mp-pcm512x-rpmsg-i2s"},
++	{ .compatible = "sony,imx8mp-rpmsg-i2s"},
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, fsl_rpmsg_i2s_ids);
++
++static void rpmsg_i2s_work(struct work_struct *work)
++{
++	struct work_of_rpmsg *work_of_rpmsg;
++	struct i2s_info *i2s_info;
++	bool is_period_done = false;
++	unsigned long flags;
++	struct i2s_rpmsg msg;
++
++	work_of_rpmsg = container_of(work, struct work_of_rpmsg, work);
++	i2s_info = work_of_rpmsg->i2s_info;
++
++	spin_lock_irqsave(&i2s_info->lock[0], flags);
++	if (i2s_info->period_done_msg_enabled[0]) {
++		memcpy(&msg, &i2s_info->period_done_msg[0], sizeof(struct i2s_rpmsg_s));
++		i2s_info->period_done_msg_enabled[0] = false;
++		spin_unlock_irqrestore(&i2s_info->lock[0], flags);
++
++		i2s_send_message(&msg, i2s_info);
++		if (i2s_info->buffer_full[0]) {
++			if (i2s_info->rpmsg_wakeup_source != NULL)
++				__pm_relax(i2s_info->rpmsg_wakeup_source);
++		}
++
++	} else
++		spin_unlock_irqrestore(&i2s_info->lock[0], flags);
++
++	if (i2s_info->period_done_msg_enabled[1]) {
++		i2s_send_message(&i2s_info->period_done_msg[1], i2s_info);
++		i2s_info->period_done_msg_enabled[1] = false;
++	}
++
++	if (work_of_rpmsg->msg.send_msg.header.type == I2S_TYPE_C &&
++	       (work_of_rpmsg->msg.send_msg.header.cmd == I2S_TX_PERIOD_DONE ||
++		work_of_rpmsg->msg.send_msg.header.cmd == I2S_RX_PERIOD_DONE))
++		is_period_done = true;
++
++	if (!is_period_done)
++		i2s_send_message(&work_of_rpmsg->msg, i2s_info);
++
++	spin_lock_irqsave(&i2s_info->wq_lock, flags);
++	i2s_info->work_read_index++;
++	i2s_info->work_read_index %= WORK_MAX_NUM;
++	spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++}
++
++static int fsl_rpmsg_i2s_probe(struct platform_device *pdev)
++{
++	struct device_node *np     = pdev->dev.of_node;
++	struct fsl_rpmsg_i2s         *rpmsg_i2s;
++	struct i2s_info              *i2s_info;
++	int audioindex = 0;
++	int ret;
++	int i;
++
++	rpmsg_i2s = devm_kzalloc(&pdev->dev, sizeof(struct fsl_rpmsg_i2s),
++								GFP_KERNEL);
++	if (!rpmsg_i2s)
++		return -ENOMEM;
++
++	rpmsg_i2s->pdev = pdev;
++	i2s_info =  &rpmsg_i2s->i2s_info;
++
++	ret = of_property_read_u32(np, "fsl,audioindex", &audioindex);
++	if (ret)
++		audioindex = 0;
++
++	/* Setup work queue */
++	i2s_info->rpmsg_wq = alloc_ordered_workqueue("rpmsg_i2s", WQ_HIGHPRI | WQ_UNBOUND | WQ_FREEZABLE);
++	if (i2s_info->rpmsg_wq == NULL) {
++		dev_err(&pdev->dev, "workqueue create failed\n");
++		return -ENOMEM;
++	}
++
++	i2s_info->work_write_index = 1;
++	i2s_info->send_message = i2s_send_message;
++
++	for (i = 0; i < WORK_MAX_NUM; i++) {
++		INIT_WORK(&i2s_info->work_list[i].work, rpmsg_i2s_work);
++		i2s_info->work_list[i].i2s_info = i2s_info;
++	}
++
++	for (i = 0; i < I2S_CMD_MAX_NUM ; i++) {
++		i2s_info->rpmsg[i].send_msg.header.cate  = IMX_RPMSG_AUDIO;
++		i2s_info->rpmsg[i].send_msg.header.major = IMX_RMPSG_MAJOR;
++		i2s_info->rpmsg[i].send_msg.header.minor = IMX_RMPSG_MINOR;
++		i2s_info->rpmsg[i].send_msg.header.type  = I2S_TYPE_A;
++		i2s_info->rpmsg[i].send_msg.param.audioindex = audioindex;
++	}
++
++	mutex_init(&i2s_info->tx_lock);
++	mutex_init(&i2s_info->i2c_lock);
++	spin_lock_init(&i2s_info->lock[0]);
++	spin_lock_init(&i2s_info->lock[1]);
++	spin_lock_init(&i2s_info->wq_lock);
++
++	if (of_device_is_compatible(pdev->dev.of_node,
++				    "fsl,imx7ulp-rpmsg-i2s")) {
++		rpmsg_i2s->codec_wm8960 = 1;
++		rpmsg_i2s->version = 1;
++		rpmsg_i2s->rates = SNDRV_PCM_RATE_8000 |
++				SNDRV_PCM_RATE_16000 |
++				SNDRV_PCM_RATE_48000;
++		rpmsg_i2s->formats =  SNDRV_PCM_FMTBIT_S16_LE;
++		fsl_rpmsg_i2s_dai.playback.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.playback.formats = rpmsg_i2s->formats;
++		fsl_rpmsg_i2s_dai.capture.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.capture.formats = rpmsg_i2s->formats;
++	}
++
++	if (of_device_is_compatible(pdev->dev.of_node,
++				    "fsl,imx8qxp-rpmsg-i2s")) {
++		rpmsg_i2s->codec_wm8960 = 1 + (1 << 16);
++		rpmsg_i2s->version = 1;
++		rpmsg_i2s->codec_cs42888 = 1 + (2 << 16);
++	}
++
++	if (of_device_is_compatible(pdev->dev.of_node,
++				    "fsl,imx8qm-rpmsg-i2s")) {
++		rpmsg_i2s->codec_wm8960 = 0;
++		rpmsg_i2s->version = 1;
++		rpmsg_i2s->codec_cs42888 = 1 + (0 << 16);
++	}
++
++	if (of_device_is_compatible(pdev->dev.of_node,
++				    "fsl,imx8mq-rpmsg-i2s")) {
++		rpmsg_i2s->codec_dummy = 0;
++		rpmsg_i2s->codec_ak4497 = 1;
++		rpmsg_i2s->version = 2;
++		rpmsg_i2s->rates = SNDRV_PCM_RATE_KNOT;
++		rpmsg_i2s->formats = SNDRV_PCM_FMTBIT_S16_LE |
++					SNDRV_PCM_FMTBIT_S24_LE |
++					SNDRV_PCM_FMTBIT_S32_LE |
++					SNDRV_PCM_FMTBIT_DSD_U8 |
++					SNDRV_PCM_FMTBIT_DSD_U16_LE |
++					SNDRV_PCM_FMTBIT_DSD_U32_LE;
++
++		fsl_rpmsg_i2s_dai.playback.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.playback.formats = rpmsg_i2s->formats;
++		fsl_rpmsg_i2s_dai.capture.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.capture.formats = rpmsg_i2s->formats;
++	}
++
++	if (of_device_is_compatible(pdev->dev.of_node,
++				    "fsl,imx8mn-rpmsg-i2s")) {
++		rpmsg_i2s->codec_dummy = 1;
++		rpmsg_i2s->version = 2;
++		rpmsg_i2s->rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
++				   SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_88200 |
++				   SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_176400 |
++				   SNDRV_PCM_RATE_192000;
++		rpmsg_i2s->formats = SNDRV_PCM_FMTBIT_S16_LE |
++					SNDRV_PCM_FMTBIT_S24_LE |
++					SNDRV_PCM_FMTBIT_S32_LE;
++
++		fsl_rpmsg_i2s_dai.playback.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.playback.formats = rpmsg_i2s->formats;
++		fsl_rpmsg_i2s_dai.capture.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.capture.formats = rpmsg_i2s->formats;
++	}
++
++	if (of_device_is_compatible(pdev->dev.of_node,
++				    "fsl,imx8mp-rpmsg-i2s")) {
++		rpmsg_i2s->codec_wm8960 = 1;
++		rpmsg_i2s->codec_in_dt = 1;
++		rpmsg_i2s->version = 2;
++		rpmsg_i2s->rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
++				   SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_88200 |
++				   SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_176400 |
++				   SNDRV_PCM_RATE_192000;
++		rpmsg_i2s->formats = SNDRV_PCM_FMTBIT_S16_LE |
++					SNDRV_PCM_FMTBIT_S24_LE |
++					SNDRV_PCM_FMTBIT_S32_LE;
++
++		fsl_rpmsg_i2s_dai.playback.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.playback.formats = rpmsg_i2s->formats;
++		fsl_rpmsg_i2s_dai.capture.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.capture.formats = rpmsg_i2s->formats;
++	}
++	if (of_device_is_compatible(pdev->dev.of_node,
++				    "fsl,imx8mp-pcm512x-rpmsg-i2s")) {
++		rpmsg_i2s->codec_pcm512x = 1;
++		rpmsg_i2s->codec_in_dt = 1;
++		rpmsg_i2s->version = 2;
++		rpmsg_i2s->rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
++				   SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_88200 |
++				   SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_176400 |
++				   SNDRV_PCM_RATE_192000| SNDRV_PCM_RATE_384000;
++		rpmsg_i2s->formats = SNDRV_PCM_FMTBIT_S16_LE |
++					SNDRV_PCM_FMTBIT_S24_LE |
++					SNDRV_PCM_FMTBIT_S32_LE;
++
++		fsl_rpmsg_i2s_dai.playback.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.playback.formats = rpmsg_i2s->formats;
++		fsl_rpmsg_i2s_dai.capture.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.capture.formats = rpmsg_i2s->formats;
++	}
++
++	if (of_device_is_compatible(pdev->dev.of_node,
++				"sony,imx8mp-rpmsg-i2s")) {
++		rpmsg_i2s->codec_dummy = 1;
++		rpmsg_i2s->codec_in_dt = 1;
++		rpmsg_i2s->version = 2;
++		rpmsg_i2s->rates = SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 |
++				   SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_88200 |
++				   SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_176400 |
++				   SNDRV_PCM_RATE_192000 | SNDRV_PCM_RATE_352800 |
++				   SNDRV_PCM_RATE_384000;
++		rpmsg_i2s->formats = SNDRV_PCM_FMTBIT_S16_LE |
++					SNDRV_PCM_FMTBIT_S24_LE |
++					SNDRV_PCM_FMTBIT_S32_LE;
++
++		fsl_rpmsg_i2s_dai.playback.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.playback.formats = rpmsg_i2s->formats;
++		fsl_rpmsg_i2s_dai.capture.rates = rpmsg_i2s->rates;
++		fsl_rpmsg_i2s_dai.capture.formats = rpmsg_i2s->formats;
++	}
++
++	if (of_property_read_bool(pdev->dev.of_node, "fsl,enable-lpa"))
++		rpmsg_i2s->enable_lpa = 1;
++
++	if (of_property_read_u32(np, "fsl,dma-buffer-size",
++					&i2s_info->prealloc_buffer_size))
++		i2s_info->prealloc_buffer_size = IMX_DEFAULT_DMABUF_SIZE;
++
++	rpmsg_i2s->ipg = devm_clk_get(&pdev->dev, "ipg");
++	if (IS_ERR(rpmsg_i2s->ipg))
++		rpmsg_i2s->ipg = NULL;
++
++	rpmsg_i2s->mclk = devm_clk_get(&pdev->dev, "mclk");
++	if (IS_ERR(rpmsg_i2s->mclk))
++		rpmsg_i2s->mclk = NULL;
++
++	rpmsg_i2s->dma = devm_clk_get(&pdev->dev, "dma");
++	if (IS_ERR(rpmsg_i2s->dma))
++		rpmsg_i2s->dma = NULL;
++
++	rpmsg_i2s->ocrama = devm_clk_get(&pdev->dev, "ocrama");
++	if (IS_ERR(rpmsg_i2s->ocrama))
++		rpmsg_i2s->ocrama = NULL;
++
++	rpmsg_i2s->pll8k = devm_clk_get(&pdev->dev, "pll8k");
++	if (IS_ERR(rpmsg_i2s->pll8k))
++		rpmsg_i2s->pll8k = NULL;
++
++	rpmsg_i2s->pll11k = devm_clk_get(&pdev->dev, "pll11k");
++	if (IS_ERR(rpmsg_i2s->pll11k))
++		rpmsg_i2s->pll11k = NULL;
++
++	platform_set_drvdata(pdev, rpmsg_i2s);
++	pm_runtime_enable(&pdev->dev);
++
++	ret = devm_snd_soc_register_component(&pdev->dev, &fsl_component,
++			&fsl_rpmsg_i2s_dai, 1);
++	if (ret)
++		return ret;
++
++	return imx_rpmsg_platform_register(&pdev->dev);
++}
++
++static int fsl_rpmsg_i2s_remove(struct platform_device *pdev)
++{
++	struct fsl_rpmsg_i2s *rpmsg_i2s = platform_get_drvdata(pdev);
++	struct i2s_info      *i2s_info  = &rpmsg_i2s->i2s_info;
++
++	if (i2s_info->rpmsg_wq)
++		destroy_workqueue(i2s_info->rpmsg_wq);
++
++	return 0;
++}
++
++#ifdef CONFIG_PM
++static int fsl_rpmsg_i2s_runtime_resume(struct device *dev)
++{
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_prepare_enable(rpmsg_i2s->ipg);
++	if (ret) {
++		dev_err(dev, "failed to enable ipg clock: %d\n", ret);
++		goto ipg_err;
++	}
++
++	ret = clk_prepare_enable(rpmsg_i2s->dma);
++	if (ret < 0) {
++		dev_err(dev, "Failed to enable dma clock %d\n", ret);
++		goto dma_err;
++	}
++
++	ret = clk_prepare_enable(rpmsg_i2s->ocrama);
++	if (ret < 0) {
++		dev_err(dev, "Failed to enable ocrama clock %d\n", ret);
++		goto ocrama_err;
++	}
++
++	pm_qos_add_request(&rpmsg_i2s->pm_qos_req, PM_QOS_CPU_DMA_LATENCY, 0);
++	return 0;
++
++ocrama_err:
++	clk_disable_unprepare(rpmsg_i2s->dma);
++dma_err:
++	clk_disable_unprepare(rpmsg_i2s->ipg);
++ipg_err:
++	return ret;
++}
++
++static int fsl_rpmsg_i2s_runtime_suspend(struct device *dev)
++{
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(dev);
++
++	pm_qos_remove_request(&rpmsg_i2s->pm_qos_req);
++
++	clk_disable_unprepare(rpmsg_i2s->ocrama);
++	clk_disable_unprepare(rpmsg_i2s->dma);
++	clk_disable_unprepare(rpmsg_i2s->ipg);
++
++	return 0;
++}
++#endif
++
++#ifdef CONFIG_PM_SLEEP
++static int fsl_rpmsg_i2s_suspend(struct device *dev)
++{
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(dev);
++	struct i2s_info  *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg *rpmsg_tx;
++	struct i2s_rpmsg *rpmsg_rx;
++
++	rpmsg_tx = &i2s_info->rpmsg[I2S_TX_SUSPEND];
++	rpmsg_rx = &i2s_info->rpmsg[I2S_RX_SUSPEND];
++
++	rpmsg_tx->send_msg.header.cmd = I2S_TX_SUSPEND;
++	i2s_send_message(rpmsg_tx, i2s_info);
++
++	rpmsg_rx->send_msg.header.cmd = I2S_RX_SUSPEND;
++	i2s_send_message(rpmsg_rx, i2s_info);
++
++	return 0;
++}
++
++static int fsl_rpmsg_i2s_resume(struct device *dev)
++{
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(dev);
++	struct i2s_info  *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg *rpmsg_tx;
++	struct i2s_rpmsg *rpmsg_rx;
++
++	if (i2s_info->rpmsg_wakeup_source != NULL){
++		__pm_stay_awake(i2s_info->rpmsg_wakeup_source);
++	}
++
++	rpmsg_tx = &i2s_info->rpmsg[I2S_TX_RESUME];
++	rpmsg_rx = &i2s_info->rpmsg[I2S_RX_RESUME];
++
++	rpmsg_tx->send_msg.header.cmd = I2S_TX_RESUME;
++	i2s_send_message(rpmsg_tx, i2s_info);
++
++	rpmsg_rx->send_msg.header.cmd = I2S_RX_RESUME;
++	i2s_send_message(rpmsg_rx, i2s_info);
++
++	return 0;
++}
++#endif /* CONFIG_PM_SLEEP */
++
++static const struct dev_pm_ops fsl_rpmsg_i2s_pm_ops = {
++	SET_RUNTIME_PM_OPS(fsl_rpmsg_i2s_runtime_suspend,
++			   fsl_rpmsg_i2s_runtime_resume,
++			   NULL)
++	SET_SYSTEM_SLEEP_PM_OPS(fsl_rpmsg_i2s_suspend, fsl_rpmsg_i2s_resume)
++};
++
++static struct platform_driver fsl_rpmsg_i2s_driver = {
++	.probe  = fsl_rpmsg_i2s_probe,
++	.remove	= fsl_rpmsg_i2s_remove,
++	.driver = {
++		.name = "fsl-rpmsg-i2s",
++		.pm = &fsl_rpmsg_i2s_pm_ops,
++		.of_match_table = fsl_rpmsg_i2s_ids,
++	},
++};
++
++module_platform_driver(fsl_rpmsg_i2s_driver);
++
++MODULE_DESCRIPTION("Freescale Soc rpmsg_i2s Interface");
++MODULE_AUTHOR("Shengjiu Wang <shengjiu.wang@freescale.com>");
++MODULE_ALIAS("platform:fsl-rpmsg_i2s");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/fsl/fsl_rpmsg_i2s_icx.h b/sound/soc/fsl/fsl_rpmsg_i2s_icx.h
+new file mode 100755
+index 000000000..76adc3474
+--- /dev/null
++++ b/sound/soc/fsl/fsl_rpmsg_i2s_icx.h
+@@ -0,0 +1,469 @@
++/*
++ * Copyright 2017 NXP
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ ******************************************************************************
++ * communication stack of audio with rpmsg
++ ******************************************************************************
++ * Packet structure:
++ *   A SRTM message consists of a 10 bytes header followed by 0~N bytes of data
++ *
++ *   +---------------+-------------------------------+
++ *   |               |            Content            |
++ *   +---------------+-------------------------------+
++ *   |  Byte Offset  | 7   6   5   4   3   2   1   0 |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |       0       |           Category            |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |     1 ~ 2     |           Version             |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |       3       |             Type              |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |       4       |           Command             |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |       5       |           Reserved0           |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |       6       |           Reserved1           |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |       7       |           Reserved2           |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |       8       |           Reserved3           |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |       9       |           Reserved4           |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |       10      |            DATA 0             |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   :   :   :   :   :   :   :   :   :   :   :   :   :
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *   |   N + 10 - 1  |            DATA N-1           |
++ *   +---------------+---+---+---+---+---+---+---+---+
++ *
++ *   +----------+------------+------------------------------------------------+
++ *   |  Field   |    Byte    |                                                |
++ *   +----------+------------+------------------------------------------------+
++ *   | Category |     0      | The destination category.                      |
++ *   +----------+------------+------------------------------------------------+
++ *   | Version  |   1 ~ 2    | The category version of the sender of the      |
++ *   |          |            | packet.                                        |
++ *   |          |            | The first byte represent the major version of  |
++ *   |          |            | the packet.The second byte represent the minor |
++ *   |          |            | version of the packet.                         |
++ *   +----------+------------+------------------------------------------------+
++ *   |  Type    |     3      | The message type of current message packet.    |
++ *   +----------+------------+------------------------------------------------+
++ *   | Command  |     4      | The command byte sent to remote processor/SoC. |
++ *   +----------+------------+------------------------------------------------+
++ *   | Reserved |   5 ~ 9    | Reserved field for future extension.           |
++ *   +----------+------------+------------------------------------------------+
++ *   | Data     |     N      | The data payload of the message packet.        |
++ *   +----------+------------+------------------------------------------------+
++ *
++ * Audio control:
++ *   SRTM Audio Control Category Request Command Table:
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |  Category  | Version | Type | Command | Data                          | Function                                       |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x00   | Data[0]: Audio Device Index   | Open an Audio TX Instance.                     |
++ *       |            |         |      |         | Data[1]:     format           |                                                |
++ *       |            |         |      |         | Data[2]:     channels         |                                                |
++ *       |            |         |      |         | Data[3-6]:   samplerate       |                                                |
++ *       |            |         |      |         | Data[7-10]:  buffer_addr      |                                                |
++ *       |            |         |      |         | Data[11-14]: buffer_size      |                                                |
++ *       |            |         |      |         | Data[15-18]: period_size      |                                                |
++ *       |            |         |      |         | Data[19-22]: buffer_tail      |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x01   | Data[0]: Audio Device Index   | Start an Audio TX Instance.                    |
++ *       |            |         |      |         | Same as above command         |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x02   | Data[0]: Audio Device Index   | Pause an Audio TX Instance.                    |
++ *       |            |         |      |         | Same as above command         |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x03   | Data[0]: Audio Device Index   | Resume an Audio TX Instance.                   |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x04   | Data[0]: Audio Device Index   | Terminate an Audio TX Instance.                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x05   | Data[0]: Audio Device Index   | Close an Audio TX Instance.                    |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x06   | Data[0]: Audio Device Index   | Set Parameters for an Audio TX Instance.       |
++ *       |            |         |      |         | Data[1]:     format           |                                                |
++ *       |            |         |      |         | Data[2]:     channels         |                                                |
++ *       |            |         |      |         | Data[3-6]:   samplerate       |                                                |
++ *       |            |         |      |         | Data[7-22]:  reserved         |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x07   | Data[0]: Audio Device Index   | Set Audio TX Buffer.                           |
++ *       |            |         |      |         | Data[1-6]:   reserved         |                                                |
++ *       |            |         |      |         | Data[7-10]:  buffer_addr      |                                                |
++ *       |            |         |      |         | Data[11-14]: buffer_size      |                                                |
++ *       |            |         |      |         | Data[15-18]: period_size      |                                                |
++ *       |            |         |      |         | Data[19-22]: buffer_tail      |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x08   | Data[0]: Audio Device Index   | Suspend an Audio TX Instance.                  |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x09   | Data[0]: Audio Device Index   | Resume an Audio TX Instance.                   |
++ *       |            |         |      |         | Data[1]:     format           |                                                |
++ *       |            |         |      |         | Data[2]:     channels         |                                                |
++ *       |            |         |      |         | Data[3-6]:   samplerate       |                                                |
++ *       |            |         |      |         | Data[7-10]:  buffer_addr      |                                                |
++ *       |            |         |      |         | Data[11-14]: buffer_size      |                                                |
++ *       |            |         |      |         | Data[15-18]: period_size      |                                                |
++ *       |            |         |      |         | Data[19-22]: buffer_tail      |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x0A   | Data[0]: Audio Device Index   | Open an Audio RX Instance.                     |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x0B   | Data[0]: Audio Device Index   | Start an Audio RX Instance.                    |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x0C   | Data[0]: Audio Device Index   | Pause an Audio RX Instance.                    |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x0D   | Data[0]: Audio Device Index   | Resume an Audio RX Instance.                   |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x0E   | Data[0]: Audio Device Index   | Terminate an Audio RX Instance.                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x0F   | Data[0]: Audio Device Index   | Close an Audio RX Instance.                    |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x10   | Data[0]: Audio Device Index   | Set Parameters for an Audio RX Instance.       |
++ *       |            |         |      |         | Data[1]:     format           |                                                |
++ *       |            |         |      |         | Data[2]:     channels         |                                                |
++ *       |            |         |      |         | Data[3-6]:   samplerate       |                                                |
++ *       |            |         |      |         | Data[7-22]:  reserved         |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x11   | Data[0]: Audio Device Index   | Set Audio RX Buffer.                           |
++ *       |            |         |      |         | Data[1-6]:   reserved         |                                                |
++ *       |            |         |      |         | Data[7-10]:  buffer_addr      |                                                |
++ *       |            |         |      |         | Data[11-14]: buffer_size      |                                                |
++ *       |            |         |      |         | Data[15-18]: period_size      |                                                |
++ *       |            |         |      |         | Data[19-22]: buffer_tail      |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x12   | Data[0]: Audio Device Index   | Suspend an Audio RX Instance.                  |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x13   | Data[0]: Audio Device Index   | Resume an Audio RX Instance.                   |
++ *       |            |         |      |         | Data[1]:     format           |                                                |
++ *       |            |         |      |         | Data[2]:     channels         |                                                |
++ *       |            |         |      |         | Data[3-6]:   samplerate       |                                                |
++ *       |            |         |      |         | Data[7-10]:  buffer_addr      |                                                |
++ *       |            |         |      |         | Data[11-14]: buffer_size      |                                                |
++ *       |            |         |      |         | Data[15-18]: period_size      |                                                |
++ *       |            |         |      |         | Data[19-22]: buffer_tail      |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x14   | Data[0]: Audio Device Index   | Set register value to codec.                   |
++ *       |            |         |      |         | Data[1-6]:   reserved         |                                                |
++ *       |            |         |      |         | Data[7-10]:  register         |                                                |
++ *       |            |         |      |         | Data[11-14]: value            |                                                |
++ *       |            |         |      |         | Data[15-22]: reserved         |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x00 |  0x15   | Data[0]: Audio Device Index   | Get register value from codec.                 |
++ *       |            |         |      |         | Data[1-6]:   reserved         |                                                |
++ *       |            |         |      |         | Data[7-10]:  register         |                                                |
++ *       |            |         |      |         | Data[11-22]: reserved         |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       Note 1: See <List of Sample Format> for available value of
++ *               Sample Format;
++ *       Note 2: See <List of Audio Channels> for available value of Channels;
++ *       Note 3: Sample Rate of Set Parameters for an Audio TX Instance
++ *               Command and Set Parameters for an Audio RX Instance Command is
++ *               in little-endian format.
++ *
++ *       SRTM Audio Control Category Response Command Table:
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |  Category  | Version | Type | Command | Data                          | Function                                       |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x00   | Data[0]: Audio Device Index   | Reply for Open an Audio TX Instance.           |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x01   | Data[0]: Audio Device Index   | Reply for Start an Audio TX Instance.          |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x02   | Data[0]: Audio Device Index   | Reply for Pause an Audio TX Instance.          |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x03   | Data[0]: Audio Device Index   | Reply for Resume an Audio TX Instance.         |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x04   | Data[0]: Audio Device Index   | Reply for Terminate an Audio TX Instance.      |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x05   | Data[0]: Audio Device Index   | Reply for Close an Audio TX Instance.          |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x06   | Data[0]: Audio Device Index   | Reply for Set Parameters for an Audio          |
++ *       |            |         |      |         | Data[1]: Return code          | TX Instance.                                   |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x07   | Data[0]: Audio Device Index   | Reply for Set Audio TX Buffer.                 |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x08   | Data[0]: Audio Device Index   | Reply for Suspend an Audio TX Instance.        |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x09   | Data[0]: Audio Device Index   | Reply for Resume an Audio TX Instance.         |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x0A   | Data[0]: Audio Device Index   | Reply for Open an Audio RX Instance.           |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x0B   | Data[0]: Audio Device Index   | Reply for Start an Audio RX Instance.          |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x0C   | Data[0]: Audio Device Index   | Reply for Pause an Audio RX Instance.          |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x0D   | Data[0]: Audio Device Index   | Reply for Resume an Audio RX Instance.         |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x0E   | Data[0]: Audio Device Index   | Reply for Terminate an Audio RX Instance.      |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x0F   | Data[0]: Audio Device Index   | Reply for Close an Audio RX Instance.          |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x10   | Data[0]: Audio Device Index   | Reply for Set Parameters for an Audio          |
++ *       |            |         |      |         | Data[1]: Return code          | RX Instance.                                   |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x11   | Data[0]: Audio Device Index   | Reply for Set Audio RX Buffer.                 |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x12   | Data[0]: Audio Device Index   | Reply for Supend an Audio RX Instance.         |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x13   | Data[0]: Audio Device Index   | Reply for Resume an Audio RX Instance.         |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x14   | Data[0]: Audio Device Index   | Reply for Set codec register value.            |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x01 |  0x15   | Data[0]: Audio Device Index   | Reply for Get codec register value.            |
++ *       |            |         |      |         | Data[1]: Return code          |                                                |
++ *       |            |         |      |         | Data[2-6]:   reserved         |                                                |
++ *       |            |         |      |         | Data[7-10]:  register         |                                                |
++ *       |            |         |      |         | Data[11-14]: value            |                                                |
++ *       |            |         |      |         | Data[15-22]: reserved         |                                                |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *
++ *       SRTM Audio Control Category Notification Command Table:
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |  Category  | Version | Type | Command | Data                          | Function                                       |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x02 |  0x00   | Data[0]: Audio Device Index   | Notify one TX period is finished.              |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *       |    0x03    | 0x0100  | 0x02 |  0x01   | Data[0]: Audio Device Index   | Notify one RX period is finished.              |
++ *       +------------+---------+------+---------+-------------------------------+------------------------------------------------+
++ *
++ *       List of Sample Format:
++ *       +--------------------+----------------------------------------------+
++ *       |   Sample Format    |             Description                      |
++ *       +--------------------+----------------------------------------------+
++ *       |         0x0        | S16_LE                                       |
++ *       +--------------------+----------------------------------------------+
++ *       |         0x1        | S24_LE                                       |
++ *       +--------------------+----------------------------------------------+
++ *
++ *       List of Audio Channels
++ *       +--------------------+----------------------------------------------+
++ *       |    Audio Channel   |             Description                      |
++ *       +--------------------+----------------------------------------------+
++ *       |         0x0        | Left Channel                                 |
++ *       +--------------------+----------------------------------------------+
++ *       |         0x1        | Right Channel                                |
++ *       +--------------------+----------------------------------------------+
++ *       |         0x2        | Left & Right Channel                         |
++ *       +--------------------+----------------------------------------------+
++ *
++ */
++
++#ifndef __FSL_RPMSG_I2S_H
++#define __FSL_RPMSG_I2S_H
++
++#include <linux/pm_qos.h>
++#include <linux/imx_rpmsg.h>
++#include <linux/interrupt.h>
++#include <sound/dmaengine_pcm.h>
++
++#define RPMSG_TIMEOUT 1000
++
++#define		I2S_TX_OPEN		0x0
++#define		I2S_TX_START		0x1
++#define		I2S_TX_PAUSE		0x2
++#define		I2S_TX_RESTART		0x3
++#define		I2S_TX_TERMINATE	0x4
++#define		I2S_TX_CLOSE		0x5
++#define		I2S_TX_HW_PARAM		0x6
++#define		I2S_TX_BUFFER		0x7
++#define		I2S_TX_SUSPEND		0x8
++#define		I2S_TX_RESUME		0x9
++
++#define		I2S_RX_OPEN		0xA
++#define		I2S_RX_START		0xB
++#define		I2S_RX_PAUSE		0xC
++#define		I2S_RX_RESTART		0xD
++#define		I2S_RX_TERMINATE	0xE
++#define		I2S_RX_CLOSE		0xF
++#define		I2S_RX_HW_PARAM		0x10
++#define		I2S_RX_BUFFER		0x11
++#define		I2S_RX_SUSPEND		0x12
++#define		I2S_RX_RESUME		0x13
++#define         SET_CODEC_VALUE         0x14
++#define         GET_CODEC_VALUE         0x15
++#define		I2S_TX_POINTER		0x16
++#define		I2S_RX_POINTER		0x17
++#define		I2S_SAI_FORMAT		0x18
++
++#define         I2S_TYPE_A_NUM          0x19
++
++#define         WORK_MAX_NUM		0x30
++
++#define		I2S_TX_PERIOD_DONE	0x0
++#define		I2S_RX_PERIOD_DONE	0x1
++
++#define         I2S_TYPE_C_NUM          0x2
++
++#define         I2S_CMD_MAX_NUM	        (I2S_TYPE_A_NUM + I2S_TYPE_C_NUM)
++
++#define         I2S_TYPE_A		0x0
++#define         I2S_TYPE_B		0x1
++#define         I2S_TYPE_C		0x2
++
++#define		I2S_RESP_NONE		0x0
++#define		I2S_RESP_NOT_ALLOWED	0x1
++#define		I2S_RESP_SUCCESS	0x2
++#define		I2S_RESP_FAILED		0x3
++
++#define		RPMSG_S16_LE		0x0
++#define		RPMSG_S24_LE		0x1
++#define		RPMSG_S32_LE		0x2
++#define		RPMSG_DSD_U16_LE	0x3
++#define		RPMSG_DSD_U24_LE	0x4
++#define		RPMSG_DSD_U32_LE	0x5
++
++#define		RPMSG_CH_LEFT		0x0
++#define		RPMSG_CH_RIGHT		0x1
++#define		RPMSG_CH_STEREO		0x2
++
++struct i2s_param_s {
++	unsigned char audioindex;
++	unsigned char format;
++	unsigned char channels;
++	unsigned int  rate;
++	unsigned int  buffer_addr;  /* Register for SET_CODEC_VALUE*/
++	unsigned int  buffer_size;  /* register value for SET_CODEC_VALUE*/
++	unsigned int  period_size;
++	unsigned int  buffer_tail;
++	unsigned int  dai_format;
++} __packed;
++
++struct i2s_param_r {
++	unsigned char audioindex;
++	unsigned char resp;
++	unsigned char reserved1[1];
++	unsigned int  buffer_offset;	/* the consumed offset of buffer*/
++	unsigned int  reg_addr;
++	unsigned int  reg_data;
++	unsigned char reserved2[4];
++	unsigned int  buffer_tail;
++	unsigned char reserved3[4];
++} __packed;
++
++/* struct of send message */
++struct i2s_rpmsg_s {
++	struct imx_rpmsg_head header;
++	struct i2s_param_s    param;
++};
++
++/* struct of received message */
++struct i2s_rpmsg_r {
++	struct imx_rpmsg_head header;
++	struct i2s_param_r    param;
++};
++
++struct i2s_rpmsg {
++	struct i2s_rpmsg_s       send_msg;
++	struct i2s_rpmsg_r       recv_msg;
++};
++
++struct work_of_rpmsg {
++	struct i2s_info		*i2s_info;
++	/* sent msg for each work */
++	struct i2s_rpmsg         msg;
++	struct work_struct       work;
++};
++
++struct stream_timer {
++	struct timer_list        timer;
++	struct snd_pcm_substream *substream;
++};
++
++typedef void (*dma_callback)(void *arg);
++struct i2s_info {
++	struct rpmsg_device     *rpdev;
++	struct device            *dev;
++	struct completion        cmd_complete;
++
++	/* received msg (global) */
++	struct i2s_rpmsg_r       recv_msg;
++
++	struct i2s_rpmsg         rpmsg[I2S_CMD_MAX_NUM];
++	struct i2s_rpmsg         period_done_msg[2];
++	bool                     period_done_msg_enabled[2];
++	bool                     buffer_full[2];
++
++	struct workqueue_struct  *rpmsg_wq;
++	struct work_of_rpmsg	 work_list[WORK_MAX_NUM];
++	int                      work_write_index;
++	int                      work_read_index;
++	int                      msg_drop_count[2];
++	int                      num_period[2];
++	void                     *callback_param[2];
++	int (*send_message)(struct i2s_rpmsg *msg, struct i2s_info *info);
++	dma_callback             callback[2];
++	spinlock_t               lock[2];
++	spinlock_t               wq_lock;
++	struct mutex             tx_lock;
++	struct mutex             i2c_lock;
++	struct stream_timer      stream_timer[2];
++	int                      prealloc_buffer_size;
++	struct wakeup_source     *rpmsg_wakeup_source;
++};
++
++struct fsl_rpmsg_i2s {
++	struct platform_device *pdev;
++	struct i2s_info        i2s_info;
++	struct pm_qos_request pm_qos_req;
++	int codec_dummy;
++	int codec_wm8960;
++	int codec_cs42888;
++	int codec_ak4497;
++	int codec_pcm512x;
++	int codec_in_dt;
++	int force_lpa;
++	int version;
++	int rates;
++	int dai_format;
++	u64 formats;
++	int enable_lpa;
++	struct clk *ipg;
++	struct clk *mclk;
++	struct clk *dma;
++	struct clk *ocrama;
++	struct clk *pll8k;
++	struct clk *pll11k;
++};
++
++#define RPMSG_CODEC_DRV_NAME_WM8960 "rpmsg-audio-codec-wm8960"
++#define RPMSG_CODEC_DRV_NAME_PCM512X "rpmsg-audio-codec-pcm512x"
++#define RPMSG_CODEC_DRV_NAME_CS42888 "rpmsg-audio-codec-cs42888"
++#define RPMSG_CODEC_DRV_NAME_AK4497 "rpmsg-audio-codec-ak4497"
++
++struct fsl_rpmsg_codec {
++	int audioindex;
++
++	/*property for wm8960*/
++	bool capless;
++	bool shared_lrclk;
++
++	/*property for cs42xx8*/
++
++	char name[32];
++	int num_adcs;
++};
++
++#endif /* __FSL_RPMSG_I2S_H */
+diff --git a/sound/soc/fsl/imx-i2s-rpmsg-icx.c b/sound/soc/fsl/imx-i2s-rpmsg-icx.c
+new file mode 100755
+index 000000000..c6c6bb756
+--- /dev/null
++++ b/sound/soc/fsl/imx-i2s-rpmsg-icx.c
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: GPL-2.0+
++// Copyright 2020 NXP
++
++#include <linux/module.h>
++#include <linux/rpmsg.h>
++#include <linux/imx_rpmsg.h>
++
++#include "fsl_rpmsg_i2s.h"
++
++extern struct i2s_info *i2s_info_g;
++
++static int i2s_rpmsg_cb(struct rpmsg_device *rpdev, void *data, int len,
++			void *priv, u32 src)
++{
++	struct i2s_rpmsg_r *msg = (struct i2s_rpmsg_r *)data;
++	struct i2s_rpmsg *rpmsg;
++	unsigned long flags;
++
++	dev_dbg(&rpdev->dev, "get from%d: cmd:%d. %d\n",
++				src, msg->header.cmd, msg->param.resp);
++
++	if (msg->header.type == I2S_TYPE_C) {
++		if (msg->header.cmd == I2S_TX_PERIOD_DONE) {
++			spin_lock_irqsave(&i2s_info_g->lock[0], flags);
++			rpmsg = &i2s_info_g->rpmsg[I2S_TX_PERIOD_DONE + I2S_TYPE_A_NUM];
++
++			if (msg->header.major == 1 && msg->header.minor == 2)
++				rpmsg->recv_msg.param.buffer_tail =
++							msg->param.buffer_tail;
++			else
++				rpmsg->recv_msg.param.buffer_tail++;
++
++			rpmsg->recv_msg.param.buffer_tail %=
++						i2s_info_g->num_period[0];
++
++			spin_unlock_irqrestore(&i2s_info_g->lock[0], flags);
++			i2s_info_g->callback[0](i2s_info_g->callback_param[0]);
++
++		} else if (msg->header.cmd == I2S_RX_PERIOD_DONE) {
++			spin_lock_irqsave(&i2s_info_g->lock[1], flags);
++			rpmsg = &i2s_info_g->rpmsg[I2S_RX_PERIOD_DONE + I2S_TYPE_A_NUM];
++
++			if (msg->header.major == 1 && msg->header.minor == 2)
++				rpmsg->recv_msg.param.buffer_tail =
++							msg->param.buffer_tail;
++			else
++				rpmsg->recv_msg.param.buffer_tail++;
++
++			rpmsg->recv_msg.param.buffer_tail %=
++						i2s_info_g->num_period[1];
++			spin_unlock_irqrestore(&i2s_info_g->lock[1], flags);
++			i2s_info_g->callback[1](i2s_info_g->callback_param[1]);
++		}
++	}
++
++	if (msg->header.type == I2S_TYPE_B) {
++		memcpy(&i2s_info_g->recv_msg, msg, sizeof(struct i2s_rpmsg_r));
++		complete(&i2s_info_g->cmd_complete);
++	}
++
++	return 0;
++}
++
++static int i2s_rpmsg_probe(struct rpmsg_device *rpdev)
++{
++	struct platform_device *codec_pdev;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = NULL;
++	struct fsl_rpmsg_codec  rpmsg_codec[3];
++	int ret;
++
++	if (!i2s_info_g)
++		return 0;
++
++	i2s_info_g->rpdev = rpdev;
++
++	init_completion(&i2s_info_g->cmd_complete);
++
++	dev_info(&rpdev->dev, "new channel: 0x%x -> 0x%x!\n",
++			rpdev->src, rpdev->dst);
++
++	rpmsg_i2s = container_of(i2s_info_g, struct fsl_rpmsg_i2s, i2s_info);
++
++	if (rpmsg_i2s->codec_in_dt)
++		return 0;
++
++	if (rpmsg_i2s->codec_wm8960) {
++		rpmsg_codec[0].audioindex = rpmsg_i2s->codec_wm8960 >> 16;
++		rpmsg_codec[0].shared_lrclk = true;
++		rpmsg_codec[0].capless = false;
++		codec_pdev = platform_device_register_data(
++					&rpmsg_i2s->pdev->dev,
++					RPMSG_CODEC_DRV_NAME_WM8960,
++					PLATFORM_DEVID_NONE,
++					&rpmsg_codec[0], sizeof(struct fsl_rpmsg_codec));
++		if (IS_ERR(codec_pdev)) {
++			dev_err(&rpdev->dev,
++				"failed to register rpmsg audio codec\n");
++			ret = PTR_ERR(codec_pdev);
++			return ret;
++		}
++	}
++
++
++
++	if (rpmsg_i2s->codec_pcm512x) {
++		rpmsg_codec[0].audioindex = rpmsg_i2s->codec_pcm512x >> 16;
++		rpmsg_codec[0].shared_lrclk = true;
++		rpmsg_codec[0].capless = false;
++		codec_pdev = platform_device_register_data(
++					&rpmsg_i2s->pdev->dev,
++					RPMSG_CODEC_DRV_NAME_PCM512X,
++					PLATFORM_DEVID_NONE,
++					&rpmsg_codec[0], sizeof(struct fsl_rpmsg_codec));
++		if (IS_ERR(codec_pdev)) {
++			dev_err(&rpdev->dev,
++				"failed to register rpmsg audio codec\n");
++			ret = PTR_ERR(codec_pdev);
++			return ret;
++		}
++	}
++
++	if (rpmsg_i2s->codec_cs42888) {
++		rpmsg_codec[1].audioindex = rpmsg_i2s->codec_cs42888 >> 16;
++		strcpy(rpmsg_codec[1].name, "cs42888");
++		rpmsg_codec[1].num_adcs = 2;
++
++		codec_pdev = platform_device_register_data(
++					&rpmsg_i2s->pdev->dev,
++					RPMSG_CODEC_DRV_NAME_CS42888,
++					PLATFORM_DEVID_NONE,
++					&rpmsg_codec[1], sizeof(struct fsl_rpmsg_codec));
++		if (IS_ERR(codec_pdev)) {
++			dev_err(&rpdev->dev,
++				"failed to register rpmsg audio codec\n");
++			ret = PTR_ERR(codec_pdev);
++			return ret;
++		}
++	}
++
++	if (rpmsg_i2s->codec_ak4497) {
++		rpmsg_codec[2].audioindex = rpmsg_i2s->codec_ak4497 >> 16;
++		codec_pdev = platform_device_register_data(
++					&rpmsg_i2s->pdev->dev,
++					RPMSG_CODEC_DRV_NAME_AK4497,
++					PLATFORM_DEVID_NONE,
++					&rpmsg_codec[2], sizeof(struct fsl_rpmsg_codec));
++		if (IS_ERR(codec_pdev)) {
++			dev_err(&rpdev->dev,
++				"failed to register rpmsg audio codec\n");
++			ret = PTR_ERR(codec_pdev);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static void i2s_rpmsg_remove(struct rpmsg_device *rpdev)
++{
++	dev_info(&rpdev->dev, "i2s rpmsg driver is removed\n");
++}
++
++static struct rpmsg_device_id i2s_rpmsg_id_table[] = {
++	{ .name	= "rpmsg-audio-channel" },
++	{ },
++};
++
++static struct rpmsg_driver i2s_rpmsg_driver = {
++	.drv.name	= "i2s_rpmsg",
++	.drv.owner	= THIS_MODULE,
++	.id_table	= i2s_rpmsg_id_table,
++	.probe		= i2s_rpmsg_probe,
++	.callback	= i2s_rpmsg_cb,
++	.remove		= i2s_rpmsg_remove,
++};
++
++static int __init i2s_rpmsg_init(void)
++{
++	return register_rpmsg_driver(&i2s_rpmsg_driver);
++}
++
++static void __exit i2s_rpmsg_exit(void)
++{
++	unregister_rpmsg_driver(&i2s_rpmsg_driver);
++}
++module_init(i2s_rpmsg_init);
++module_exit(i2s_rpmsg_exit);
++
++MODULE_LICENSE("GPL v2");
+diff --git a/sound/soc/fsl/imx-pcm-rpmsg-icx.c b/sound/soc/fsl/imx-pcm-rpmsg-icx.c
+new file mode 100755
+index 000000000..7ee60166c
+--- /dev/null
++++ b/sound/soc/fsl/imx-pcm-rpmsg-icx.c
+@@ -0,0 +1,787 @@
++/*
++ * imx-rpmsg-platform.c  --  ALSA Soc Audio Layer
++ *
++ * Copyright 2017 NXP
++ *
++ * This program is free software; you can redistribute  it and/or modify it
++ * under  the terms of  the GNU General  Public License as published by the
++ * Free Software Foundation;  either version 2 of the  License, or (at your
++ * option) any later version.
++ */
++#include <linux/dma-mapping.h>
++#include <linux/slab.h>
++#include <linux/module.h>
++#include <linux/delay.h>
++#include <sound/core.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/dmaengine_pcm.h>
++#include <sound/soc.h>
++#include <linux/io.h>
++
++#include "imx-pcm.h"
++#include "fsl_rpmsg_i2s.h"
++#include "../../core/pcm_local.h"
++
++#define DRV_NAME	"imx_pcm_rpmsg"
++
++struct i2s_info *i2s_info_g;
++EXPORT_SYMBOL(i2s_info_g);
++
++#define LPA_CLEAR_MASK 0xFFFFF0FF
++#define LPA_ENABLED    0x00000500
++#define IMX_SRC_BASE   0x30390000
++#define SRC_GPR9       0x00000098
++void icx_lpa_enable(bool enable)
++{
++	uint32_t val;
++	void __iomem *src_gpr9_reg;
++
++	src_gpr9_reg = ioremap(IMX_SRC_BASE + SRC_GPR9, sizeof(uint32_t));
++
++	/* Retrieve SRC GPR9 register content */
++	val = readl(src_gpr9_reg);
++	/* Clear LPA Flag */
++	val &= LPA_CLEAR_MASK;
++	/* Update content */
++	if (enable) {
++		val |= LPA_ENABLED;
++		pr_info("LPA: enabled\n");
++	} else {
++		pr_info("LPA: disabled\n");
++	}
++	writel(val, src_gpr9_reg);
++	iounmap(src_gpr9_reg);
++}
++
++static struct snd_pcm_hardware imx_rpmsg_pcm_hardware = {
++	.info = SNDRV_PCM_INFO_INTERLEAVED |
++		SNDRV_PCM_INFO_BLOCK_TRANSFER |
++		SNDRV_PCM_INFO_MMAP |
++		SNDRV_PCM_INFO_MMAP_VALID |
++		SNDRV_PCM_INFO_NO_PERIOD_WAKEUP |
++		SNDRV_PCM_INFO_PAUSE |
++		SNDRV_PCM_INFO_RESUME,
++	.buffer_bytes_max = IMX_SAI_DMABUF_SIZE,
++	.period_bytes_min = 512,
++	.period_bytes_max = 65532, /* Limited by SDMA engine */
++	.periods_min = 2,
++	.periods_max = 6000,
++	.fifo_size = 0,
++};
++
++static int imx_rpmsg_pcm_hw_params(struct snd_pcm_substream *substream,
++			      struct snd_pcm_hw_params *params)
++{
++
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info  *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg *rpmsg;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_HW_PARAM];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_HW_PARAM];
++
++	rpmsg->send_msg.param.rate = params_rate(params);
++
++	if (params_format(params) == SNDRV_PCM_FORMAT_S16_LE)
++		rpmsg->send_msg.param.format   = RPMSG_S16_LE;
++	else if (params_format(params) == SNDRV_PCM_FORMAT_S24_LE)
++		rpmsg->send_msg.param.format   = RPMSG_S24_LE;
++	else if (params_format(params) == SNDRV_PCM_FORMAT_DSD_U16_LE)
++		rpmsg->send_msg.param.format   = SNDRV_PCM_FORMAT_DSD_U16_LE;
++	else if (params_format(params) == SNDRV_PCM_FORMAT_DSD_U32_LE)
++		rpmsg->send_msg.param.format   = SNDRV_PCM_FORMAT_DSD_U32_LE;
++	else
++		rpmsg->send_msg.param.format   = RPMSG_S32_LE;
++
++	if (params_channels(params) == 1)
++		rpmsg->send_msg.param.channels = RPMSG_CH_LEFT;
++	else
++		rpmsg->send_msg.param.channels = RPMSG_CH_STEREO;
++
++	snd_pcm_set_runtime_buffer(substream, &substream->dma_buffer);
++	runtime->dma_bytes = params_buffer_bytes(params);
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_HW_PARAM;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_HW_PARAM;
++
++	i2s_info->send_message(rpmsg, i2s_info);
++
++	return 0;
++}
++
++static int imx_rpmsg_pcm_hw_free(struct snd_pcm_substream *substream)
++{
++	snd_pcm_set_runtime_buffer(substream, NULL);
++	return 0;
++}
++
++static snd_pcm_uframes_t imx_rpmsg_pcm_pointer(
++				struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
++	unsigned int pos = 0;
++	struct i2s_rpmsg *rpmsg;
++	int buffer_tail = 0;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_PERIOD_DONE + I2S_TYPE_A_NUM];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_PERIOD_DONE + I2S_TYPE_A_NUM];
++
++	buffer_tail = rpmsg->recv_msg.param.buffer_tail;
++	pos = buffer_tail * snd_pcm_lib_period_bytes(substream);
++
++	return bytes_to_frames(substream->runtime, pos);
++}
++
++static void imx_rpmsg_timer_callback(struct timer_list *t)
++{
++	struct stream_timer  *stream_timer =
++			from_timer(stream_timer, t, timer);
++	struct snd_pcm_substream *substream = stream_timer->substream;
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg     *rpmsg;
++	unsigned long flags;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_PERIOD_DONE + I2S_TYPE_A_NUM];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_PERIOD_DONE + I2S_TYPE_A_NUM];
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_PERIOD_DONE;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_PERIOD_DONE;
++
++	spin_lock_irqsave(&i2s_info->wq_lock, flags);
++	if (i2s_info->work_write_index != i2s_info->work_read_index) {
++		int index = i2s_info->work_write_index;
++		memcpy(&i2s_info->work_list[index].msg, rpmsg,
++					sizeof(struct i2s_rpmsg_s));
++		queue_work(i2s_info->rpmsg_wq, &i2s_info->work_list[index].work);
++		i2s_info->work_write_index++;
++		i2s_info->work_write_index %= WORK_MAX_NUM;
++	} else
++		i2s_info->msg_drop_count[substream->stream]++;
++	spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++}
++
++static int imx_rpmsg_pcm_open(struct snd_pcm_substream *substream)
++{
++	int ret = 0;
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg     *rpmsg;
++	int cmd;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_OPEN];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_OPEN];
++
++	imx_rpmsg_pcm_hardware.buffer_bytes_max =
++					i2s_info->prealloc_buffer_size;
++	imx_rpmsg_pcm_hardware.period_bytes_max =
++			imx_rpmsg_pcm_hardware.buffer_bytes_max / 2;
++
++	snd_soc_set_runtime_hwparams(substream, &imx_rpmsg_pcm_hardware);
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_OPEN;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_OPEN;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		cmd = I2S_TX_PERIOD_DONE + I2S_TYPE_A_NUM;
++		i2s_info->rpmsg[cmd].send_msg.param.buffer_tail = 0;
++		i2s_info->rpmsg[cmd].recv_msg.param.buffer_tail = 0;
++		i2s_info->rpmsg[I2S_TX_POINTER].recv_msg.param.buffer_offset = 0;
++	} else {
++		cmd = I2S_RX_PERIOD_DONE + I2S_TYPE_A_NUM;
++		i2s_info->rpmsg[cmd].send_msg.param.buffer_tail = 0;
++		i2s_info->rpmsg[cmd].recv_msg.param.buffer_tail = 0;
++		i2s_info->rpmsg[I2S_RX_POINTER].recv_msg.param.buffer_offset = 0;
++	}
++
++	i2s_info->send_message(rpmsg, i2s_info);
++
++	ret = snd_pcm_hw_constraint_integer(substream->runtime,
++					    SNDRV_PCM_HW_PARAM_PERIODS);
++	if (ret < 0)
++		return ret;
++
++	i2s_info->msg_drop_count[substream->stream] = 0;
++
++	/*create thread*/
++	i2s_info->stream_timer[substream->stream].substream = substream;
++
++	timer_setup(&i2s_info->stream_timer[substream->stream].timer,
++					imx_rpmsg_timer_callback, 0);
++
++	return ret;
++}
++
++static int imx_rpmsg_pcm_close(struct snd_pcm_substream *substream)
++{
++	int ret = 0;
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg     *rpmsg;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_CLOSE];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_CLOSE];
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_CLOSE;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_CLOSE;
++	flush_workqueue(i2s_info->rpmsg_wq);
++	i2s_info->send_message(rpmsg, i2s_info);
++
++	del_timer(&i2s_info->stream_timer[substream->stream].timer);
++
++	if (i2s_info->rpmsg_wakeup_source != NULL) {
++		__pm_relax(i2s_info->rpmsg_wakeup_source);
++	}
++
++	rtd->dai_link->ignore_suspend = 0;
++
++	if (i2s_info->msg_drop_count[substream->stream])
++		dev_warn(rtd->dev, "Msg is dropped!, number is %d\n",
++			i2s_info->msg_drop_count[substream->stream]);
++
++	return ret;
++}
++
++static int imx_rpmsg_pcm_prepare(struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++
++	/* NON-MMAP mode, NONBLOCK, Version 2, enable lpa in dts
++	 * four condition to determine the lpa is enabled.
++	 */
++	if ((runtime->access == SNDRV_PCM_ACCESS_RW_INTERLEAVED ||
++		runtime->access == SNDRV_PCM_ACCESS_RW_NONINTERLEAVED) &&
++			rpmsg_i2s->version == 2 &&
++			rpmsg_i2s->enable_lpa) {
++		rtd->dai_link->ignore_suspend = 1;
++		rpmsg_i2s->force_lpa = 1;
++	} else
++		rpmsg_i2s->force_lpa = 0;
++
++	return 0;
++}
++
++static int imx_rpmsg_pcm_mmap(struct snd_pcm_substream *substream,
++	struct vm_area_struct *vma)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++
++	return dma_mmap_wc(substream->pcm->card->dev, vma,
++			   runtime->dma_area,
++			   runtime->dma_addr,
++			   runtime->dma_bytes);
++}
++
++static void imx_rpmsg_pcm_dma_complete(void *arg)
++{
++	struct snd_pcm_substream *substream = arg;
++
++	snd_pcm_period_elapsed(substream);
++}
++
++static int imx_rpmsg_pcm_prepare_and_submit(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg   *rpmsg;
++	unsigned long flags;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_BUFFER];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_BUFFER];
++
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_BUFFER;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_BUFFER;
++
++	rpmsg->send_msg.param.buffer_addr = substream->runtime->dma_addr;
++	rpmsg->send_msg.param.buffer_size = snd_pcm_lib_buffer_bytes(substream);
++	rpmsg->send_msg.param.period_size = snd_pcm_lib_period_bytes(substream);
++	rpmsg->send_msg.param.buffer_tail = 0;
++
++	i2s_info->num_period[substream->stream] =
++			rpmsg->send_msg.param.buffer_size /
++				rpmsg->send_msg.param.period_size;
++
++	i2s_info->callback[substream->stream] = imx_rpmsg_pcm_dma_complete;
++	i2s_info->callback_param[substream->stream] = substream;
++
++	spin_lock_irqsave(&i2s_info->wq_lock, flags);
++	if (i2s_info->work_write_index != i2s_info->work_read_index) {
++		int index = i2s_info->work_write_index;
++		memcpy(&i2s_info->work_list[index].msg, rpmsg,
++					sizeof(struct i2s_rpmsg_s));
++		queue_work(i2s_info->rpmsg_wq, &i2s_info->work_list[index].work);
++		i2s_info->work_write_index++;
++		i2s_info->work_write_index %= WORK_MAX_NUM;
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++	} else {
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++		return -EPIPE;
++	}
++
++	return 0;
++}
++
++static int imx_rpmsg_async_issue_pending(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai   *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info      *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg     *rpmsg;
++	unsigned long flags;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_START];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_START];
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_START;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_START;
++
++	spin_lock_irqsave(&i2s_info->wq_lock, flags);
++	if (i2s_info->work_write_index != i2s_info->work_read_index) {
++		int index = i2s_info->work_write_index;
++		memcpy(&i2s_info->work_list[index].msg, rpmsg,
++						sizeof(struct i2s_rpmsg_s));
++		queue_work(i2s_info->rpmsg_wq, &i2s_info->work_list[index].work);
++		i2s_info->work_write_index++;
++		i2s_info->work_write_index %= WORK_MAX_NUM;
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++	} else {
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++		return -EPIPE;
++	}
++
++	return 0;
++}
++
++static int imx_rpmsg_restart(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai         *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s       *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info            *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg     *rpmsg;
++	unsigned long flags;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_RESTART];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_RESTART];
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_RESTART;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_RESTART;
++
++	spin_lock_irqsave(&i2s_info->wq_lock, flags);
++	if (i2s_info->work_write_index != i2s_info->work_read_index) {
++		int index = i2s_info->work_write_index;
++		memcpy(&i2s_info->work_list[index].msg, rpmsg,
++					sizeof(struct i2s_rpmsg_s));
++		queue_work(i2s_info->rpmsg_wq, &i2s_info->work_list[index].work);
++		i2s_info->work_write_index++;
++		i2s_info->work_write_index %= WORK_MAX_NUM;
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++	} else {
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++		return -EPIPE;
++	}
++	return 0;
++}
++
++static int imx_rpmsg_pause(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai         *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s       *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info            *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg     *rpmsg;
++	unsigned long flags;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_PAUSE];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_PAUSE];
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_PAUSE;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_PAUSE;
++
++	spin_lock_irqsave(&i2s_info->wq_lock, flags);
++	if (i2s_info->work_write_index != i2s_info->work_read_index) {
++		int index = i2s_info->work_write_index;
++		memcpy(&i2s_info->work_list[index].msg, rpmsg,
++						sizeof(struct i2s_rpmsg_s));
++		queue_work(i2s_info->rpmsg_wq, &i2s_info->work_list[index].work);
++		i2s_info->work_write_index++;
++		i2s_info->work_write_index %= WORK_MAX_NUM;
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++		if (i2s_info->rpmsg_wakeup_source != NULL) {
++			__pm_relax(i2s_info->rpmsg_wakeup_source);
++		}
++	} else {
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++		return -EPIPE;
++	}
++	return 0;
++}
++
++static int imx_rpmsg_terminate_all(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai         *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s       *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info            *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg     *rpmsg;
++	int cmd;
++	unsigned long flags;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_TERMINATE];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_TERMINATE];
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_TERMINATE;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_TERMINATE;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		cmd = I2S_TX_PERIOD_DONE + I2S_TYPE_A_NUM;
++		i2s_info->rpmsg[cmd].send_msg.param.buffer_tail = 0;
++		i2s_info->rpmsg[cmd].recv_msg.param.buffer_tail = 0;
++		i2s_info->rpmsg[I2S_TX_POINTER].recv_msg.param.buffer_offset = 0;
++	} else {
++		cmd = I2S_RX_PERIOD_DONE + I2S_TYPE_A_NUM;
++		i2s_info->rpmsg[cmd].send_msg.param.buffer_tail = 0;
++		i2s_info->rpmsg[cmd].recv_msg.param.buffer_tail = 0;
++		i2s_info->rpmsg[I2S_RX_POINTER].recv_msg.param.buffer_offset = 0;
++	}
++
++	del_timer(&i2s_info->stream_timer[substream->stream].timer);
++
++	spin_lock_irqsave(&i2s_info->wq_lock, flags);
++	if (i2s_info->work_write_index != i2s_info->work_read_index) {
++		int index = i2s_info->work_write_index;
++		memcpy(&i2s_info->work_list[index].msg, rpmsg,
++					sizeof(struct i2s_rpmsg_s));
++		queue_work(i2s_info->rpmsg_wq, &i2s_info->work_list[index].work);
++		i2s_info->work_write_index++;
++		i2s_info->work_write_index %= WORK_MAX_NUM;
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++	} else {
++		spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++		return -EPIPE;
++	}
++
++	return 0;
++}
++
++int imx_rpmsg_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai     *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s   *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	int ret = 0;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++		ret = imx_rpmsg_pcm_prepare_and_submit(substream);
++		if (ret)
++			return ret;
++		ret = imx_rpmsg_async_issue_pending(substream);
++		icx_lpa_enable(true);
++		break;
++	case SNDRV_PCM_TRIGGER_RESUME:
++		if (rpmsg_i2s->force_lpa)
++			break;
++		/* fall through */
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		ret = imx_rpmsg_restart(substream);
++		break;
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++		if (!rpmsg_i2s->force_lpa) {
++			if (runtime->info & SNDRV_PCM_INFO_PAUSE)
++				ret = imx_rpmsg_pause(substream);
++			else
++				ret = imx_rpmsg_terminate_all(substream);
++		}
++		break;
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		ret = imx_rpmsg_pause(substream);
++		break;
++	case SNDRV_PCM_TRIGGER_STOP:
++		icx_lpa_enable(false);
++		ret = imx_rpmsg_terminate_all(substream);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++int imx_rpmsg_pcm_ack(struct snd_pcm_substream *substream)
++{
++	/*send the hw_avail size through rpmsg*/
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct snd_soc_pcm_runtime *rtd = substream->private_data;
++	struct snd_soc_dai         *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s       *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info            *i2s_info =  &rpmsg_i2s->i2s_info;
++	struct i2s_rpmsg           *rpmsg;
++	int buffer_tail = 0;
++	int writen_num = 0;
++	snd_pcm_sframes_t avail;
++	unsigned long flags;
++
++	if (!rpmsg_i2s->force_lpa)
++		return 0;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg = &i2s_info->rpmsg[I2S_TX_PERIOD_DONE + I2S_TYPE_A_NUM];
++	else
++		rpmsg = &i2s_info->rpmsg[I2S_RX_PERIOD_DONE + I2S_TYPE_A_NUM];
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		rpmsg->send_msg.header.cmd = I2S_TX_PERIOD_DONE;
++	else
++		rpmsg->send_msg.header.cmd = I2S_RX_PERIOD_DONE;
++
++	rpmsg->send_msg.header.type = I2S_TYPE_C;
++
++	buffer_tail = (frames_to_bytes(runtime, runtime->control->appl_ptr) %
++				snd_pcm_lib_buffer_bytes(substream));
++	buffer_tail = buffer_tail /  snd_pcm_lib_period_bytes(substream);
++
++	if (buffer_tail != rpmsg->send_msg.param.buffer_tail) {
++		writen_num = buffer_tail - rpmsg->send_msg.param.buffer_tail;
++		if (writen_num < 0)
++			writen_num += runtime->periods;
++
++		rpmsg->send_msg.param.buffer_tail = buffer_tail;
++
++		spin_lock_irqsave(&i2s_info->lock[substream->stream], flags);
++		memcpy(&i2s_info->period_done_msg[substream->stream], rpmsg,
++				sizeof(struct i2s_rpmsg_s));
++
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++			if (snd_pcm_playback_avail(runtime) == 0)
++				i2s_info->buffer_full[substream->stream] = true;
++			else
++				i2s_info->buffer_full[substream->stream] = false;
++		} else {
++			if (snd_pcm_capture_avail(runtime) == 0)
++				i2s_info->buffer_full[substream->stream] = true;
++			else
++				i2s_info->buffer_full[substream->stream] = false;
++		}
++
++		i2s_info->period_done_msg_enabled[substream->stream] = true;
++		spin_unlock_irqrestore(&i2s_info->lock[substream->stream], flags);
++
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++			avail = snd_pcm_playback_hw_avail(runtime);
++		else
++			avail = snd_pcm_capture_hw_avail(runtime);
++
++		if ((avail - writen_num * runtime->period_size) <= runtime->period_size
++				|| i2s_info->buffer_full[substream->stream]) {
++			spin_lock_irqsave(&i2s_info->wq_lock, flags);
++			if (i2s_info->work_write_index != i2s_info->work_read_index) {
++				int index = i2s_info->work_write_index;
++				memcpy(&i2s_info->work_list[index].msg, rpmsg,
++					sizeof(struct i2s_rpmsg_s));
++				queue_work(i2s_info->rpmsg_wq,
++					&i2s_info->work_list[index].work);
++				i2s_info->work_write_index++;
++				i2s_info->work_write_index %= WORK_MAX_NUM;
++			} else
++				i2s_info->msg_drop_count[substream->stream]++;
++			spin_unlock_irqrestore(&i2s_info->wq_lock, flags);
++		} else {
++			if (rpmsg_i2s->force_lpa && !timer_pending(&i2s_info->stream_timer[substream->stream].timer)) {
++				int time_msec;
++				time_msec = (int)(runtime->period_size*1000/runtime->rate);
++				mod_timer(&i2s_info->stream_timer[substream->stream].timer,
++					     jiffies + msecs_to_jiffies(time_msec));
++			}
++		}
++	}
++
++	return 0;
++}
++
++static struct snd_pcm_ops imx_rpmsg_pcm_ops = {
++	.open		= imx_rpmsg_pcm_open,
++	.close		= imx_rpmsg_pcm_close,
++	.ioctl		= snd_pcm_lib_ioctl,
++	.hw_params	= imx_rpmsg_pcm_hw_params,
++	.hw_free	= imx_rpmsg_pcm_hw_free,
++	.trigger	= imx_rpmsg_pcm_trigger,
++	.pointer	= imx_rpmsg_pcm_pointer,
++	.mmap		= imx_rpmsg_pcm_mmap,
++	.ack		= imx_rpmsg_pcm_ack,
++	.prepare	= imx_rpmsg_pcm_prepare,
++};
++
++static int imx_rpmsg_pcm_preallocate_dma_buffer(struct snd_pcm *pcm,
++	int stream, int size)
++{
++	struct snd_pcm_substream *substream = pcm->streams[stream].substream;
++	struct snd_dma_buffer *buf = &substream->dma_buffer;
++
++	buf->dev.type = SNDRV_DMA_TYPE_DEV;
++	buf->dev.dev = pcm->card->dev;
++	buf->private_data = NULL;
++	buf->area = dma_alloc_wc(pcm->card->dev, size,
++				 &buf->addr, GFP_KERNEL);
++	if (!buf->area)
++		return -ENOMEM;
++
++	buf->bytes = size;
++	return 0;
++}
++
++static void imx_rpmsg_pcm_free_dma_buffers(struct snd_pcm *pcm)
++{
++	struct snd_pcm_substream *substream;
++	struct snd_dma_buffer *buf;
++	int stream;
++
++	for (stream = SNDRV_PCM_STREAM_PLAYBACK;
++			stream < SNDRV_PCM_STREAM_LAST; stream++) {
++		substream = pcm->streams[stream].substream;
++		if (!substream)
++			continue;
++
++		buf = &substream->dma_buffer;
++		if (!buf->area)
++			continue;
++
++		dma_free_wc(pcm->card->dev, buf->bytes,
++			    buf->area, buf->addr);
++		buf->area = NULL;
++	}
++}
++
++static int imx_rpmsg_pcm_new(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_card *card = rtd->card->snd_card;
++	struct snd_pcm *pcm = rtd->pcm;
++	struct snd_soc_dai *cpu_dai = rtd->cpu_dai;
++	struct fsl_rpmsg_i2s *rpmsg_i2s = dev_get_drvdata(cpu_dai->dev);
++	struct i2s_info *i2s_info =  &rpmsg_i2s->i2s_info;
++	int ret;
++
++	ret = dma_coerce_mask_and_coherent(card->dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	if (pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream) {
++		ret = imx_rpmsg_pcm_preallocate_dma_buffer(pcm,
++			SNDRV_PCM_STREAM_PLAYBACK,
++			i2s_info->prealloc_buffer_size);
++		if (ret)
++			goto out;
++	}
++
++	if (pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream) {
++		ret = imx_rpmsg_pcm_preallocate_dma_buffer(pcm,
++			SNDRV_PCM_STREAM_CAPTURE,
++			i2s_info->prealloc_buffer_size);
++		if (ret)
++			goto out;
++	}
++
++	icx_lpa_enable(false);
++out:
++	/* free preallocated buffers in case of error */
++	if (ret)
++		imx_rpmsg_pcm_free_dma_buffers(pcm);
++
++	return ret;
++}
++
++static struct snd_soc_component_driver imx_rpmsg_soc_component = {
++	.name		= DRV_NAME,
++	.ops		= &imx_rpmsg_pcm_ops,
++	.pcm_new	= imx_rpmsg_pcm_new,
++	.pcm_free	= imx_rpmsg_pcm_free_dma_buffers,
++};
++
++int imx_rpmsg_platform_register(struct device *dev)
++{
++	struct fsl_rpmsg_i2s  *rpmsg_i2s = dev_get_drvdata(dev);
++	struct snd_soc_component *component;
++	int ret;
++
++	i2s_info_g	=  &rpmsg_i2s->i2s_info;
++
++	ret = devm_snd_soc_register_component(dev, &imx_rpmsg_soc_component,
++					       NULL, 0);
++	if (ret)
++		return ret;
++
++	component = snd_soc_lookup_component(dev, DRV_NAME);
++	if (!component)
++		return -EINVAL;
++
++#ifdef CONFIG_DEBUG_FS
++	component->debugfs_prefix = "dma";
++#endif
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(imx_rpmsg_platform_register);
++
++MODULE_LICENSE("GPL");

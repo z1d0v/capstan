@@ -1,0 +1,252 @@
+From 9c03073e2ebc1afdf79c586e29e9f2b03f532aa3 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 11:44:37 +0000
+Subject: [PATCH 58/60] usb: typec: tcpm_icx/fusb307: quiet period, no -EBUSY
+ refusal (SH-59 -32b)
+
+On the NW-WM1AM2 -32 (T1-same, 1 Dec 2026) the notifier settled the
+port (TOGGLING) 1.4 ms before the freeze; the CC ALERT that starting
+toggling always raises then queued on the frozen tcpm workqueue,
+fusb307_prepare() returned -EBUSY, and the first suspend ever aborted
+at dpm_prepare() on this platform locked the SoC up in the abort path
+(no console output after "Some devices failed to suspend"; PMIC WDOGB
+reset ~2.4 min later).
+
+- tcpm_icx_pm_notify(): once the port has settled, keep polling until
+  it has been quiet (settled, no pending CC/VBUS event) for 50 ms, so
+  the toggling-start ALERT is handled before the freeze. No change
+  when nothing was in flight (no wait at all).
+- tcpm_icx_pm_suspend_check(): log only ("<phase> with X in flight",
+  dev_warn "suspending anyway"); void, takes the phase name. The
+  -EBUSY refusal and its 5 s stuck guard are gone.
+- fusb307: prepare() logs only; new resume_noirq() clears the
+  SUSPEND_ARMED_CC/PWR bits before device IRQs come back, so the wake
+  ALERT handled during resume no longer logs "abort suspend" and no
+  longer calls pm_system_wakeup() during resume.
+---
+ drivers/usb/typec/tcpm/fusb307_icx.c | 30 ++++++++--
+ drivers/usb/typec/tcpm/tcpm_icx.c    | 88 +++++++++++++---------------
+ include/linux/usb/tcpm_icx.h         |  2 +-
+ 3 files changed, 67 insertions(+), 53 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/fusb307_icx.c b/drivers/usb/typec/tcpm/fusb307_icx.c
+index c795fe0ee..40130cb3b 100644
+--- a/drivers/usb/typec/tcpm/fusb307_icx.c
++++ b/drivers/usb/typec/tcpm/fusb307_icx.c
+@@ -4343,10 +4343,8 @@ static int __maybe_unused fusb307_suspend(struct device *dev)
+ 	bool	sem_this_down;
+ 	bool	sem_dev_down;
+ 
+-	/* SH-59: an unplug after prepare() (or one prepare() raced). */
+-	ret = tcpm_icx_pm_suspend_check(chip->port);
+-	if (ret)
+-		return ret;
++	/* SH-59: log an unplug after prepare() (or one prepare() raced). */
++	tcpm_icx_pm_suspend_check(chip->port, "suspend");
+ 
+ 	ret = down_interruptible(&(chip->sem_this));
+ 	sem_this_down = (ret == 0);
+@@ -4440,7 +4438,7 @@ static int __maybe_unused fusb307_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
+-/* SH-59: refuse a suspend while a detach is in flight in tcpm.
++/* SH-59: log a detach still in flight in tcpm (log only, never refuses).
+  * Runs after tasks and workqueues are frozen, before any suspend().
+  */
+ static int __maybe_unused fusb307_prepare(struct device *dev)
+@@ -4448,7 +4446,23 @@ static int __maybe_unused fusb307_prepare(struct device *dev)
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct fusb307_chip *chip = i2c_get_clientdata(client);
+ 
+-	return tcpm_icx_pm_suspend_check(chip->port);
++	tcpm_icx_pm_suspend_check(chip->port, "prepare");
++	return 0;
++}
++
++/* SH-59: drop the "connection change aborts the suspend" arming before
++ * device IRQs come back (resume_device_irqs() runs after the noirq resume
++ * callbacks), so the wake ALERT handled during resume isn't taken for a
++ * late connection change.
++ */
++static int __maybe_unused fusb307_resume_noirq(struct device *dev)
++{
++	struct i2c_client *client = to_i2c_client(dev);
++	struct fusb307_chip *chip = i2c_get_clientdata(client);
++
++	clear_bit(FUSB307_FLAGS_SUSPEND_ARMED_CC, &(chip->flags));
++	clear_bit(FUSB307_FLAGS_SUSPEND_ARMED_PWR, &(chip->flags));
++	return 0;
+ }
+ 
+ /* Resume FUSB307 driver.
+@@ -4572,6 +4586,10 @@ static const struct dev_pm_ops fusb307_pm_ops = {
+ 		fusb307_suspend,
+ 		fusb307_resume
+ 	)
++	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(
++		NULL,
++		fusb307_resume_noirq
++	)
+ };
+ 
+ static const struct i2c_device_id fusb307_id[] = {
+diff --git a/drivers/usb/typec/tcpm/tcpm_icx.c b/drivers/usb/typec/tcpm/tcpm_icx.c
+index d4db88891..00d58e19c 100644
+--- a/drivers/usb/typec/tcpm/tcpm_icx.c
++++ b/drivers/usb/typec/tcpm/tcpm_icx.c
+@@ -355,8 +355,6 @@ struct tcpm_icx_port {
+ 	struct work_struct event_work;
+ 	/* SH-59: hold system suspend while a detach is in flight. */
+ 	struct notifier_block pm_nb;
+-	unsigned long pm_refuse_since;	/* jiffies of the first refusal */
+-	bool pm_refusing;
+ 	struct delayed_work state_machine;
+ 	struct delayed_work vdm_state_machine;
+ 	bool state_machine_running;
+@@ -7061,19 +7059,24 @@ static int tcpm_icx_register_port_extcon_pd(struct tcpm_icx_port *port)
+  * (both CCs forced open for unusual-open ms) and for CC/VBUS events queued
+  * on the frozen workqueue but not yet run.
+  *
+- * Fix: (1) a PM notifier waits, before tasks and workqueues are frozen, until
+- * the port has settled (toggling armed, or attached); the transition runs on
+- * its normal path and timing, exactly as if userspace had waited. (2) For
+- * an unplug that lands after the notifier, tcpm_icx_pm_suspend_check()
+- * lets the TCPC driver's prepare()/suspend() refuse with -EBUSY, so the
+- * system never sleeps with the port unarmed.
++ * Fix: a PM notifier waits, before tasks and workqueues are frozen, until
++ * the port has settled (toggling armed, or attached) and then stayed quiet
++ * for TCPM_ICX_PM_QUIET_MS: starting toggling raises one CC ALERT at once,
++ * and that event must be handled before the freeze too. The transition runs
++ * on its normal path and timing, exactly as if userspace had waited.
++ *
++ * tcpm_icx_pm_suspend_check() only logs what is still in flight at the
++ * TCPC driver's prepare()/suspend(). It used to return -EBUSY; on the
++ * NW-WM1AM2 the first suspend aborted at dpm_prepare() locked the SoC up
++ * in the abort path (watchdog reset, SH-59 T1-same, 1 Dec 2026), so the
++ * refusal is gone until that platform bug is understood.
+  */
+ #define	TCPM_ICX_PM_SETTLE_POLL_MS	(10)
+ #define	TCPM_ICX_PM_SETTLE_MAX_MS	(2000)
+ /* Wait for a TOGGLING_WAIT restart only if it is this close. */
+ #define	TCPM_ICX_PM_TOGGLING_WAIT_MS	(250)
+-/* Stop refusing if the port stays unsettled this long (stuck, not racing). */
+-#define	TCPM_ICX_PM_REFUSE_MAX_MS	(5000)
++/* After settling, wait until the port has been quiet this long. */
++#define	TCPM_ICX_PM_QUIET_MS		(50)
+ 
+ /* @pre port->lock held. Returns the state name we wait for, or NULL. */
+ static const char *tcpm_icx_pm_unsettled(struct tcpm_icx_port *port,
+@@ -7124,6 +7127,8 @@ static int tcpm_icx_pm_notify(struct notifier_block *nb,
+ 	const char	*what;
+ 	const char	*first = NULL;
+ 	unsigned long	start;
++	unsigned long	quiet_since = 0;
++	bool		quiet_running = false;
+ 	unsigned int	waited;
+ 
+ 	if (action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE)
+@@ -7140,8 +7145,23 @@ static int tcpm_icx_pm_notify(struct notifier_block *nb,
+ 		}
+ 		mutex_unlock(&port->lock);
+ 		waited = jiffies_to_msecs(jiffies - start);
+-		if (!what || waited >= TCPM_ICX_PM_SETTLE_MAX_MS)
++		if (waited >= TCPM_ICX_PM_SETTLE_MAX_MS)
+ 			break;
++		if (what) {
++			quiet_running = false;
++		} else if (!first) {
++			/* Nothing was in flight: no wait at all. */
++			break;
++		} else if (!quiet_running) {
++			/* Settled: now let the toggling-start ALERT (and
++			 * anything else it triggers) be handled.
++			 */
++			quiet_running = true;
++			quiet_since = jiffies;
++		} else if (time_after_eq(jiffies, quiet_since +
++				msecs_to_jiffies(TCPM_ICX_PM_QUIET_MS))) {
++			break;
++		}
+ 		msleep(TCPM_ICX_PM_SETTLE_POLL_MS);
+ 	}
+ 
+@@ -7158,54 +7178,30 @@ static int tcpm_icx_pm_notify(struct notifier_block *nb,
+ }
+ 
+ /**
+- * tcpm_icx_pm_suspend_check() - may the system suspend now?
++ * tcpm_icx_pm_suspend_check() - log a Type-C transition still in flight
+  * @port: port from tcpm_icx_register_port(), may be NULL/ERR.
++ * @phase: PM callback name for the log ("prepare", "suspend").
+  *
+- * Call from the TCPC driver's dev_pm_ops prepare() and suspend(). Returns
+- * -EBUSY when a detach, an unusual-partner open or a CC/VBUS event is still
+- * in flight (it can't progress: the tcpm workqueue is frozen by then), so
+- * the PM core aborts this suspend and thaws everything instead of freezing
+- * the port with DRP toggling not armed.
++ * Called from the TCPC driver's dev_pm_ops prepare() and suspend(), after
++ * the tcpm workqueue is frozen. Log only: the suspend goes on (see the SH-59
++ * comment above for why this no longer returns -EBUSY).
+  */
+-int tcpm_icx_pm_suspend_check(struct tcpm_icx_port *port)
++void tcpm_icx_pm_suspend_check(struct tcpm_icx_port *port, const char *phase)
+ {
+ 	const char	*what;
+ 
+ 	if (IS_ERR_OR_NULL(port))
+-		return 0;
++		return;
+ 
+ 	mutex_lock(&port->lock);
+ 	what = tcpm_icx_pm_unsettled(port, false);
+-	if (!what) {
+-		port->pm_refusing = false;
+-	} else if (!port->pm_refusing) {
+-		port->pm_refusing = true;
+-		port->pm_refuse_since = jiffies;
+-	} else if (time_after(jiffies, port->pm_refuse_since +
+-			msecs_to_jiffies(TCPM_ICX_PM_REFUSE_MAX_MS))) {
+-		/* Not a race: the port is stuck (e.g. toggling can't be
+-		 * started). Never keep the system from sleeping for it.
+-		 */
+-		tcpm_icx_log_force(port,
+-			"PM: %s for over %u ms, allow suspend", what,
+-			TCPM_ICX_PM_REFUSE_MAX_MS);
+-		port->pm_refusing = false;
+-		mutex_unlock(&port->lock);
+-		dev_warn(port->dev, "Type-C %s stuck, suspending anyway\n",
+-			what);
+-		return 0;
+-	}
+ 	if (what)
+-		tcpm_icx_log_force(port, "PM: refuse suspend, %s in flight",
++		tcpm_icx_log_force(port, "PM: %s with %s in flight", phase,
+ 			what);
+ 	mutex_unlock(&port->lock);
+-	if (!what)
+-		return 0;
+-
+-	dev_warn(port->dev, "refuse suspend: Type-C %s in flight\n", what);
+-	/* Account it to this device in /sys/class/wakeup. */
+-	pm_wakeup_dev_event(port->dev, 0, false);
+-	return -EBUSY;
++	if (what)
++		dev_warn(port->dev, "%s: Type-C %s in flight, suspending anyway\n",
++			phase, what);
+ }
+ EXPORT_SYMBOL_GPL(tcpm_icx_pm_suspend_check);
+ 
+diff --git a/include/linux/usb/tcpm_icx.h b/include/linux/usb/tcpm_icx.h
+index d44ba8925..6357b240f 100644
+--- a/include/linux/usb/tcpm_icx.h
++++ b/include/linux/usb/tcpm_icx.h
+@@ -175,7 +175,7 @@ void tcpm_icx_pd_transmit_complete(struct tcpm_icx_port *port,
+ 			       enum tcpm_transmit_status status);
+ void tcpm_icx_pd_hard_reset(struct tcpm_icx_port *port);
+ void tcpm_icx_tcpc_reset(struct tcpm_icx_port *port);
+-int tcpm_icx_pm_suspend_check(struct tcpm_icx_port *port);
++void tcpm_icx_pm_suspend_check(struct tcpm_icx_port *port, const char *phase);
+ int tcpm_icx_extcon_chg_usb_pd_event(struct tcpm_icx_port *port,
+ 	bool state, union extcon_property_value prop);
+ 

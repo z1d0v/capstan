@@ -1,0 +1,117 @@
+From e36b7c43be2fff4417e2f3e43a53468ce68642f2 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:00:01 +0000
+Subject: [PATCH 23/60] Input: bma4xy: port the NW-WM1AM2 BMA422 driver to 6.18
+
+In-tree build (INPUT_BMA4XY_ICX, module bma4xy, -DBMA422 as in the
+5.4 LKM Makefile): timespec64, single-argument probe, void remove,
+gpiod-only headers, explicit fallthrough. Behaviour unchanged.
+---
+ drivers/input/misc/Kconfig                |  7 +++++++
+ drivers/input/misc/Makefile               |  1 +
+ drivers/input/misc/bma4xy/Makefile        |  5 +++++
+ drivers/input/misc/bma4xy/bma4xy_driver.c | 10 +++++-----
+ drivers/input/misc/bma4xy/bma4xy_i2c.c    |  9 +++------
+ 5 files changed, 21 insertions(+), 11 deletions(-)
+ create mode 100644 drivers/input/misc/bma4xy/Makefile
+
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index cc2558630..e38c11fb9 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -992,4 +992,11 @@ config INPUT_STPMIC1_ONKEY
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called stpmic1_onkey.
+ 
++config INPUT_BMA4XY_ICX
++	tristate "Bosch BMA422 accelerometer (NW-WM1AM2)"
++	depends on I2C && OF
++	help
++	  Bosch bma4xy input driver as used by the Sony NW-WM1AM2 5.4
++	  kernel (BMA422 on I2C). Module name bma4xy.
++
+ endif
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index f5ebfa9d9..cf250a135 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -95,3 +95,4 @@ obj-$(CONFIG_INPUT_WM831X_ON)		+= wm831x-on.o
+ obj-$(CONFIG_INPUT_XEN_KBDDEV_FRONTEND)	+= xen-kbdfront.o
+ obj-$(CONFIG_INPUT_YEALINK)		+= yealink.o
+ obj-$(CONFIG_INPUT_IDEAPAD_SLIDEBAR)	+= ideapad_slidebar.o
++obj-$(CONFIG_INPUT_BMA4XY_ICX)	+= bma4xy/
+diff --git a/drivers/input/misc/bma4xy/Makefile b/drivers/input/misc/bma4xy/Makefile
+new file mode 100644
+index 000000000..7ed779983
+--- /dev/null
++++ b/drivers/input/misc/bma4xy/Makefile
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: GPL-2.0
++# Bosch BMA4xy accelerometer, NW-WM1AM2 build (BMA422, I2C)
++ccflags-y += -DBMA422
++obj-$(CONFIG_INPUT_BMA4XY_ICX) += bma4xy.o
++bma4xy-y := bma4xy_driver.o bma4.o bma4xy_i2c.o bma422.o bs_log.o
+diff --git a/drivers/input/misc/bma4xy/bma4xy_driver.c b/drivers/input/misc/bma4xy/bma4xy_driver.c
+index 54122cbb9..db369cc1e 100644
+--- a/drivers/input/misc/bma4xy/bma4xy_driver.c
++++ b/drivers/input/misc/bma4xy/bma4xy_driver.c
+@@ -28,8 +28,7 @@
+ #include <linux/ktime.h>
+ #include <linux/jiffies.h>
+ #include <linux/firmware.h>
+-#include <linux/gpio.h>
+-#include <linux/of_gpio.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/of_irq.h>
+ #include "bma4xy_driver.h"
+ #include "bs_log.h"
+@@ -99,8 +98,8 @@ static void bma4xy_i2c_delay(u32 msec)
+ uint64_t bma4xy_get_alarm_timestamp(void)
+ {
+ 	uint64_t ts_ap;
+-	struct timespec tmp_time;
+-	tmp_time = ktime_to_timespec(ktime_get_boottime());
++	struct timespec64 tmp_time;
++	tmp_time = ktime_to_timespec64(ktime_get_boottime());
+ 	ts_ap = (uint64_t)tmp_time.tv_sec * 1000000000 + tmp_time.tv_nsec;
+ 	return ts_ap;
+ }
+@@ -1706,7 +1705,8 @@ static ssize_t bma4xy_store_reg_val(struct device *dev,
+ 		PDEBUG("digit is %d", digit);
+ 		switch (status) {
+ 		case 2:
+-			++j; /* Fall thru */
++			++j;
++			fallthrough;
+ 		case 0:
+ 			reg_data[j] = digit;
+ 			status = 1;
+diff --git a/drivers/input/misc/bma4xy/bma4xy_i2c.c b/drivers/input/misc/bma4xy/bma4xy_i2c.c
+index 04f6098af..da8b1aeac 100644
+--- a/drivers/input/misc/bma4xy/bma4xy_i2c.c
++++ b/drivers/input/misc/bma4xy/bma4xy_i2c.c
+@@ -155,8 +155,7 @@ int bma4xy_write_config_stream(uint8_t dev_addr,
+ 		bma4xy_i2c_client, reg_addr, data, len);
+ 	return err;
+ }
+-static int bma4xy_i2c_probe(struct i2c_client *client,
+-	const struct i2c_device_id *id)
++static int bma4xy_i2c_probe(struct i2c_client *client)
+ {
+ 	int err = 0;
+ 	struct bma4xy_client_data *client_data = NULL;
+@@ -218,12 +217,10 @@ static int bma4xy_i2c_resume(struct device *dev)
+ 	return err;
+ }
+ 
+-static int bma4xy_i2c_remove(struct i2c_client *client)
++static void bma4xy_i2c_remove(struct i2c_client *client)
+ {
+-	int err = 0;
+-	err = bma4xy_remove(&client->dev);
++	bma4xy_remove(&client->dev);
+ 	bma4xy_i2c_client = NULL;
+-	return err;
+ }
+ 
+ static const struct i2c_device_id bma4xy_id[] = {

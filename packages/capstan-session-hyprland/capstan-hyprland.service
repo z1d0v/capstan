@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Hyprland on the Walkman panel
+After=capstan-display.service seatd.service systemd-user-sessions.service
+Requires=capstan-display.service
+Wants=seatd.service
+# One compositor at a time: starting this stops the sway session and the other way round.
+Conflicts=capstan-sway.service
+ConditionPathExists=/run/capstan/panel-card
+[Service]
+Type=simple
+# The session user (image default: z1d0v). The image build adds a drop-in when CAPSTAN_USER is different.
+# No Group=: the session runs with the user's own primary group.
+User=z1d0v
+SupplementaryGroups=seat video input
+# Kernel 5.4: a re-opened DRM primary fd is only authenticated with CAP_SYS_ADMIN; aquamarine needs it to export buffers.
+AmbientCapabilities=CAP_SYS_ADMIN
+PAMName=login
+# %U / %h resolve to the User= above. HOME, USER and LOGNAME are set by systemd from User=.
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=HOME=%h
+Environment=LANG=en_US.UTF-8
+Environment=AQ_DRM_DEVICES=/run/capstan/panel-card
+Environment=LIBGL_ALWAYS_SOFTWARE=1
+Environment=GALLIUM_DRIVER=llvmpipe
+Environment=MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+# No ExecStartPre: each one opened its own PAM login session (PAMName applies to every Exec line), and the first
+# had to wait for the user manager to start. /run/user/%U comes from pam_systemd (user-runtime-dir@%U).
+ExecStart=/usr/bin/capstan-start-hyprland
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

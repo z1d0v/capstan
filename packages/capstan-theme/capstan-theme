@@ -1,0 +1,1367 @@
+#!/usr/bin/env python3
+"""capstan-theme — list, set, inspect and resolve Capstan themes.
+
+Layout (Omarchy-inspired):
+  /usr/share/capstan/themes/<name>/     system themes
+  ~/.config/capstan/themes/<name>/      user themes (overlay the system name)
+  ~/.config/capstan/theme/current       symlink to the resolved active theme
+  ~/.config/capstan/theme/current.name  active theme id
+  ~/.config/capstan/theme/background    symlink to the active wallpaper
+  ~/.config/capstan/theme/reload        stamp file apps can watch
+
+Anything a theme does not declare is taken from the inherit chain,
+then from the base fallback tokyo-night (so decorations unique to one
+theme do not leak into other themes). The shipped *active* default
+(new images, the DEFAULT marker, and capstan-theme when nothing is
+set) is modern (0.8.0; was midnight-gold).
+
+Layout lengths and font sizes in theme.toml are density-independent
+pixels (dp). `capstan-theme set` records live panel metrics in
+metrics.json (and resolved px values in resolved.json). `capstan-theme
+metrics` prints the same JSON. Assets prefer SVG, then the best-fit
+raster for the current orientation and resolution.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from contextlib import contextmanager
+from pathlib import Path
+
+DEFAULT_THEME = "modern"
+# Complete base set used when an icon or key is missing after the inherit chain.
+# Modern is the canonical self-contained template (full CC0 icon set, no custom
+# decorations); falls back to tokyo-night if modern is not present.
+BASE_THEME = "modern"
+_FALLBACK_BASE_THEME = "tokyo-night"
+SYS_THEMES = Path(os.environ.get("CAPSTAN_THEMES_DIR", "/usr/share/capstan/themes"))
+
+# Android-style density-independent pixel. 1 dp = 1 px at 160 dpi.
+BASE_DPI = 160.0
+
+# Known ST7703 panel on the NW-WM1AM2 / NW-WM1ZM2, used when neither the
+# compositor nor DRM can give a size. Physical size matches what Hyprland
+# reports for DSI-1 on this panel (65 mm × 117 mm). compositor_scale is the
+# sway session's output scale (logical 360x640), used when no compositor
+# answers, e.g. at image build.
+FALLBACK_PANEL = {
+    "name": "DSI-1",
+    "width": 720,
+    "height": 1280,
+    "physical_width_mm": 65,
+    "physical_height_mm": 117,
+    "refresh_hz": 60.15,
+    "transform": 0,
+    "compositor_scale": 2.0,
+}
+
+RASTER_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+VECTOR_SUFFIXES = {".svg"}
+IMAGE_SUFFIXES = VECTOR_SUFFIXES | RASTER_SUFFIXES
+
+# Layout / font keys that are lengths in dp. Counts and style names are not.
+FONT_LENGTH_KEYS = ("ui_size", "mono_size", "display_size")
+LAYOUT_LENGTH_KEYS = (
+    "radius",
+    "radius_small",
+    "radius_large",
+    "gap",
+    "gap_tight",
+    "gap_loose",
+    "pad",
+    "pad_tight",
+    "border_size",
+    "button_height",
+    "icon_size",
+    "icon_size_sm",
+    "icon_size_lg",
+    "progress_height",
+    "min_touch",
+    "min_touch_px",  # historical name, also dp
+)
+ORIENT_RE = re.compile(r"(?:^|[-_])(portrait|landscape)(?:[-_]|$)")
+SIZE_RE = re.compile(r"(?:^|[-_])(\d{2,5})x(\d{2,5})(?:[-_.]|$)")
+
+
+def home() -> Path:
+    return Path(os.environ.get("HOME", str(Path.home())))
+
+
+def user_themes() -> Path:
+    return home() / ".config/capstan/themes"
+
+
+def theme_state_dir() -> Path:
+    return home() / ".config/capstan/theme"
+
+
+def applied_dir() -> Path:
+    return home() / ".local/state/capstan/theme/applied"
+
+
+def current_link() -> Path:
+    return theme_state_dir() / "current"
+
+
+def current_name_path() -> Path:
+    return theme_state_dir() / "current.name"
+
+
+def background_link() -> Path:
+    return theme_state_dir() / "background"
+
+
+def reload_stamp() -> Path:
+    return theme_state_dir() / "reload"
+
+
+def hook_dir() -> Path:
+    return home() / ".config/capstan/hooks"
+
+
+def foot_theme_link() -> Path:
+    return home() / ".config/foot/theme.ini"
+
+
+def default_theme_id() -> str:
+    marker = SYS_THEMES / "DEFAULT"
+    if marker.is_file():
+        value = marker.read_text().strip()
+        if value:
+            return normalize(value)
+    return DEFAULT_THEME
+
+
+def normalize(name: str) -> str:
+    # Same idea as Omarchy: "Tokyo Night" and "tokyo-night" both work.
+    cleaned = "".join(ch for ch in name if ch not in "<>")
+    return cleaned.strip().lower().replace(" ", "-")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(msg, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def load_toml(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    with path.open("rb") as fh:
+        try:
+            return tomllib.load(fh)
+        except tomllib.TOMLDecodeError as exc:
+            die(f"invalid TOML {path}: {exc}")
+
+
+def list_theme_ids() -> list[str]:
+    ids: set[str] = set()
+    for root in (SYS_THEMES, user_themes()):
+        if not root.is_dir():
+            continue
+        for child in root.iterdir():
+            if child.name.startswith("."):
+                continue
+            if child.is_dir() and (
+                (child / "colors.toml").is_file() or (child / "theme.toml").is_file()
+            ):
+                ids.add(child.name)
+    return sorted(ids)
+
+
+def theme_sources(name: str) -> tuple[Path | None, Path | None]:
+    """Return (user_dir, system_dir) for a theme id; either may be None."""
+    name = normalize(name)
+    user = user_themes() / name
+    system = SYS_THEMES / name
+    return (user if user.is_dir() else None, system if system.is_dir() else None)
+
+
+def theme_exists(name: str) -> bool:
+    user, system = theme_sources(name)
+    return user is not None or system is not None
+
+
+def theme_root(name: str) -> Path | None:
+    """User dir if present, else the system dir."""
+    user, system = theme_sources(name)
+    return user or system
+
+
+LIST_JSON_KEYS = (
+    "id",
+    "name",
+    "description",
+    "author",
+    "license",
+    "version",
+    "path",
+    "preview",
+    "current",
+)
+
+
+def theme_record(name: str, active: str | None = None) -> dict:
+    """One element of `capstan-theme list --json` / `current --json`."""
+    name = normalize(name)
+    root = theme_root(name)
+    meta = (load_toml(root / "theme.toml") if root is not None else {}).get("theme") or {}
+    preview = (root / "preview.png") if root is not None else None
+    if active is None:
+        active = current_id()
+    return {
+        "id": name,
+        "name": str(meta.get("name") or name),
+        "description": str(meta.get("description") or ""),
+        "author": str(meta.get("author") or ""),
+        "license": str(meta.get("license") or ""),
+        "version": str(meta.get("version") or ""),
+        "path": str(root) if root is not None else "",
+        "preview": str(preview.resolve()) if preview is not None and preview.is_file() else None,
+        "current": bool(active) and name == active,
+    }
+
+
+def current_id() -> str | None:
+    path = current_name_path()
+    if path.is_file():
+        value = path.read_text().strip()
+        if value:
+            return normalize(value)
+    link = current_link()
+    if link.is_symlink() or link.is_dir():
+        # fall back to the directory name when current.name is missing
+        try:
+            target = link.resolve()
+        except OSError:
+            target = Path(os.path.normpath(str(link)))
+        if target.name and target.name != "applied":
+            return target.name
+    return None
+
+
+def inherit_chain(manifest: dict, seen: set[str] | None = None) -> list[str]:
+    seen = seen or set()
+    parent = (manifest.get("theme") or {}).get("inherits")
+    if not parent:
+        return []
+    parent = normalize(str(parent))
+    if parent in seen:
+        return []
+    seen.add(parent)
+    _, system = theme_sources(parent)
+    user, _ = theme_sources(parent)
+    src = user or system
+    parent_manifest = load_toml(src / "theme.toml") if src else {}
+    return [parent] + inherit_chain(parent_manifest, seen)
+
+
+def copy_tree(src: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        # Don't copy a nested current/applied accidentally
+        if item.name in {"next", "applied"}:
+            continue
+        target = dest / item.name
+        if item.is_dir():
+            shutil.copytree(item, target, dirs_exist_ok=True, symlinks=True)
+        else:
+            shutil.copy2(item, target, follow_symlinks=True)
+
+
+def hex_strip(value: str, fallback: str = "000000") -> str:
+    value = (value or fallback).strip()
+    if value.startswith("#"):
+        value = value[1:]
+    if len(value) not in {3, 6, 8}:
+        value = fallback.lstrip("#")
+    return value
+
+
+def generate_foot_ini(colors: dict, dest: Path) -> None:
+    def s(key: str, alt: str | None = None) -> str:
+        raw = colors.get(key) or (colors.get(alt) if alt else None) or "000000"
+        return hex_strip(str(raw))
+
+    dest.write_text(
+        "# Generated by capstan-theme from colors.toml\n"
+        "[colors-dark]\n"
+        f"foreground={s('foreground')}\n"
+        f"background={s('background')}\n"
+        f"selection-foreground={s('selection_foreground', 'bright_foreground')}\n"
+        f"selection-background={s('selection_background', 'selection')}\n"
+        "\n"
+        f"cursor={s('background')} {s('cursor', 'bright_foreground')}\n"
+        "\n"
+        + "\n".join(f"regular{i}={s(f'color{i}')}" for i in range(8))
+        + "\n\n"
+        + "\n".join(f"bright{i}={s(f'color{i+8}')}" for i in range(8))
+        + "\n"
+    )
+
+
+
+# ----- panel metrics -------------------------------------------------------
+
+
+def hypr_env() -> dict[str, str]:
+    """Environment for hyprctl: XDG_RUNTIME_DIR and HYPRLAND_INSTANCE_SIGNATURE."""
+    env = os.environ.copy()
+    uid = os.getuid()
+    rundir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    env["XDG_RUNTIME_DIR"] = rundir
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr = Path(rundir) / "hypr"
+        if hypr.is_dir():
+            kids = sorted(
+                p.name
+                for p in hypr.iterdir()
+                if p.is_dir() and not p.name.startswith(".")
+            )
+            if kids:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = kids[-1]
+    return env
+
+
+def _positive_int(value) -> int | None:
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _positive_float(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def parse_edid_mm(edid: bytes) -> tuple[int, int] | None:
+    """Return (width_mm, height_mm) from a raw EDID blob, or None."""
+    if len(edid) < 128:
+        return None
+    if edid[0:8] != bytes([0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]):
+        return None
+    for off in (54, 72, 90, 108):
+        if off + 13 > len(edid):
+            break
+        if edid[off] == 0 and edid[off + 1] == 0:
+            continue
+        width_mm = ((edid[off + 12] & 0xF0) << 4) | edid[off + 10]
+        height_mm = ((edid[off + 12] & 0x0F) << 8) | edid[off + 11]
+        if width_mm > 0 and height_mm > 0:
+            return width_mm, height_mm
+    cm_w, cm_h = edid[21], edid[22]
+    if cm_w > 0 and cm_h > 0:
+        return cm_w * 10, cm_h * 10
+    return None
+
+
+def _read_drm_connector(path: Path) -> dict | None:
+    status = (path / "status").read_text().strip() if (path / "status").is_file() else ""
+    if status and status != "connected":
+        return None
+    enabled = (path / "enabled").read_text().strip() if (path / "enabled").is_file() else ""
+    info: dict = {"name": path.name.split("-", 1)[-1] if "-" in path.name else path.name, "source": "drm"}
+    if enabled:
+        info["enabled"] = enabled == "enabled"
+    modes = path / "modes"
+    if modes.is_file():
+        first = modes.read_text().strip().splitlines()
+        if first:
+            m = re.match(r"(\d+)x(\d+)", first[0].strip())
+            if m:
+                info["width"] = int(m.group(1))
+                info["height"] = int(m.group(2))
+    for key, fname in (
+        ("physical_width_mm", "width_mm"),
+        ("physical_height_mm", "height_mm"),
+    ):
+        fp = path / fname
+        if fp.is_file():
+            val = _positive_int(fp.read_text().strip())
+            if val:
+                info[key] = val
+    edid_path = path / "edid"
+    if edid_path.is_file() and "physical_width_mm" not in info:
+        try:
+            blob = edid_path.read_bytes()
+        except OSError:
+            blob = b""
+        parsed = parse_edid_mm(blob) if blob else None
+        if parsed:
+            info["physical_width_mm"], info["physical_height_mm"] = parsed
+    if "width" not in info:
+        return None
+    return info
+
+
+def collect_drm() -> dict | None:
+    root = Path("/sys/class/drm")
+    if not root.is_dir():
+        return None
+    found: list[dict] = []
+    for child in sorted(root.iterdir()):
+        # Connectors look like card0-DSI-1, card0-HDMI-A-1, …
+        if not child.name.startswith("card") or "-" not in child.name[4:]:
+            continue
+        if not (child / "status").is_file() and not (child / "modes").is_file():
+            continue
+        info = _read_drm_connector(child)
+        if info:
+            found.append(info)
+    if not found:
+        return None
+    # Prefer an enabled DSI panel, then any enabled connector, then the first.
+    def rank(item: dict) -> tuple[int, int]:
+        name = str(item.get("name") or "").upper()
+        dsi = 0 if name.startswith("DSI") else 1
+        en = 0 if item.get("enabled") else 1
+        return (en, dsi)
+
+    found.sort(key=rank)
+    return found[0]
+
+
+def load_compositor():
+    """capstan-compositor (capstan-session), imported in-process; the repository copy from a checkout."""
+    import importlib.machinery
+    import importlib.util
+    here = Path(os.path.realpath(__file__)).parent
+    for path in (os.environ.get("CAPSTAN_COMPOSITOR_PY"), "/usr/bin/capstan-compositor",
+                 here.parent / "capstan-session" / "capstan-compositor"):
+        if path and Path(path).is_file():
+            try:
+                loader = importlib.machinery.SourceFileLoader("capstan_compositor", str(path))
+                spec = importlib.util.spec_from_loader("capstan_compositor", loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                return mod
+            except Exception:
+                return None
+    return None
+
+
+def collect_compositor() -> dict | None:
+    """The panel as the running compositor (sway or Hyprland) reports it, through capstan-compositor."""
+    cc = load_compositor()
+    if cc is None:
+        return None
+    try:
+        backend = cc.connect(timeout=2)
+        monitors = backend.outputs() if backend else None
+    except Exception:
+        return None
+    if not monitors:
+        return None
+    mon = next((m for m in monitors if m.get("name") == "DSI-1"), None) or next(
+        (m for m in monitors if m.get("focused")), monitors[0])
+    width = _positive_int(mon.get("width"))
+    height = _positive_int(mon.get("height"))
+    if not width or not height:
+        return None
+    info: dict = {
+        "name": mon.get("name") or "",
+        "width": width,
+        "height": height,
+        "source": backend.name,
+        "transform": int(mon.get("transform") or 0),
+        "compositor_scale": _positive_float(mon.get("scale")) or 1.0,
+    }
+    refresh = _positive_float(mon.get("refresh_hz"))
+    if refresh:
+        info["refresh_hz"] = refresh
+    pw = _positive_int(mon.get("physical_width_mm"))
+    ph = _positive_int(mon.get("physical_height_mm"))
+    if pw:
+        info["physical_width_mm"] = pw
+    if ph:
+        info["physical_height_mm"] = ph
+    return info
+
+
+def _merge_panel(*sources: dict | None) -> dict:
+    """Overlay panel dicts, later sources win for set keys."""
+    merged = dict(FALLBACK_PANEL)
+    merged["source"] = "fallback-wm1-st7703"
+    used = ["fallback"]
+    for src in sources:
+        if not src:
+            continue
+        used.append(str(src.get("source") or "unknown"))
+        for key, value in src.items():
+            if key == "source":
+                continue
+            if value in (None, "", 0):
+                continue
+            merged[key] = value
+        merged["source"] = src.get("source") or merged["source"]
+    merged["sources"] = used
+    return merged
+
+
+def compute_metrics(panel: dict | None = None) -> dict:
+    """Fill dpi, scale and orientation from a raw panel dict."""
+    if panel is None:
+        # Live: the compositor wins, DRM fills gaps, fallback last.
+        panel = _merge_panel(collect_drm(), collect_compositor())
+    width = int(panel["width"])
+    height = int(panel["height"])
+    mm_w = _positive_float(panel.get("physical_width_mm"))
+    mm_h = _positive_float(panel.get("physical_height_mm"))
+    if not mm_w or not mm_h:
+        mm_w = float(FALLBACK_PANEL["physical_width_mm"])
+        mm_h = float(FALLBACK_PANEL["physical_height_mm"])
+    inch_w = mm_w / 25.4
+    inch_h = mm_h / 25.4
+    dpi_x = width / inch_w
+    dpi_y = height / inch_h
+    dpi = math.hypot(width, height) / math.hypot(inch_w, inch_h)
+    scale = dpi / BASE_DPI
+    transform = int(panel.get("transform") or 0)
+    # Hyprland already reports width/height after transform. 0/2 keep
+    # native axes; 1/3 are 90/270. Orientation follows the current axes.
+    orientation = "landscape" if width > height else "portrait"
+    compositor_scale = _positive_float(panel.get("compositor_scale")) or 1.0
+    scale_logical = scale / compositor_scale
+    metrics = {
+        "width": width,
+        "height": height,
+        "physical_width_mm": int(round(mm_w)),
+        "physical_height_mm": int(round(mm_h)),
+        "dpi": round(dpi, 2),
+        "dpi_x": round(dpi_x, 2),
+        "dpi_y": round(dpi_y, 2),
+        "scale": round(scale, 4),
+        "scale_logical": round(scale_logical, 4),
+        "compositor_scale": round(compositor_scale, 4),
+        "orientation": orientation,
+        "transform": transform,
+        "width_dp": round(width / scale, 2),
+        "height_dp": round(height / scale, 2),
+        "width_logical": int(round(width / compositor_scale)),
+        "height_logical": int(round(height / compositor_scale)),
+        "base_dpi": int(BASE_DPI),
+        "name": panel.get("name") or "",
+        "source": panel.get("source") or "fallback-wm1-st7703",
+        "sources": panel.get("sources") or [panel.get("source") or "fallback"],
+    }
+    if panel.get("refresh_hz"):
+        metrics["refresh_hz"] = round(float(panel["refresh_hz"]), 3)
+    return metrics
+
+
+def dp_to_px(dp, scale: float) -> int:
+    try:
+        value = float(dp)
+    except (TypeError, ValueError):
+        return 0
+    px = int(round(value * scale))
+    if value > 0 and px < 1:
+        return 1
+    return px
+
+
+def build_resolved(manifest: dict, metrics: dict) -> dict:
+    """theme.toml lengths in dp, plus px and compositor-logical pixels."""
+    scale = float(metrics["scale"])
+    scale_logical = float(metrics["scale_logical"])
+    fonts_in = dict(manifest.get("fonts") or {})
+    layout_in = dict(manifest.get("layout") or {})
+    cursor_in = dict(manifest.get("cursor") or {})
+    # Alias: min_touch is the preferred name; min_touch_px is historical.
+    if "min_touch" not in layout_in and "min_touch_px" in layout_in:
+        layout_in["min_touch"] = layout_in["min_touch_px"]
+    elif "min_touch_px" not in layout_in and "min_touch" in layout_in:
+        layout_in["min_touch_px"] = layout_in["min_touch"]
+
+    def expand(block: dict, length_keys: tuple[str, ...]) -> dict:
+        out: dict = {}
+        for key, raw in block.items():
+            if key in length_keys:
+                out[f"{key}_dp"] = raw
+                out[f"{key}_px"] = dp_to_px(raw, scale)
+                out[f"{key}_logical"] = dp_to_px(raw, scale_logical)
+            else:
+                out[key] = raw
+        return out
+
+    return {
+        "theme": (manifest.get("theme") or {}).get("id") or current_id() or "",
+        "units": "dp values come from theme.toml; px = round(dp * metrics.scale); "
+        "logical = round(dp * metrics.scale_logical) for Wayland (sway, Hyprland).",
+        "metrics": metrics,
+        "fonts": expand(fonts_in, FONT_LENGTH_KEYS),
+        "layout": expand(layout_in, LAYOUT_LENGTH_KEYS),
+        "cursor": expand(cursor_in, ("size",)),
+    }
+
+
+def write_json(path: Path, data: dict) -> None:
+    path.write_text(json.dumps(data, indent=2, sort_keys=False) + "\n")
+
+
+# ----- resolution-aware asset picking --------------------------------------
+
+
+def png_size(path: Path) -> tuple[int, int] | None:
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(24)
+    except OSError:
+        return None
+    if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
+        width, height = struct.unpack(">II", header[16:24])
+        if width > 0 and height > 0:
+            return width, height
+    return None
+
+
+def svg_size(path: Path) -> tuple[int, int] | None:
+    try:
+        text = path.read_text(errors="ignore")[:4000]
+    except OSError:
+        return None
+    vb = re.search(r'viewBox\s*=\s*"\s*[\d.-]+\s+[\d.-]+\s+([\d.]+)\s+([\d.]+)', text)
+    if vb:
+        w, h = float(vb.group(1)), float(vb.group(2))
+        if w > 0 and h > 0:
+            return int(round(w)), int(round(h))
+    wh = re.search(r'\bwidth\s*=\s*"([\d.]+)"[^>]*\bheight\s*=\s*"([\d.]+)"', text)
+    if wh:
+        w, h = float(wh.group(1)), float(wh.group(2))
+        if w > 0 and h > 0:
+            return int(round(w)), int(round(h))
+    return None
+
+
+def image_size(path: Path) -> tuple[int, int] | None:
+    suffix = path.suffix.lower()
+    if suffix == ".png":
+        return png_size(path)
+    if suffix == ".svg":
+        return svg_size(path)
+    return None
+
+
+def strip_variant(stem: str) -> str:
+    """Drop trailing -portrait / -landscape / -720x1280 from a file stem."""
+    changed = True
+    while changed and stem:
+        changed = False
+        m = SIZE_RE.search(stem)
+        if m and m.end() == len(stem):
+            stem = stem[: m.start()].rstrip("-_")
+            changed = True
+            continue
+        m = re.search(r"[-_](portrait|landscape)$", stem)
+        if m:
+            stem = stem[: m.start()]
+            changed = True
+    return stem or stem
+
+
+def logical_stem(path: Path | str) -> str:
+    name = Path(path).stem
+    return strip_variant(name) or Path(path).stem
+
+
+def file_orientation(path: Path) -> str | None:
+    m = ORIENT_RE.search(path.stem.lower())
+    if m:
+        return m.group(1)
+    # parent dir named portrait/ or landscape/
+    parent = path.parent.name.lower()
+    if parent in {"portrait", "landscape"}:
+        return parent
+    size = image_size(path)
+    if size:
+        return "landscape" if size[0] > size[1] else "portrait"
+    return None
+
+
+def file_declared_size(path: Path) -> tuple[int, int] | None:
+    m = SIZE_RE.search(path.stem)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return image_size(path)
+
+
+def collect_variants(root: Path, declared: str | None, name: str) -> list[Path]:
+    """All candidate files in root for a logical asset name or declared path."""
+    places: list[Path] = []
+    if declared:
+        rel = Path(declared)
+        base_dir = root / rel.parent
+        stem = logical_stem(rel)
+        places.append(base_dir)
+        for orient in ("portrait", "landscape"):
+            places.append(base_dir / orient)
+    else:
+        stem = logical_stem(name) if name else name
+        for folder in ("icons", "assets", "sounds", "backgrounds"):
+            places.append(root / folder)
+            places.append(root / folder / "portrait")
+            places.append(root / folder / "landscape")
+        places.append(root)
+
+    seen: set[Path] = set()
+    found: list[Path] = []
+    for folder in places:
+        if not folder.is_dir():
+            continue
+        try:
+            children = list(folder.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_file() or child in seen:
+                continue
+            if logical_stem(child) == stem or child.stem == stem:
+                seen.add(child)
+                found.append(child)
+    if declared:
+        exact = root / declared
+        if exact.is_file() and exact not in seen:
+            found.append(exact)
+    return found
+
+
+def score_variant(path: Path, metrics: dict) -> tuple:
+    """Lower is better. Prefer SVG, matching orientation, then best-fit raster."""
+    want_orient = metrics.get("orientation") or "portrait"
+    want_w = int(metrics.get("width") or 0)
+    want_h = int(metrics.get("height") or 0)
+    suffix = path.suffix.lower()
+    is_svg = suffix in VECTOR_SUFFIXES
+    orient = file_orientation(path)
+    orient_score = 0 if orient == want_orient else (1 if orient is None else 2)
+    size = file_declared_size(path)
+
+    if is_svg:
+        # Orientation-specific SVG first, then generic SVG.
+        return (0, orient_score, 0, 0, path.name)
+
+    # Rasters: prefer the smallest that covers the panel, else the largest.
+    if size and want_w and want_h:
+        fw, fh = size
+        covers = fw >= want_w and fh >= want_h
+        # overshoot area (0 if it covers exactly)
+        overshoot = max(0, fw - want_w) * max(0, fh - want_h) + max(0, fw - want_w) + max(0, fh - want_h)
+        # if it doesn't cover, how short it is (bigger shortfall is worse)
+        shortfall = max(0, want_w - fw) * max(0, want_h - fh) + max(0, want_w - fw) + max(0, want_h - fh)
+        fit = (0, overshoot) if covers else (1, shortfall)
+        return (1, orient_score, fit[0], fit[1], path.name)
+    # unknown size: last among rasters of this orientation
+    return (1, orient_score, 2, 10**9, path.name)
+
+
+def pick_best(candidates: list[Path], metrics: dict | None = None) -> Path | None:
+    if not candidates:
+        return None
+    metrics = metrics or compute_metrics()
+    return sorted(candidates, key=lambda p: score_variant(p, metrics))[0]
+
+
+def generate_hyprland_lua(colors: dict, manifest: dict, dest: Path, metrics: dict | None = None) -> None:
+
+    layout = manifest.get("layout") or {}
+    cursor = manifest.get("cursor") or {}
+    accent = hex_strip(str(colors.get("accent") or colors.get("color4") or "7aa2f7"))
+    muted = hex_strip(str(colors.get("muted") or colors.get("color8") or "414868"))
+    background = hex_strip(str(colors.get("background") or "1a1b26"))
+    metrics = metrics or compute_metrics()
+    # Hyprland lengths are compositor-logical pixels; cursor size is physical px.
+    radius = dp_to_px(layout.get("radius", 8), metrics["scale_logical"])
+    border = dp_to_px(layout.get("border_size", 2), metrics["scale_logical"])
+    cursor_theme = str(cursor.get("theme") or "Adwaita")
+    cursor_size = dp_to_px(cursor.get("size") or 24, metrics["scale"])
+    title = (manifest.get("theme") or {}).get("name") or dest.parent.name
+    dest.write_text(
+        f"-- Capstan theme: {title}\n"
+        "-- Generated by capstan-theme from colors.toml / theme.toml.\n"
+        "-- Layout lengths in theme.toml are dp; this file is converted\n"
+        f"-- for a {metrics['width']}×{metrics['height']} {metrics['orientation']} "
+        f"panel at {metrics['dpi']} dpi (scale {metrics['scale']}).\n"
+        "-- Do not enable blur, shadows or animations on this panel.\n"
+        f'hl.env("XCURSOR_THEME", "{cursor_theme}")\n'
+        f'hl.env("XCURSOR_SIZE", "{cursor_size}")\n'
+        f'hl.env("HYPRCURSOR_SIZE", "{cursor_size}")\n'
+        "hl.config({\n"
+        "    general = {\n"
+        f"        border_size = {border},\n"
+        "        col = {\n"
+        f'            active_border   = "rgba({accent}ee)",\n'
+        f'            inactive_border = "rgba({muted}aa)",\n'
+        "        },\n"
+        "    },\n"
+        "    decoration = {\n"
+        f"        rounding = {radius},\n"
+        "        shadow = { enabled = false },\n"
+        "        blur   = { enabled = false },\n"
+        "    },\n"
+        "    animations = { enabled = false },\n"
+        f'    misc = {{ background_color = "rgb({background})" }},\n'
+        "})\n"
+    )
+
+
+def generate_sway_conf(colors: dict, manifest: dict, dest: Path, metrics: dict | None = None) -> None:
+    """sway include: window colours and the cursor theme. sway lengths are logical pixels; the session has no
+    borders, titlebars or gaps, so the colours only show if a local snippet turns borders on."""
+    cursor = manifest.get("cursor") or {}
+    accent = "#" + hex_strip(str(colors.get("accent") or colors.get("color4") or "7aa2f7"))
+    muted = "#" + hex_strip(str(colors.get("muted") or colors.get("color8") or "414868"))
+    background = "#" + hex_strip(str(colors.get("background") or "1a1b26"))
+    foreground = "#" + hex_strip(str(colors.get("foreground") or "c0caf5"))
+    urgent = "#" + hex_strip(str(colors.get("color1") or "f7768e"))
+    metrics = metrics or compute_metrics()
+    cursor_theme = str(cursor.get("theme") or "Adwaita")
+    cursor_size = dp_to_px(cursor.get("size") or 24, metrics["scale_logical"])
+    title = (manifest.get("theme") or {}).get("name") or dest.parent.name
+    dest.write_text(
+        f"# Capstan theme: {title} (sway)\n"
+        "# Generated by capstan-theme from colors.toml / theme.toml. Colours and cursor only;\n"
+        f"# lengths are logical px for a {metrics['width']}x{metrics['height']} panel at sway scale "
+        f"{metrics['compositor_scale']}.\n"
+        f"seat * xcursor_theme {cursor_theme} {cursor_size}\n"
+        "# class                 border  backgr. text    indicator child_border\n"
+        f"client.focused          {accent} {background} {foreground} {accent} {accent}\n"
+        f"client.focused_inactive {muted} {background} {foreground} {muted} {muted}\n"
+        f"client.unfocused        {muted} {background} {foreground} {muted} {muted}\n"
+        f"client.urgent           {urgent} {background} {foreground} {urgent} {urgent}\n"
+    )
+
+
+def wallpaper_file(applied: Path, manifest: dict, metrics: dict | None = None) -> Path | None:
+    declared = (manifest.get("wallpaper") or {}).get("file")
+    candidates = collect_variants(applied, str(declared) if declared else None, "wallpaper")
+    if not candidates:
+        backgrounds = applied / "backgrounds"
+        if backgrounds.is_dir():
+            candidates = [
+                p
+                for p in backgrounds.rglob("*")
+                if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+            ]
+    return pick_best(candidates, metrics)
+
+
+def wallpaper_setter_file(applied: Path, manifest: dict, metrics: dict | None = None) -> Path | None:
+    """Pick a raster wallpaper for swaybg (no SVG support without librsvg)."""
+    declared = (manifest.get("wallpaper") or {}).get("file")
+    candidates = collect_variants(applied, str(declared) if declared else None, "wallpaper")
+    if not candidates:
+        backgrounds = applied / "backgrounds"
+        if backgrounds.is_dir():
+            candidates = [
+                p
+                for p in backgrounds.rglob("*")
+                if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
+            ]
+    rasters = [p for p in candidates if p.suffix.lower() in RASTER_SUFFIXES]
+    return pick_best(rasters or candidates, metrics)
+
+
+
+def assemble(name: str, dest: Path) -> tuple[dict, dict]:
+    """Build a resolved theme directory. Returns (manifest, metrics)."""
+    name = normalize(name)
+    user, system = theme_sources(name)
+    if user is None and system is None:
+        die(f"Theme '{name}' does not exist")
+
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+
+    if system is not None:
+        copy_tree(system, dest)
+    if user is not None:
+        copy_tree(user, dest)
+
+    colors_path = dest / "colors.toml"
+    if not colors_path.is_file():
+        die(f"Theme '{name}' has no colors.toml")
+    colors = load_toml(colors_path)
+    manifest = load_toml(dest / "theme.toml")
+    metrics = compute_metrics()
+    write_json(dest / "metrics.json", metrics)
+    write_json(dest / "resolved.json", build_resolved(manifest, metrics))
+    if not (dest / "foot.ini").is_file():
+        generate_foot_ini(colors, dest / "foot.ini")
+    # Always rewrite hyprland.lua and sway.conf so rounding, border and
+    # cursor follow the live panel scale (theme.toml stays in dp).
+    generate_hyprland_lua(colors, manifest, dest / "hyprland.lua", metrics)
+    generate_sway_conf(colors, manifest, dest / "sway.conf", metrics)
+    return manifest, metrics
+
+
+def atomic_replace_dir(src: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Swap on the same filesystem: dest <- src, old dest removed.
+    if dest.exists() or dest.is_symlink():
+        bak = dest.with_name(dest.name + ".bak")
+        if bak.exists() or bak.is_symlink():
+            shutil.rmtree(bak) if bak.is_dir() and not bak.is_symlink() else bak.unlink()
+        dest.rename(bak)
+        try:
+            src.rename(dest)
+        except Exception:
+            bak.rename(dest)
+            raise
+        if bak.is_symlink():
+            bak.unlink()
+        elif bak.is_dir():
+            shutil.rmtree(bak)
+        elif bak.exists():
+            bak.unlink()
+    else:
+        src.rename(dest)
+
+
+def relink(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link.with_name(link.name + ".new")
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink() if not tmp.is_dir() or tmp.is_symlink() else shutil.rmtree(tmp)
+    tmp.symlink_to(target)
+    tmp.rename(link)
+
+
+# User units whose main process re-themes on SIGUSR1 (capstan_ui.theme.watch).
+RETHEME_UNITS = ("capstan-player.service", "capstan-widgets.service", "capstan-player-ui.service",
+                 "capstan-settings.service", "capstan-shell.service")
+
+
+def catches_sigusr1(pid: int) -> bool:
+    """True if `pid` has a SIGUSR1 handler installed (/proc/<pid>/status SigCgt).
+
+    SIGUSR1's default action ends the process, so a UI still starting up (no
+    handler yet) is skipped rather than killed; it reads the new theme when it
+    finishes starting.
+    """
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("SigCgt:"):
+                return bool(int(line.split()[1], 16) & (1 << (int(signal.SIGUSR1) - 1)))
+    except (OSError, ValueError, IndexError):
+        return False
+    return False
+
+
+def unit_main_pid(unit: str) -> int:
+    try:
+        out = subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", unit],
+                             capture_output=True, text=True, timeout=3).stdout.strip()
+        return int(str(out or 0))
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
+        return 0
+
+
+def signal_unit(unit: str) -> bool:
+    """SIGUSR1 to a user unit's main process, only if it handles SIGUSR1."""
+    pid = unit_main_pid(unit)
+    if pid <= 0 or not catches_sigusr1(pid):
+        return False
+    try:
+        os.kill(pid, signal.SIGUSR1)
+    except OSError:
+        return False
+    return True
+
+
+def notify_apps(name: str) -> None:
+    # The compositor (sway or Hyprland) re-reads its config, theme include included.
+    cc = load_compositor()
+    backend = None
+    if cc is not None:
+        try:
+            backend = cc.connect(timeout=2)
+            if backend:
+                backend.reload()
+        except Exception:
+            pass
+    if backend is None and cc is None and shutil.which("hyprctl"):
+        try:
+            subprocess.run(
+                ["hyprctl", "reload"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=hypr_env(),
+                timeout=2,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # Wallpaper: prefer the capstan-wallpaper user unit; fall back to a
+    # one-shot swaybg/hyprpaper if the unit is not installed.
+    # capstan-wallpaper.path already restarts it from the reload stamp written
+    # above; restarting here too gave two swaybg starts per theme set and tripped
+    # systemd's start limit when themes were changed quickly.
+    refreshed = False
+    if shutil.which("systemctl"):
+        watched = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "capstan-wallpaper.path"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+        if watched:
+            refreshed = True
+        else:
+            subprocess.run(
+                ["systemctl", "--user", "reset-failed", "capstan-wallpaper.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            proc = subprocess.run(
+                ["systemctl", "--user", "restart", "capstan-wallpaper.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            refreshed = proc.returncode == 0
+    bg = background_link()
+    if not refreshed and (bg.is_file() or bg.is_symlink()):
+        for cmd in (
+            ["swaybg", "-i", str(bg), "-m", "fill"],
+            ["hyprpaper"],
+        ):
+            if shutil.which(cmd[0]):
+                subprocess.run(["pkill", "-x", cmd[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError:
+                    pass
+                break
+
+    # Apps that listen for SIGUSR1 (documented in THEMES.md). foot by name; the Capstan UI
+    # processes are python3, so `pkill -x capstan-player` never matched them: they are reached
+    # through their user units. All five re-theme from SIGUSR1 (capstan_ui.theme.watch). Their
+    # file watch missed the set (0.7.0: the stamp and current are renamed into place, and
+    # GLib reports a rename under the temp name), so the full-screen player UI, Settings
+    # and the shell kept the old theme until restarted (sh55, 30 Nov 2026).
+    if shutil.which("pkill"):
+        subprocess.run(["pkill", "-USR1", "-x", "foot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if shutil.which("systemctl"):
+        for unit in RETHEME_UNITS:
+            signal_unit(unit)
+
+    hooks = hook_dir()
+    if hooks.is_dir():
+        for hook in sorted(hooks.iterdir()):
+            if hook.name == "theme-set" or hook.name.startswith("theme-set."):
+                if os.access(hook, os.X_OK) and hook.is_file():
+                    subprocess.run([str(hook), name], check=False)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    active = current_id()
+    ids = list_theme_ids()
+    if not ids:
+        die(f"No themes found in {SYS_THEMES} or {user_themes()}")
+    if args.json:
+        print(json.dumps([theme_record(name, active=active) for name in ids], indent=2))
+        return 0
+    for name in ids:
+        mark = "*" if name == active else " "
+        print(f"{mark} {name}")
+    return 0
+
+
+def cmd_current(args: argparse.Namespace) -> int:
+    name = current_id()
+    if not name:
+        die(f"No theme is active. Run: capstan-theme set {default_theme_id()}")
+    if args.json:
+        print(json.dumps(theme_record(name, active=name), indent=2))
+        return 0
+    print(name)
+    return 0
+
+
+def cmd_path(_args: argparse.Namespace) -> int:
+    link = current_link()
+    if not link.exists() and not link.is_symlink():
+        die(f"No theme is active. Run: capstan-theme set {default_theme_id()}")
+    print(link)
+    return 0
+
+
+def runtime_dir() -> Path:
+    env = os.environ.get("XDG_RUNTIME_DIR")
+    if env:
+        path = Path(env)
+        if path.is_dir() and os.access(path, os.W_OK):
+            return path
+    return Path(f"/run/user/{os.getuid()}")
+
+
+def theme_lock_path() -> Path:
+    """Prefer $XDG_RUNTIME_DIR/capstan-theme.lock so apply is serialised
+    even when two `set` invocations overlap. Fall back to the state dir
+    if the runtime dir is missing or not writable."""
+    rundir = runtime_dir()
+    if rundir.is_dir() and os.access(rundir, os.W_OK):
+        return rundir / "capstan-theme.lock"
+    fallback = home() / ".local/state/capstan/theme"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback / "theme-set.lock"
+
+
+def theme_wanted_path() -> Path:
+    lock = theme_lock_path()
+    return lock.with_name("capstan-theme.wanted") if lock.name == "capstan-theme.lock" else lock.with_name("wanted")
+
+
+@contextmanager
+def theme_lock():
+    path = theme_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write `path` via a same-directory temp file and rename (atomic)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _claim_set(name: str) -> int:
+    """Record this `set` as the latest and return its generation number."""
+    path = theme_wanted_path()
+    seq = 1
+    try:
+        parts = path.read_text().strip().split()
+        if parts and parts[0].isdigit():
+            seq = int(parts[0]) + 1
+    except OSError:
+        pass
+    atomic_write_text(path, f"{seq} {name}\n")
+    return seq
+
+
+def _wanted_seq() -> int:
+    try:
+        parts = theme_wanted_path().read_text().strip().split()
+        if parts and parts[0].isdigit():
+            return int(parts[0])
+    except OSError:
+        pass
+    return 0
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    name = normalize(args.name)
+    if not name or "/" in name or name.startswith("."):
+        die(f"Invalid theme name: {args.name}")
+    if not theme_exists(name):
+        die(f"Theme '{name}' does not exist")
+
+    # Claim the generation under the lock first, then assemble outside it
+    # so a later `set` can claim over a still-running apply. Commit only
+    # if this generation is still the latest (later set always wins).
+    with theme_lock():
+        seq = _claim_set(name)
+
+    # Test hook: let a second `set` start while this assemble is in flight.
+    delay = os.environ.get("CAPSTAN_THEME_SET_DELAY")
+    if delay:
+        try:
+            time.sleep(float(delay))
+        except ValueError:
+            pass
+
+    state = home() / ".local/state/capstan/theme"
+    state.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix="next-", dir=str(state)))
+    committed = False
+    try:
+        manifest, metrics = assemble(name, staging)
+        with theme_lock():
+            if _wanted_seq() != seq:
+                shutil.rmtree(staging, ignore_errors=True)
+            else:
+                dest = applied_dir()
+                atomic_replace_dir(staging, dest)
+                # Watcher order: retarget current and current.name first,
+                # then the reload stamp, so a GLib reload sees a consistent set.
+                relink(current_link(), dest)
+                atomic_write_text(current_name_path(), name + "\n")
+                bg = wallpaper_setter_file(dest, manifest, metrics)
+                if bg is not None:
+                    relink(background_link(), bg)
+                foot = dest / "foot.ini"
+                if foot.is_file():
+                    relink(foot_theme_link(), foot)
+                stamp = reload_stamp()
+                # One event for watchers: the atomic rename alone (old inode gets
+                # ATTRIB+DELETE_SELF). A following os.utime added a second ATTRIB on the
+                # new inode, so capstan-wallpaper.path refreshed twice per set.
+                atomic_write_text(stamp, f"{name} {int(time.time())}\n")
+                committed = True
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    if committed and not args.quiet:
+        notify_apps(name)
+    print(name)
+    return 0
+
+
+def convention_candidates(root: Path, name: str) -> list[Path]:
+    return collect_variants(root, None, name)
+
+
+def lookup_declared(manifest: dict, name: str) -> str | None:
+    for section in ("icons", "assets", "sounds"):
+        block = manifest.get(section) or {}
+        if name in block:
+            return str(block[name])
+    if name in {"wallpaper", "background"}:
+        value = (manifest.get("wallpaper") or {}).get("file")
+        return str(value) if value else None
+    return None
+
+
+def first_existing(paths: list[Path]) -> Path | None:
+    for path in paths:
+        if path.is_file():
+            return path
+    return None
+
+
+def resolve_from_dir(root: Path, name: str, metrics: dict | None = None) -> Path | None:
+    manifest = load_toml(root / "theme.toml")
+    declared = lookup_declared(manifest, name)
+    candidates = collect_variants(root, declared, name)
+    return pick_best(candidates, metrics)
+
+
+def resolve_asset(name: str) -> Path | None:
+    """Resolve an icon, asset, wallpaper or sound, with inherit + default fallback."""
+    link = current_link()
+    current = link if (link.is_dir() or link.is_symlink()) else None
+    if current is not None and current.exists():
+        found = resolve_from_dir(current, name)
+        if found:
+            return found
+        manifest = load_toml(current / "theme.toml")
+        for parent in inherit_chain(manifest):
+            user, system = theme_sources(parent)
+            src = user or system
+            if src is None:
+                continue
+            found = resolve_from_dir(src, name)
+            if found:
+                return found
+    for base_name in (BASE_THEME, _FALLBACK_BASE_THEME):
+        default = SYS_THEMES / base_name
+        if default.is_dir():
+            found = resolve_from_dir(default, name)
+            if found:
+                return found
+    return None
+
+
+def cmd_asset(args: argparse.Namespace) -> int:
+    found = resolve_asset(args.name)
+    if not found:
+        die(f"asset '{args.name}' not found in the active theme or {BASE_THEME}")
+    print(found)
+    return 0
+
+
+def cmd_reload(_args: argparse.Namespace) -> int:
+    name = current_id() or default_theme_id()
+    args = argparse.Namespace(name=name, quiet=False)
+    return cmd_set(args)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="capstan-theme",
+        description="List, set and resolve Capstan themes.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="list available themes (* = active)")
+    p_list.add_argument("--json", action="store_true", help="print theme records as a JSON array")
+    p_list.set_defaults(func=cmd_list)
+
+    p_cur = sub.add_parser("current", help="print the active theme id")
+    p_cur.add_argument("--json", action="store_true", help="print the active theme record as JSON")
+    p_cur.set_defaults(func=cmd_current)
+
+    p_path = sub.add_parser("path", help="print the active theme directory (the current symlink)")
+    p_path.set_defaults(func=cmd_path)
+
+    p_set = sub.add_parser("set", help="activate a theme")
+    p_set.add_argument("name", help="theme id or display name, e.g. tokyo-night or 'Tokyo Night'")
+    p_set.add_argument("-q", "--quiet", action="store_true", help="do not reload the compositor or signal apps")
+    p_set.set_defaults(func=cmd_set)
+
+    p_asset = sub.add_parser("asset", help="print the resolved path of a named icon or asset")
+    p_asset.add_argument("name", help="logical name, e.g. play, wallpaper, lock")
+    p_asset.set_defaults(func=cmd_asset)
+
+    p_rel = sub.add_parser("reload", help="re-apply the active theme and notify apps")
+    p_rel.set_defaults(func=cmd_reload)
+
+    p_met = sub.add_parser(
+        "metrics",
+        help="print panel metrics as JSON (width, height, dpi, scale, orientation)",
+    )
+    p_met.set_defaults(func=cmd_metrics)
+    return parser
+
+
+def cmd_metrics(_args: argparse.Namespace) -> int:
+    print(json.dumps(compute_metrics(), indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

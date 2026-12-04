@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Source checkout: capstan-widgets/ and sibling capstan-player/
+if os.path.isdir(os.path.join(_HERE, "capstan_widgets")):
+    sys.path.insert(0, _HERE)
+
+_ui = os.path.join(os.path.dirname(_HERE), "capstan-ui")
+if os.path.isdir(os.path.join(_ui, "capstan_ui")):
+    sys.path.insert(0, _ui)
+_player = os.path.join(os.path.dirname(_HERE), "capstan-player")
+if os.path.isdir(os.path.join(_player, "capstan_library")):
+    sys.path.insert(0, _player)
+
+_shell = os.path.join(os.path.dirname(_HERE), "capstan-shell")
+if os.path.isdir(os.path.join(_shell, "capstan_shell")):
+    sys.path.insert(0, _shell)
+
+from capstan_widgets.app import main
+
+if __name__ == "__main__":
+    sys.exit(main())

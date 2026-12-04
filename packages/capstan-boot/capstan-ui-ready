@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""capstan-ui-ready: player-first boot readiness gate.
+
+Wait until the UI is ready (first match wins, up to 25 s), write the marker file
+/run/capstan/ui-ready, and start capstan-late.target for both the system manager
+and the configured Capstan user session so deferred services (Bluetooth audio,
+late modules, library rescan, settings app, splash timings) come up after the
+first frame.
+
+Ready means any of:
+  - <runtime_dir>/capstan-ui.ready       written by capstan-widgets after Home's first frame
+  - <runtime_dir>/capstan-player-ui.shown written by the player UI when it presents
+  - a visible capstan-player-ui or capstan-widgets window in the sway IPC tree
+  - the timeout fallback (default 25 s)
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import pwd
+import socket
+import struct
+import subprocess
+import time
+
+USER_CONF = os.environ.get("CAPSTAN_USER_CONF", "/etc/capstan/user.conf")
+RUN_DIR = os.environ.get("CAPSTAN_RUN_DIR", "/run/capstan")
+READY_FILES = ("capstan-ui.ready", "capstan-player-ui.shown")
+VISIBLE_APP_IDS = ("capstan-player-ui", "capstan-widgets")
+TIMEOUT_S = float(os.environ.get("CAPSTAN_UI_READY_TIMEOUT", "25"))
+POLL_INTERVAL_S = 0.2
+
+
+def resolve_user(user_conf: str = USER_CONF) -> tuple[str, int]:
+    """Resolve (username, uid) from user.conf, CAPSTAN_USER env, UID 1000, or fallback 'z1d0v'."""
+    user = None
+    try:
+        with open(user_conf, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                k, sep, v = line.partition("=")
+                if sep and k.strip() == "CAPSTAN_USER":
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        user = val
+                        break
+    except OSError:
+        pass
+
+    if not user:
+        user = (os.environ.get("CAPSTAN_USER") or "").strip() or None
+
+    if user:
+        try:
+            pw = pwd.getpwnam(user)
+            return pw.pw_name, pw.pw_uid
+        except KeyError:
+            return user, 1000
+
+    try:
+        pw = pwd.getpwuid(1000)
+        return pw.pw_name, pw.pw_uid
+    except KeyError:
+        return "z1d0v", 1000
+
+
+def resolve_runtime_dir(uid: int) -> str:
+    """Return XDG_RUNTIME_DIR if set, otherwise /run/user/<uid>."""
+    return os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+
+
+def sway_tree(sock_path: str) -> dict:
+    """Query the sway IPC GET_TREE response over a Unix domain socket."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        s.connect(sock_path)
+        s.sendall(b"i3-ipc" + struct.pack("=II", 0, 4))
+        hdr = b""
+        while len(hdr) < 14:
+            chunk = s.recv(14 - len(hdr))
+            if not chunk:
+                raise OSError("short sway IPC header")
+            hdr += chunk
+        length = struct.unpack("=I", hdr[6:10])[0]
+        data = b""
+        while len(data) < length:
+            chunk = s.recv(length - len(data))
+            if not chunk:
+                raise OSError("short sway IPC payload")
+            data += chunk
+    return json.loads(data)
+
+
+def has_visible_ui(node: dict) -> bool:
+    """Return True if any node in the sway tree is a visible Capstan UI surface."""
+    rect = node.get("rect") or {}
+    if node.get("app_id") in VISIBLE_APP_IDS and node.get("visible") and rect.get("width", 0) > 0:
+        return True
+    children = (node.get("nodes") or []) + (node.get("floating_nodes") or [])
+    return any(has_visible_ui(c) for c in children)
+
+
+def check_ready_file(runtime_dir: str) -> str | None:
+    """Return the first readiness marker filename found in runtime_dir, or None."""
+    for name in READY_FILES:
+        if os.path.exists(os.path.join(runtime_dir, name)):
+            return name
+    return None
+
+
+def wait_for_ui(runtime_dir: str, timeout_s: float = TIMEOUT_S, poll_s: float = POLL_INTERVAL_S) -> str:
+    """Block until a readiness marker appears, a UI window is visible in sway, or timeout_s elapses."""
+    t0 = time.monotonic()
+    why = "timeout"
+    step = 0
+    while time.monotonic() - t0 < timeout_s:
+        found = check_ready_file(runtime_dir)
+        if found:
+            return f"ui ready ({found})"
+        step += 1
+        if step % 5 == 1:  # probe the sway tree at most once per ~1 s
+            for sock_path in glob.glob(os.path.join(runtime_dir, "sway-ipc.*.sock"))[:1]:
+                try:
+                    if has_visible_ui(sway_tree(sock_path)):
+                        return "ui visible"
+                except Exception:
+                    pass
+        time.sleep(poll_s)
+    return why
+
+
+def main() -> int:
+    user, uid = resolve_user()
+    runtime_dir = resolve_runtime_dir(uid)
+
+    why = wait_for_ui(runtime_dir, timeout_s=TIMEOUT_S)
+
+    os.makedirs(RUN_DIR, exist_ok=True)
+    with open(os.path.join(RUN_DIR, "ui-ready"), "w", encoding="utf-8") as f:
+        f.write(why + "\n")
+
+    try:
+        with open("/proc/uptime", encoding="utf-8") as f:
+            up = f.read().split()[0]
+    except OSError:
+        up = "?"
+    print(f"capstan-ui-ready: {why} at uptime {up}s; starting capstan-late.target", flush=True)
+
+    subprocess.run(["systemctl", "--no-block", "start", "capstan-late.target"], check=False)
+    subprocess.run(["systemctl", "--user", "-M", f"{user}@", "--no-block", "start", "capstan-late.target"], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

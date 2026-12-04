@@ -1,0 +1,96 @@
+# Capstan optional packages, not installed by default.
+# Names from the Omarchy aarch64 optional filter, plus a few Capstan extras.
+# See docs/notes/package-filter-2026-11-14.md for reasons, flags and availability. PipeWire is not listed
+# here: it must not sit on the bit-perfect music path.
+
+# --- from Omarchy aarch64 defaults (Optional) ---
+avahi
+base-devel
+bat
+bluez
+bluez-tools
+bluez-utils
+btop
+exfatprogs
+expac
+eza
+fakeroot
+fastfetch
+fcitx5
+fcitx5-chewing
+fcitx5-chinese-addons
+fcitx5-gtk
+fcitx5-hangul
+fcitx5-mozc
+fcitx5-qt
+fcitx5-table-extra
+fd
+ffmpeg
+ffmpegthumbnailer
+# folio  # only in omarchy-edge, not stable; uncomment only if that repo is used
+fzf
+git
+gnome-keyring
+grim
+gum
+gvfs-mtp
+gvfs-nfs
+gvfs-smb
+hyprpicker
+hyprsunset
+imagemagick
+imv
+inetutils
+inotify-tools
+inxi
+lazygit
+libsecret
+localsend
+mpv
+mpv-mpris
+noto-fonts
+noto-fonts-cjk
+noto-fonts-emoji
+nss-mdns
+# nvim   # Omarchy name; not a package in Arch Linux ARM
+neovim  # ALARM equivalent of Omarchy's nvim
+omasnap
+pacman-contrib
+plocate
+plymouth
+python-gobject
+qrencode
+ripgrep
+slurp
+starship
+terminus-font
+tldr
+tmux
+ttf-ia-writer
+ttf-jetbrains-mono-nerd-basic
+udiskie
+ufw
+uwsm
+whois
+wtype
+woff2-font-awesome
+xdg-desktop-portal-gtk
+xdg-desktop-portal-hyprland
+xdg-terminal-exec
+yay
+yt-dlp
+zoxide
+zram-generator
+
+# --- Capstan extras not in Omarchy defaults ---
+# (iwd and capstan-radio moved to base.packages: Wi-Fi and Bluetooth are part of the base image)
+ncmpcpp
+# squeekboard  # listed here too if not chosen as the default OSK
+
+# --- Hyprland fallback session (sway is the default). Install together, then
+#     `sudo capstan-sys session compositor hyprland`. The capstan-* names come from the [capstan] repo and are
+#     skipped by chroot-packages.sh's install-everything step. ---
+hyprland
+hyprland-guiutils
+capstan-aquamarine
+capstan-session-hyprland

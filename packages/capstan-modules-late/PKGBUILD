@@ -1,0 +1,42 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# capstan-modules-late 0.7.0-1: Capstan 0.7.0 release of 0.6.0-4.
+# 0.6.0-4: late list on 6.18: entries the running kernel has built in or lacks (all seven on 6.18: 2 built in, 5
+# 5.4-only or renamed) are passed over quietly instead of 5 failed modprobes per boot; skip_ddr_perf/skip_vpu
+# report themselves as no-ops on such kernels. 5.4 (rollback) unchanged.
+# 0.6.0-3: micfil_off held unless the kernel has the SDMA free fix (imx_sdma free_wakes_engine, 6.18.37-capstan618-27+).
+# 0.6.0-2 (test/sh23-hw-toggles, SH-23 item 4): capstan-hw-power + /etc/capstan/hw-power.conf, per-hardware power
+# toggles, every one off by default: micfil_off, codec_suspend_full_off, typec_sink_only, skip_ddr_perf, skip_vpu.
+# Non-UI kernel modules that the initramfs no longer loads (accelerometer, VPU, BT, ddr_perf, touch firmware loader);
+# loaded after the first Hyprland frame. 0.6.0-1 (Capstan 0.6.0): accelerometer off (capstan-accel-off,
+# modprobe.d blacklist). The BMA422 accelerometer is not among them: it is blacklisted and
+# capstan-accel-off keeps the chip in suspend (no auto-rotate in Capstan). Enabled by the capstan-base preset.
+pkgname=capstan-modules-late
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Capstan: load non-UI kernel modules after the first frame (NW-WM1AM2 / WM1ZM2)"
+arch=('any')
+license=('MIT')
+depends=('kmod' 'systemd' 'python')
+backup=('etc/capstan/hw-power.conf')
+source=('capstan-modules-late' 'capstan-modules-late.service' 'modules-late.list' 'LICENSE'
+        'capstan-accel-off' 'capstan-accel-off.conf' 'capstan-hw-power' 'hw-power.conf')
+sha256sums=('774d12fd327d70bbdf31019281582597ce019e6b22c5f573f274ccd83b527e06'
+            '3e9c40a38fc433ebb744c335143844b2c4564f7856620e435688d15fb9b091aa'
+            '495edb3b66d80a693da2f548e818487c503031104b6f0e36f29afa0f72912b21'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968'
+            'aaef1d8156a46cbd3bb531e24312ad5e8594a6800a040d37ea312c6af006618a'
+            '50350d0731cf88f1245a67a9e2ec2c23ae1fcb7b4d959f31b54a73cae45bbc4c'
+            '15e31274273795c3e9f767bdc2d967ca9e85b02caaefd6777f9c87c535f4e5a7'
+            'a32eaa85f15e0cd95160d21ecca34ff192e04596f62fb935801e06401bb19371')
+
+package() {
+  install -Dm755 capstan-modules-late "$pkgdir/usr/bin/capstan-modules-late"
+  install -Dm644 modules-late.list "$pkgdir/usr/lib/capstan/modules-late.list"
+  install -Dm644 capstan-modules-late.service "$pkgdir/usr/lib/systemd/system/capstan-modules-late.service"
+  install -Dm755 capstan-accel-off "$pkgdir/usr/bin/capstan-accel-off"
+  install -Dm644 capstan-accel-off.conf "$pkgdir/usr/lib/modprobe.d/capstan-accel-off.conf"
+  install -Dm755 capstan-hw-power "$pkgdir/usr/bin/capstan-hw-power"
+  install -Dm644 hw-power.conf "$pkgdir/etc/capstan/hw-power.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

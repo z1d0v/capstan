@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# capstan-splash-timings.service ExecStartPost (SH-61): after the compositor has taken over, keep a root-fs copy of the AM2FAT
+# splash pack in /var/lib/capstan/splash.pack, so the next boot's late-2 splash reads the root fs instead of the
+# microSD. Copies only when the AM2FAT pack is valid for the current hint and differs (64-byte header incl. content
+# tag) from the copy; temp + check + rename. Never fails (exit 0).
+if [ -z "${CAPSTAN_SPLASH_CACHE_IDLE:-}" ] && command -v ionice >/dev/null 2>&1; then
+  CAPSTAN_SPLASH_CACHE_IDLE=1 exec ionice -c 3 nice -n 19 "$0" "$@"
+fi
+FAT=${CAPSTAN_AM2FAT:-/mnt/am2fat}
+C=${CAPSTAN_SPLASH_CACHE:-/var/lib/capstan/splash.pack}
+SPLASH=${CAPSTAN_SPLASH_BIN:-/usr/bin/capstan-splash}
+V=$(head -c 64 $FAT/capstan/splash 2>/dev/null | head -n 1)
+case "$V" in ""|default|-*|*[!a-z0-9-]*) exit 0;; esac
+P=$FAT/capstan/splash.pack
+[ -f "$P" ] && [ ! -L "$P" ] || exit 0
+cmp -s -n 64 "$P" "$C" 2>/dev/null && exit 0
+"$SPLASH" pack-check "$P" --theme "$V" >/dev/null 2>&1 || exit 0
+T=${C%/*}/.splash.pack.tmp.$$
+if cp "$P" "$T" 2>/dev/null && "$SPLASH" pack-check "$T" --theme "$V" >/dev/null 2>&1 && mv -f "$T" "$C"; then
+  echo "capstan-splash-cache: cached the $V splash pack"
+else
+  rm -f "$T" 2>/dev/null
+fi
+exit 0

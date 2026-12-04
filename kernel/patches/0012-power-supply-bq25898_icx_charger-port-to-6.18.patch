@@ -1,0 +1,174 @@
+From 6559d2592055dc6be24baebaada0cdf4237614a0 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:33:29 +0000
+Subject: [PATCH 12/60] power: supply: bq25898_icx_charger: port to 6.18
+
+- regulator_linear_range -> linear_range (min/step field names)
+- DEFINE_SEMAPHORE(name, count), single-argument i2c probe, void remove
+- static shutdown and extcon order table, drop the unused of_gpio.h
+- Kconfig CHARGER_BQ25898_ICX (module bq25898_icx_charger, as on 5.4)
+
+Charge logic, DT properties and sysfs are unchanged. The driver links to
+the Type-C extcon (FUSB307), the USB3 PHY extcon and the Sony nop PHY;
+until those exist on 6.18 its DT node stays disabled.
+---
+ drivers/power/supply/Kconfig               | 18 ++++++++++++++++
+ drivers/power/supply/Makefile              |  2 ++
+ drivers/power/supply/bq25898_icx_charger.c | 25 ++++++++++------------
+ 3 files changed, 31 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 128efaca0..e22af8903 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -797,6 +797,16 @@ config CHARGER_BQ257XX
+ 	  Say Y to enable support for the TI BQ257XX family of battery
+ 	  charging integrated circuits.
+ 
++config CHARGER_BQ25898_ICX
++	tristate "TI BQ25898 charger, Sony NW-WM1AM2/WM1ZM2 (ICX) variant"
++	depends on I2C
++	depends on GPIOLIB || COMPILE_TEST
++	depends on EXTCON
++	select REGMAP_I2C
++	help
++	  Sony's BQ25898 charger driver for the Walkman ICX boards
++	  (port of the 5.4 driver; charge profiles come from the DT).
++
+ config CHARGER_BQ25890
+ 	tristate "TI BQ25890 battery charger driver"
+ 	depends on I2C
+@@ -1105,4 +1115,12 @@ config FUEL_GAUGE_MM8013
+ 	  the state of charge, temperature, cycle count, actual and design
+ 	  capacity, etc.
+ 
++config LC709204_ICX
++	tristate "onsemi LC709204 fuel gauge, Sony NW-WM1AM2/WM1ZM2 (ICX) variant"
++	depends on I2C
++	select CRC8
++	help
++	  Sony's LC709204 fuel gauge driver for the Walkman ICX boards
++	  (port of the 5.4 driver). Registers the "battery" power supply.
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 83bebd9ae..faed774e1 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -102,6 +102,8 @@ obj-$(CONFIG_CHARGER_BQ24735)	+= bq24735-charger.o
+ obj-$(CONFIG_CHARGER_BQ2515X)	+= bq2515x_charger.o
+ obj-$(CONFIG_CHARGER_BQ257XX)	+= bq257xx_charger.o
+ obj-$(CONFIG_CHARGER_BQ25890)	+= bq25890_charger.o
++obj-$(CONFIG_CHARGER_BQ25898_ICX)	+= bq25898_icx_charger.o
++obj-$(CONFIG_LC709204_ICX)	+= lc709204_icx.o
+ obj-$(CONFIG_CHARGER_BQ25980)	+= bq25980_charger.o
+ obj-$(CONFIG_CHARGER_BQ256XX)	+= bq256xx_charger.o
+ obj-$(CONFIG_CHARGER_RK817)	+= rk817_charger.o
+diff --git a/drivers/power/supply/bq25898_icx_charger.c b/drivers/power/supply/bq25898_icx_charger.c
+index c0b1aed08..9bb10433a 100644
+--- a/drivers/power/supply/bq25898_icx_charger.c
++++ b/drivers/power/supply/bq25898_icx_charger.c
+@@ -46,7 +46,6 @@
+ 
+ #include <linux/acpi.h>
+ #include <linux/of.h>
+-#include <linux/of_gpio.h>
+ #include <linux/of_irq.h>
+ #include <linux/extcon.h>
+ 
+@@ -494,7 +493,7 @@ struct bq25898_state {
+ 
+ #define	EXTCON_CHG_USB_TERMINATOR	(-1 /* negative value */)
+ 
+-const static int chg_usb_extcon_order[] = {
++static const int chg_usb_extcon_order[] = {
+ 	EXTCON_CHG_USB_SDP,	/* least preferred type. */
+ 	EXTCON_CHG_USB_ACA,
+ 	EXTCON_CHG_USB_CDP,
+@@ -745,7 +744,7 @@ struct bq25898_device {
+ 	int				rdev_charger_current;    /* TC */
+ 	struct regulator_config		rdev_charger_conf;
+ 	struct regulator_init_data	rdev_charger_init_data;
+-	struct regulator_linear_range	rdev_charger_range_volt;
++	struct linear_range		rdev_charger_range_volt;
+ 	struct regulator_desc		rdev_charger_desc;
+ 	struct charge_config		charge_configs[CHARGE_CONFIG_NUMS];
+ 
+@@ -761,14 +760,14 @@ struct bq25898_proxy {
+ };
+ 
+ /* Semaphore to lock proxy */
+-DEFINE_SEMAPHORE(bq25898_proxy_sem);
++static DEFINE_SEMAPHORE(bq25898_proxy_sem, 1);
+ 
+ static struct bq25898_proxy bq25898_proxy = {
+ 	.status = -EPROBE_DEFER,
+ 	.bq = NULL,
+ };
+ 
+-DEFINE_SEMAPHORE(bq25898_gauge_get_property_proxy_sem);
++static DEFINE_SEMAPHORE(bq25898_gauge_get_property_proxy_sem, 1);
+ static get_property_proxy_t bq25898_gauge_get_property_proxy;
+ 
+ static const struct regmap_range bq25898_readonly_reg_ranges[] = {
+@@ -4207,12 +4206,12 @@ enum bq25898_reg_ids {
+ 	BQ25898_REG_ID_VBUS_DRAW,
+ };
+ 
+-static struct regulator_linear_range
++static struct linear_range
+ 	bq25898_rdev_charger_range_volt_def = {
+-	.min_uV = BQ25898_BOOSTV_UV_DEF, /* Will be updated. */
++	.min = BQ25898_BOOSTV_UV_DEF, /* Will be updated. */
+ 	.min_sel = 0,
+ 	.max_sel = 0,
+-	.uV_step = 0,
++	.step = 0,
+ };
+ 
+ static struct regulator_desc bq25898_rdev_charger_desc_def = {
+@@ -5745,7 +5744,7 @@ static int bq25898_rdev_charger_register(struct bq25898_device *bq)
+ 	}
+ 	bq->rdev_charger_init_data.constraints.min_uV = boost_uv;
+ 	bq->rdev_charger_init_data.constraints.max_uV = boost_uv;
+-	bq->rdev_charger_range_volt.min_uV = boost_uv;
++	bq->rdev_charger_range_volt.min = boost_uv;
+ 	bq->rdev_charger_desc.min_uV = boost_uv;
+ 	bq->rdev_charger_desc.fixed_uV = boost_uv;
+ 	bq->rdev_charger_desc.linear_ranges = &(bq->rdev_charger_range_volt);
+@@ -5848,8 +5847,7 @@ void bq25898_probe_diag(struct bq25898_device *bq)
+ 
+ static int bq25898_probe_defer; /* zero at init. */
+ 
+-static int bq25898_probe(struct i2c_client *client,
+-			 const struct i2c_device_id *id)
++static int bq25898_probe(struct i2c_client *client)
+ {
+ 	struct i2c_adapter *adapter = to_i2c_adapter(client->dev.parent);
+ 	struct device *dev = &client->dev;
+@@ -6199,7 +6197,7 @@ static int bq25898_probe(struct i2c_client *client,
+ 	return ret;
+ }
+ 
+-static int bq25898_remove(struct i2c_client *client)
++static void bq25898_remove(struct i2c_client *client)
+ {
+ 	struct bq25898_device *bq = i2c_get_clientdata(client);
+ 	dev_warn(bq->dev, "Unexpected remove call.\n");
+@@ -6231,7 +6229,6 @@ static int bq25898_remove(struct i2c_client *client)
+ 		devm_free_irq(bq->dev, client->irq, bq);
+ 	}
+ 	wakeup_source_unregister(bq->ws_pgon);
+-	return 0;
+ }
+ 
+ #ifdef CONFIG_PM_SLEEP
+@@ -6311,7 +6308,7 @@ static int bq25898_pm_poweroff(struct device *dev)
+ }
+ 
+ 
+-void bq25898_i2c_shutdown(struct i2c_client *client)
++static void bq25898_i2c_shutdown(struct i2c_client *client)
+ {	struct bq25898_device *bq = i2c_get_clientdata(client);
+ 
+ 	bq25898_poweroff(bq);

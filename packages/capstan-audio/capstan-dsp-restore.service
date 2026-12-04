@@ -1,0 +1,12 @@
+[Unit]
+Description=Capstan: re-apply the saved DSP state (ReplayGain mode, effects, output) to MPD
+# After the player UI's first frame (perf/boot-tier1); MPD stays paused until then anyway.
+After=mpd.service capstan-player-ui.service
+PartOf=mpd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/capstan-sys dsp restore
+
+[Install]
+WantedBy=mpd.service

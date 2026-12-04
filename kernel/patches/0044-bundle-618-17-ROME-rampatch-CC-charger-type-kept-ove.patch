@@ -1,0 +1,463 @@
+From 62fb92b03e80d891437305f0f6379cff879f9660 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 08:29:01 +0000
+Subject: [PATCH 44/60] bundle-618-17: ROME rampatch CC, charger type kept over
+ tcpm load, log noise
+
+- Bluetooth: btqca: ROME 3.2 (QCA9377) never sends the Command Complete
+  for the last rampatch segment, so the first NVM segment waited for the
+  2 s command timer ("command tx timeout"). Inject one when cmd_cnt is 0.
+  BT setup 2.99 s -> 1.15 s.
+- Bluetooth: hci_qca: the garbage ROME sends while switching baud rate
+  is logged at debug level ("Frame reassembly failed (-84)").
+- phy: fsl-imx8mq-usb: keep the BC1.2 charger type when the Type-C source
+  supply registers "offline" while VBUS is still valid (OTGSESSVLD, PHY
+  powered); a real unplug still clears it.
+- power: lc709204_icx: report -ENODATA, not -EPROBE_DEFER, for STATUS and
+  HEALTH until the BQ25898 is ready; bq25898_icx: not-ready proxy notice
+  to debug, of_property_present() for the extcon list.
+- ASoC: imx-cxd3778gf: reserved DMA pool warning only with the LPA link.
+- arm64: dts: imx8mp-icx1298: drop the 15 empty pinctrl groups.
+---
+ .../dts/freescale/imx8mp-icx1298-pinctrl.dtsi | 123 +-----------------
+ .../boot/dts/freescale/imx8mp-icx1298.dts     |   4 -
+ drivers/bluetooth/btqca.c                     |  13 ++
+ drivers/bluetooth/hci_qca.c                   |  11 +-
+ drivers/phy/freescale/phy-fsl-imx8mq-usb.c    |  24 ++++
+ drivers/power/supply/bq25898_icx_charger.c    |   9 +-
+ drivers/power/supply/lc709204_icx.c           |  20 ++-
+ sound/soc/fsl/imx-cxd3778gf.c                 |   9 +-
+ 8 files changed, 81 insertions(+), 132 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298-pinctrl.dtsi b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-pinctrl.dtsi
+index 3cf72c225..95569fcd7 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298-pinctrl.dtsi
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-pinctrl.dtsi
+@@ -5,6 +5,10 @@
+  * Copyright 2020 Sony Home Entertainment & Sound Products Inc., 2021 Sony
+  * Corporation), lines 1762-2289. Only groups that a node references are
+  * applied; the rest (EVK leftovers: eqos, fec, flexcan, pcie, csi) are inert.
++ * capstan618-17: the 15 groups whose pins are all commented out in Sony's file
++ * (pwm2, pwm4, eqos, flexcan1/1reg/2reg, flexspi0, gpioled, pcie, pmicirq, sai2,
++ * synaptics_dsx_io, uart1, csi0_rst, csi_mclk) are dropped: 6.18 logs "Invalid
++ * fsl,pins" for each and none of them configures a pad.
+  */
+ 
+ &iomuxc {
+@@ -23,18 +27,6 @@ MX8MP_IOMUXC_GPIO1_IO01__PWM1_OUT	0x01
+ 		>;
+ 	};
+ 
+-	pinctrl_pwm2: pwm2grp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_GPIO1_IO11__PWM2_OUT	0x116 */
+-		>;
+-	};
+-
+-	pinctrl_pwm4: pwm4grp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_SAI5_RXFS__PWM4_OUT	0x116 */
+-		>;
+-	};
+-
+ 	pinctrl_ecspi2: ecspi2grp {
+ 		fsl,pins = <
+ 			MX8MP_IOMUXC_ECSPI2_SCLK__ECSPI2_SCLK		0x82
+@@ -49,26 +41,6 @@ MX8MP_IOMUXC_ECSPI2_SS0__GPIO5_IO13		0x40000
+ 		>;
+ 	};
+ 
+-	pinctrl_eqos: eqosgrp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_ENET_MDC__ENET_QOS_MDC	0x3 */
+-		/*	MX8MP_IOMUXC_ENET_MDIO__ENET_QOS_MDIO	0x3 */
+-		/*	MX8MP_IOMUXC_ENET_RD0__ENET_QOS_RGMII_RD0	0x91 */
+-		/*	MX8MP_IOMUXC_ENET_RD1__ENET_QOS_RGMII_RD1	0x91 */
+-		/*	MX8MP_IOMUXC_ENET_RD2__ENET_QOS_RGMII_RD2	0x91 */
+-		/*	MX8MP_IOMUXC_ENET_RD3__ENET_QOS_RGMII_RD3	0x91 */
+-		/*	MX8MP_IOMUXC_ENET_RXC__CCM_ENET_QOS_CLOCK_GENERATE_RX_CLK	0x91 */
+-		/*	MX8MP_IOMUXC_ENET_RX_CTL__ENET_QOS_RGMII_RX_CTL	0x91 */
+-		/*	MX8MP_IOMUXC_ENET_TD0__ENET_QOS_RGMII_TD0		0x1f */
+-		/*	MX8MP_IOMUXC_ENET_TD1__ENET_QOS_RGMII_TD1		0x1f */
+-		/*	MX8MP_IOMUXC_ENET_TD2__ENET_QOS_RGMII_TD2		0x1f */
+-		/*	MX8MP_IOMUXC_ENET_TD3__ENET_QOS_RGMII_TD3		0x1f */
+-		/*	MX8MP_IOMUXC_ENET_TX_CTL__ENET_QOS_RGMII_TX_CTL	0x1f */
+-		/*	MX8MP_IOMUXC_ENET_TXC__CCM_ENET_QOS_CLOCK_GENERATE_TX_CLK	0x1f */
+-		/*	MX8MP_IOMUXC_SAI2_RXC__GPIO4_IO22		0x19 */
+-		>;
+-	};
+-
+ 	pinctrl_fec: fecgrp {
+ 		fsl,pins = <
+ 		/*	MX8MP_IOMUXC_SAI1_RXD2__ENET1_MDC		0x3 */
+@@ -89,13 +61,6 @@ MX8MP_IOMUXC_SAI1_RXD0__GPIO4_IO02		0x19
+ 		>;
+ 	};
+ 
+-	pinctrl_flexcan1: flexcan1grp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_SPDIF_RX__CAN1_RX          0x154 */
+-		/*	MX8MP_IOMUXC_SPDIF_TX__CAN1_TX          0x154 */
+-		>;
+-	};
+-
+ 	pinctrl_flexcan2: flexcan2grp {
+ 		fsl,pins = <
+ 		/*	MX8MP_IOMUXC_SAI5_MCLK__CAN2_RX		0x154 */
+@@ -103,29 +68,6 @@ MX8MP_IOMUXC_SAI5_RXD3__CAN2_TX		0x154
+ 		>;
+ 	};
+ 
+-	pinctrl_flexcan1_reg: flexcan1reggrp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_SPDIF_EXT_CLK__GPIO5_IO05	0x154 */	/* CAN1_STBY */
+-		>;
+-	};
+-
+-	pinctrl_flexcan2_reg: flexcan2reggrp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_SAI2_MCLK__GPIO4_IO27	0x154 */	/* CAN2_STBY */
+-		>;
+-	};
+-
+-	pinctrl_flexspi0: flexspi0grp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_NAND_ALE__FLEXSPI_A_SCLK		0x1c2 */
+-		/*	MX8MP_IOMUXC_NAND_CE0_B__FLEXSPI_A_SS0_B	0x82 */
+-		/*	MX8MP_IOMUXC_NAND_DATA00__FLEXSPI_A_DATA00	0x82 */
+-		/*	MX8MP_IOMUXC_NAND_DATA01__FLEXSPI_A_DATA01	0x82 */
+-		/*	MX8MP_IOMUXC_NAND_DATA02__FLEXSPI_A_DATA02	0x82 */
+-		/*	MX8MP_IOMUXC_NAND_DATA03__FLEXSPI_A_DATA03	0x82 */
+-		>;
+-	};
+-
+ 	pinctrl_gpio_key: gpiokeygrp {
+ 		fsl,pins = <
+ 			MX8MP_IOMUXC_ENET_RX_CTL__GPIO1_IO24	0x80
+@@ -136,12 +78,6 @@ MX8MP_IOMUXC_ENET_TD0__GPIO1_IO21	0x80
+ 		>;
+ 	};
+ 
+-	pinctrl_gpio_led: gpioledgrp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_NAND_READY_B__GPIO3_IO16	0x19 */
+-		>;
+-	};
+-
+ 	pinctrl_hold: holdgrp {
+ 		fsl,pins = <
+ 			MX8MP_IOMUXC_ENET_TD1__GPIO1_IO20	0x80
+@@ -189,20 +125,6 @@ MX8MP_IOMUXC_GPIO1_IO08__GPIO1_IO08	0x00
+ 		>;
+ 	};
+ 
+-	pinctrl_pcie: pciegrp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_I2C4_SCL__PCIE_CLKREQ_B		0x61 */ /* open drain, pull up */
+-		/*	MX8MP_IOMUXC_SD1_DATA4__GPIO2_IO06		0x41 */
+-		/*	MX8MP_IOMUXC_SD1_DATA5__GPIO2_IO07		0x41 */
+-		>;
+-	};
+-
+-	pinctrl_pmic: pmicirq {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_GPIO1_IO03__GPIO1_IO03	0x41 */
+-		>;
+-	};
+-
+ 	pinctrl_typec: typec1grp {
+ 		fsl,pins = <
+ 			/* USBC_XINT */
+@@ -233,30 +155,6 @@ MX8MP_IOMUXC_SAI1_RXD0__AUDIOMIX_PDM_BIT_STREAM00 	0xd6
+ 		>;
+ 	};
+ 
+-	pinctrl_sai2: sai2grp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_SAI2_TXC__AUDIOMIX_SAI2_TX_BCLK	0xd6 */
+-		/*	MX8MP_IOMUXC_SAI2_TXFS__AUDIOMIX_SAI2_TX_SYNC	0xd6 */
+-		/*	MX8MP_IOMUXC_SAI2_TXD0__AUDIOMIX_SAI2_TX_DATA00 0xd6 */
+-		/*	MX8MP_IOMUXC_SAI2_RXD0__AUDIOMIX_SAI2_RX_DATA00 0xd6 */
+-		>;
+-	};
+-
+-	pinctrl_i2c2_synaptics_dsx_io: synaptics_dsx_iogrp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_GPIO1_IO09__GPIO1_IO09		0x16 */
+-		>;
+-	};
+-
+-	pinctrl_uart1: uart1grp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_UART1_RXD__UART1_DCE_RX	0x140 */
+-		/*	MX8MP_IOMUXC_UART1_TXD__UART1_DCE_TX	0x140 */
+-		/*	MX8MP_IOMUXC_UART3_RXD__UART1_DCE_CTS	0x140 */
+-		/*	MX8MP_IOMUXC_UART3_TXD__UART1_DCE_RTS	0x140 */
+-		>;
+-	};
+-
+ 	pinctrl_uart2: uart2grp {
+ 		fsl,pins = <
+ 			MX8MP_IOMUXC_UART2_RXD__UART2_DCE_RX	0x49
+@@ -423,18 +321,6 @@ MX8MP_IOMUXC_SD1_STROBE__GPIO2_IO11	0x19
+ 		>;
+ 	};
+ 
+-	pinctrl_csi0_rst: csi0_rst_grp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_GPIO1_IO06__GPIO1_IO06		0x19 */
+-		>;
+-	};
+-
+-	pinctrl_csi_mclk: csi_mclk_grp {
+-		fsl,pins = <
+-		/*	MX8MP_IOMUXC_GPIO1_IO15__CCM_CLKO2		0x59 */
+-		>;
+-	};
+-
+ 	pinctrl_wl: wl_grp {
+ 		fsl,pins = <
+ 			MX8MP_IOMUXC_HDMI_DDC_SCL__GPIO3_IO26 0x0
+@@ -535,4 +421,3 @@ MX8MP_IOMUXC_NAND_ALE__GPIO3_IO00			0x140
+ 	};
+ };
+ 
+-
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 96f45c8cb..2098188f5 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -236,8 +236,6 @@ backlight: backlight {
+ 
+ 	leds {
+ 		compatible = "gpio-leds";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&pinctrl_gpio_led>;
+ 
+ 		led-status {
+ 			label = "status";
+@@ -410,8 +408,6 @@ pmic: pmic@25 {
+ 		nxp,power-on-step-ms = <2>;
+ 		nxp,power-down-step-ms = <8>;
+ 		nxp,restart-ms = <250>;
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&pinctrl_pmic>;
+ 		interrupt-parent = <&gpio1>;
+ 		interrupts = <3 IRQ_TYPE_LEVEL_LOW>;
+ 
+diff --git a/drivers/bluetooth/btqca.c b/drivers/bluetooth/btqca.c
+index 86a48d009..4eb21e61d 100644
+--- a/drivers/bluetooth/btqca.c
++++ b/drivers/bluetooth/btqca.c
+@@ -871,6 +871,19 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
+ 	/* Give the controller some time to get ready to receive the NVM */
+ 	msleep(10);
+ 
++	/* ROME 3.2 (QCA9377, NW-WM1AM2) answers the last rampatch segment with
++	 * the vendor event only and never sends its Command Complete, so
++	 * cmd_cnt stays 0 and the first NVM segment waits for the 2 s command
++	 * timer ("command tx timeout"). Give the credit back, as is done for
++	 * the SKIP_EVT download modes, if it is still missing.
++	 */
++	if (soc_type == QCA_ROME && !atomic_read(&hdev->cmd_cnt)) {
++		bt_dev_dbg(hdev, "QCA no Command Complete after rampatch, injecting one");
++		err = qca_inject_cmd_complete_event(hdev);
++		if (err)
++			bt_dev_warn(hdev, "QCA failed to inject Command Complete (%d)", err);
++	}
++
+ 	if (soc_type == QCA_QCA2066 || soc_type == QCA_WCN7850)
+ 		qca_read_fw_board_id(hdev, &boardid);
+ 
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index 0c32faee3..3d3cbd39c 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -81,6 +81,7 @@ enum qca_flags {
+ 	QCA_BT_OFF,
+ 	QCA_ROM_FW,
+ 	QCA_DEBUGFS_CREATED,
++	QCA_BAUD_SWITCH,
+ };
+ 
+ enum qca_capabilities {
+@@ -1280,7 +1281,13 @@ static int qca_recv(struct hci_uart *hu, const void *data, int count)
+ 				  qca_recv_pkts, ARRAY_SIZE(qca_recv_pkts));
+ 	if (IS_ERR(qca->rx_skb)) {
+ 		int err = PTR_ERR(qca->rx_skb);
+-		bt_dev_err(hu->hdev, "Frame reassembly failed (%d)", err);
++		/* ROME answers the baudrate change at the new rate while the
++		 * host is still at the old one: that garbage is expected.
++		 */
++		if (test_bit(QCA_BAUD_SWITCH, &qca->flags))
++			bt_dev_dbg(hu->hdev, "Frame reassembly failed during baudrate change (%d)", err);
++		else
++			bt_dev_err(hu->hdev, "Frame reassembly failed (%d)", err);
+ 		qca->rx_skb = NULL;
+ 		return err;
+ 	}
+@@ -1524,6 +1531,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
+ 
+ 		qca_baudrate = qca_get_baudrate_value(speed);
+ 		bt_dev_dbg(hu->hdev, "Set UART speed to %d", speed);
++		set_bit(QCA_BAUD_SWITCH, &qca->flags);
+ 		ret = qca_set_baudrate(hu->hdev, qca_baudrate);
+ 		if (ret)
+ 			goto error;
+@@ -1531,6 +1539,7 @@ static int qca_set_speed(struct hci_uart *hu, enum qca_speed_type speed_type)
+ 		host_set_baudrate(hu, speed);
+ 
+ error:
++		clear_bit(QCA_BAUD_SWITCH, &qca->flags);
+ 		switch (soc_type) {
+ 		case QCA_WCN3950:
+ 		case QCA_WCN3988:
+diff --git a/drivers/phy/freescale/phy-fsl-imx8mq-usb.c b/drivers/phy/freescale/phy-fsl-imx8mq-usb.c
+index 9baf2b691..b5adfa767 100644
+--- a/drivers/phy/freescale/phy-fsl-imx8mq-usb.c
++++ b/drivers/phy/freescale/phy-fsl-imx8mq-usb.c
+@@ -1324,7 +1324,14 @@ static int imx8mq_phy_usb_vbus_notify(struct notifier_block *nb,
+ 			power_supply_get_by_reference(dev_fwnode(dev->parent),
+ 						      "vbus-power-supply");
+ 	if (IS_ERR_OR_NULL(imx_phy->vbus_power_supply)) {
++#if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
++		/* Every power supply event lands here; the Type-C (vbus) supply
++		 * is a module that registers seconds after the PHY.
++		 */
++		dev_dbg(dev, "failed to get power supply\n");
++#else
+ 		dev_err(dev, "failed to get power supply\n");
++#endif
+ 		return NOTIFY_DONE;
+ 	}
+ 
+@@ -1338,6 +1345,23 @@ static int imx8mq_phy_usb_vbus_notify(struct notifier_block *nb,
+ 			return NOTIFY_DONE;
+ 		}
+ 
++#if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
++		/*
++		 * The Type-C source supply starts "offline" when it registers
++		 * (tcpm loads as a module, seconds after the BC1.2 detection
++		 * done at dwc3's device-mode switch). VBUS never went away, so
++		 * keep the detected charger type while the PHY still sees a
++		 * valid session; a real unplug drops OTGSESSVLD and clears it.
++		 * PHY_STS0 is only read while the PHY is powered (clocked).
++		 */
++		if (propval.intval == 0 &&
++		    imx_phy->chg_type != POWER_SUPPLY_USB_TYPE_UNKNOWN &&
++		    imx_phy->phy->power_count > 0 &&
++		    (readl(imx_phy->base + PHY_STS0) & PHY_STS0_OTGSESSVLD)) {
++			dev_dbg(dev, "vbus supply offline but VBUS valid, keeping charger type %d\n",
++				(int)imx_phy->chg_type);
++		} else
++#endif
+ 		if (propval.intval == 0) {
+ 			imx_phy->chg_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+ #if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
+diff --git a/drivers/power/supply/bq25898_icx_charger.c b/drivers/power/supply/bq25898_icx_charger.c
+index 7122d9c15..39c3b5636 100644
+--- a/drivers/power/supply/bq25898_icx_charger.c
++++ b/drivers/power/supply/bq25898_icx_charger.c
+@@ -5267,7 +5267,7 @@ static int bq25898_probe_extcon_typec_get(struct bq25898_device *bq)
+ 	int		ret = 0;
+ 
+ 	/* Register for USB TYPE-C USB Power role notifier */
+-	if (!of_property_read_bool(dev->of_node, "extcon")) {
++	if (!of_property_present(dev->of_node, "extcon")) {
+ 		dev_notice(dev, "No extcon property in device-tree.\n");
+ 		return -ENOENT;
+ 	}
+@@ -5503,7 +5503,7 @@ static int bq25898_probe_extcon_chg_usb_get(struct bq25898_device *bq)
+ 	int		ret = 0;
+ 
+ 	/* Register for USB Charger notifier */
+-	if (!of_property_read_bool(dev->of_node, "extcon")) {
++	if (!of_property_present(dev->of_node, "extcon")) {
+ 		dev_notice(dev, "No extcon property in device-tree.\n"
+ 		);
+ 		return -ENOENT /* anyway, continue. */;
+@@ -5621,7 +5621,7 @@ static int bq25898_probe_extcon_usb_config_get(struct bq25898_device *bq)
+ 	int		ret = 0;
+ 
+ 	/* Register for USB configuration draw current notifier */
+-	if (!of_property_read_bool(dev->of_node, "extcon")) {
++	if (!of_property_present(dev->of_node, "extcon")) {
+ 		dev_notice(dev, "No extcon property in device-tree.\n");
+ 		return -ENOENT;
+ 	}
+@@ -5854,7 +5854,8 @@ int bq25898_power_supply_get_property_proxy(
+ 	proxy = &bq25898_proxy;
+ 	status = proxy->status;
+ 	if (status != 0) {
+-		pr_notice("%s: Call proxy while not ready. status=%d\n",
++		/* Expected until the charger has probed (the gauge asks first). */
++		pr_debug("%s: Call proxy while not ready. status=%d\n",
+ 			__func__, status
+ 		);
+ 		goto out;
+diff --git a/drivers/power/supply/lc709204_icx.c b/drivers/power/supply/lc709204_icx.c
+index 31ba7542e..5c16763f8 100644
+--- a/drivers/power/supply/lc709204_icx.c
++++ b/drivers/power/supply/lc709204_icx.c
+@@ -588,6 +588,22 @@ static void lc709204_adjust_worker(struct work_struct *work)
+  ********************
+  */
+ 
++#if defined(CONFIG_CHARGER_BQ25898_ICX) || defined(CONFIG_CHARGER_BQ25898_ICX_MODULE)
++/*
++ * STATUS and HEALTH come from the BQ25898 driver, which probes after the
++ * gauge. Until it is ready report "no data" (silent in sysfs and uevents)
++ * rather than -EPROBE_DEFER, which the power supply core logs as a driver
++ * failure on every uevent.
++ */
++static int lc709204_charger_proxy(enum power_supply_property psp,
++				  union power_supply_propval *val)
++{
++	int rv = bq25898_power_supply_get_property_proxy(psp, val);
++
++	return (rv == -EPROBE_DEFER || rv == -ENODEV) ? -ENODATA : rv;
++}
++#endif
++
+ static int lc709204_get_property(struct power_supply *psy,
+ 			    enum power_supply_property psp,
+ 			    union power_supply_propval *val)
+@@ -614,7 +630,7 @@ static int lc709204_get_property(struct power_supply *psy,
+ 		if (var && kstrtoint(var, 0, &val->intval) == 0)
+ 			break;
+ #if defined(CONFIG_CHARGER_BQ25898_ICX) || defined(CONFIG_CHARGER_BQ25898_ICX_MODULE)
+-		rv = bq25898_power_supply_get_property_proxy(psp, val);
++		rv = lc709204_charger_proxy(psp, val);
+ #else
+ 		rv = lc709204_get_status(ctx, &val->intval);
+ #endif
+@@ -668,7 +684,7 @@ static int lc709204_get_property(struct power_supply *psy,
+ 		var = lc709204_getenv(ctx->env, "health");
+ 		if (var && kstrtoint(var, 0, &val->intval) == 0)
+ 			break;
+-		rv = bq25898_power_supply_get_property_proxy(psp, val);
++		rv = lc709204_charger_proxy(psp, val);
+ 		break;
+ #endif
+ 	case POWER_SUPPLY_PROP_TEMP:
+diff --git a/sound/soc/fsl/imx-cxd3778gf.c b/sound/soc/fsl/imx-cxd3778gf.c
+index e2845c529..367cadef4 100644
+--- a/sound/soc/fsl/imx-cxd3778gf.c
++++ b/sound/soc/fsl/imx-cxd3778gf.c
+@@ -655,8 +655,13 @@ static int imx_cxd3778gf_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	ret = of_reserved_mem_device_init_by_idx(&pdev->dev, pdev->dev.of_node, 0);
+-	if (ret)
+-		dev_warn(&pdev->dev, "no reserved DMA memory for rpmsg device\n");
++	if (ret) {
++		/* Only the low-power (rpmsg-i2s) link needs the reserved pool. */
++		if (low_power)
++			dev_warn(&pdev->dev, "no reserved DMA memory for rpmsg device\n");
++		else
++			dev_dbg(&pdev->dev, "no reserved DMA memory for rpmsg device\n");
++	}
+ 
+ 	ret = devm_snd_soc_register_component(&pdev->dev, &imx_cxd3778gf_pcm_component, NULL, 0);
+ 	if (ret) {

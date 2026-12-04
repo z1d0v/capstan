@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Capstan Player
+Comment=Capstan music player (MPRIS + library index)
+Exec=capstan-player-service
+Icon=audio-x-generic
+Terminal=false
+Categories=Audio;Player;
+StartupNotify=false
+X-GNOME-Autostart-enabled=false
+DBusActivatable=false

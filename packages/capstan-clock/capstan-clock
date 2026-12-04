@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""capstan-clock: keep the player's clock right.
+
+The player has no reliable time reference of its own: the SoC's RTC (SNVS) starts again from 1970 whenever its
+low-power domain loses power, and there is usually no internet. So:
+
+  * At boot (boot guard): once the RTC driver has set the system clock (the kernel's hctosys), a clock that is
+    behind the last time known to be good is put back to that time (systemd-timesyncd's saved clock file, the last
+    successful check here, systemd's build epoch) and written to the RTC. Without this an RTC that came up reset
+    overwrites the time timesyncd restored a moment earlier.
+  * On connect: when Wi-Fi gets a default route (or, with usb = yes, the USB network to the computer gets a
+    carrier), the time is read with SNTP (RFC 4330) and, if it is off by more than threshold_s, set and written to
+    the RTC.
+      - Wi-Fi (on by default): ntp_servers (internet).
+      - USB (off by default; needs a time server on the computer): the computer on the other end of usb0 (its
+        DHCP lease from systemd-networkd, a neighbour entry, or usb_hosts), first on port 11123
+        (capstan-time-server from the host library tools), then 123 (any NTP server the computer already runs,
+        e.g. chrony with "allow 10.55.0.0/24"). Nothing can be assumed to run on a user's computer, so this is
+        opt-in.
+    A successful check is remembered in /var/lib/capstan-clock/state.json, and connect checks are rate-limited to
+    one per min_interval_min (default 60), across reboots. A clock that is behind the last check (it went back, or
+    the RTC reset) is never rate-limited.
+
+  capstan-clock watch                         the daemon (capstan-clock.service): boot guard, then connect checks
+  capstan-clock check [--usb|--wifi] [--force] [--dry-run]   one check now (default: whatever is connected)
+  capstan-clock boot-guard                    the boot guard alone
+  capstan-clock status [--json]               config, rate-limit state, link state
+
+Config: /etc/capstan/clock.conf (enabled = no turns the connect checks off; boot_guard = no the boot guard).
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import ipaddress
+import json
+import os
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+CONF_PATH = os.environ.get("CAPSTAN_CLOCK_CONF", "/etc/capstan/clock.conf")
+STATE_DIR = os.environ.get("CAPSTAN_CLOCK_STATE_DIR", "/var/lib/capstan-clock")
+TIMESYNC_CLOCK = "/var/lib/systemd/timesync/clock"
+SYSTEMD_BIN = "/usr/lib/systemd/systemd"
+SYS = os.environ.get("CAPSTAN_CLOCK_SYSROOT", "")  # tests point /sys and /proc reads at a fake tree
+
+DEFAULTS = {
+    "enabled": True,
+    "usb": False,  # opt-in: needs capstan-time-server or an NTP server on the computer
+    "wifi": True,
+    "boot_guard": True,
+    "write_rtc": True,
+    "min_interval_min": 60,
+    "threshold_s": 2.0,
+    "usb_interface": "usb0",
+    "usb_ports": [11123, 123],
+    "usb_hosts": [],
+    "wifi_interface": "wlan0",
+    "ntp_servers": ["pool.ntp.org", "time.cloudflare.com"],
+    "timeout_s": 2.0,
+    "settle_s": 4.0,
+    "retry_s": [15, 60],
+}
+
+NTP_EPOCH = 2208988800  # 1900-01-01 -> 1970-01-01
+# Never set a time before this (2026-01-01): a server or a saved file that says 1970 is wrong, not the RTC.
+MIN_SANE = 1767225600
+
+
+def log(msg: str) -> None:
+    print(f"capstan-clock: {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- config
+
+def _bool(v: str) -> bool:
+    v = v.strip().lower()
+    if v in ("1", "yes", "true", "on"):
+        return True
+    if v in ("0", "no", "false", "off"):
+        return False
+    raise ValueError(v)
+
+
+def load_conf(path: str = CONF_PATH) -> dict:
+    """key = value lines, # comments. Unknown keys and bad values are logged and ignored."""
+    conf = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULTS.items()}
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return conf
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith("["):
+            continue
+        key, sep, val = line.partition("=")
+        key, val = key.strip().lower(), val.strip()
+        if not sep or key not in DEFAULTS:
+            log(f"{path}:{n}: ignored: {raw.strip()}")
+            continue
+        d = DEFAULTS[key]
+        try:
+            if isinstance(d, bool):
+                conf[key] = _bool(val)
+            elif isinstance(d, int):
+                conf[key] = max(0, int(val))
+            elif isinstance(d, float):
+                conf[key] = max(0.0, float(val))
+            elif isinstance(d, list):
+                items = val.replace(",", " ").split()
+                conf[key] = [int(x) for x in items] if key in ("usb_ports", "retry_s") else items
+            else:
+                conf[key] = val
+        except ValueError:
+            log(f"{path}:{n}: bad value for {key}: {val!r}; keeping {d!r}")
+    return conf
+
+
+# ---------------------------------------------------------------- SNTP
+
+def sntp_request(now: float) -> bytes:
+    """Client request (LI 0, VN 4, mode 3) with our transmit time."""
+    pkt = bytearray(48)
+    pkt[0] = (0 << 6) | (4 << 3) | 3
+    pkt[40:48] = to_ntp(now)
+    return bytes(pkt)
+
+
+def to_ntp(t: float) -> bytes:
+    sec = int(t) + NTP_EPOCH
+    frac = int((t - int(t)) * (1 << 32)) & 0xFFFFFFFF
+    return struct.pack("!II", sec & 0xFFFFFFFF, frac)
+
+
+def from_ntp(b: bytes) -> float:
+    sec, frac = struct.unpack("!II", b)
+    return sec - NTP_EPOCH + frac / (1 << 32)
+
+
+def sntp_parse(resp: bytes, req: bytes, t1: float, t4: float) -> float:
+    """Return the clock offset (server - local, seconds) from a server reply, or raise ValueError."""
+    if len(resp) < 48:
+        raise ValueError("short reply")
+    li, vn, mode = resp[0] >> 6, (resp[0] >> 3) & 7, resp[0] & 7
+    stratum = resp[1]
+    if mode not in (4, 5):
+        raise ValueError(f"not a server reply (mode {mode})")
+    if li == 3 or stratum == 0 or stratum > 15:
+        raise ValueError(f"server unsynchronised (li {li}, stratum {stratum})")
+    if vn < 1:
+        raise ValueError("bad version")
+    if resp[24:32] != req[40:48]:
+        raise ValueError("reply does not match the request")
+    t2, t3 = from_ntp(resp[32:40]), from_ntp(resp[40:48])
+    if resp[40:48] == b"\0" * 8:
+        raise ValueError("no transmit time")
+    return ((t2 - t1) + (t3 - t4)) / 2
+
+
+def sntp_query(host: str, port: int, timeout: float, clock=time.time) -> float:
+    """Offset of host:port's clock against ours. Raises OSError/ValueError."""
+    infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+    err: Exception = OSError(f"{host}: no address")
+    for fam, typ, proto, _c, addr in infos:
+        with socket.socket(fam, typ, proto) as s:
+            s.settimeout(timeout)
+            try:
+                t1 = clock()
+                req = sntp_request(t1)
+                s.sendto(req, addr)
+                resp, _ = s.recvfrom(512)
+                t4 = clock()
+                return sntp_parse(resp, req, t1, t4)
+            except (OSError, ValueError) as e:
+                err = e
+    raise err
+
+
+# ---------------------------------------------------------------- links
+
+def _read(path: str, default: str = "") -> str:
+    try:
+        with open(SYS + path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def usb_connected(iface: str) -> bool:
+    """The gadget link has a carrier (a computer is on the other end and has the network up)."""
+    base = f"/sys/class/net/{iface}"
+    return _read(base + "/carrier") == "1" and _read(base + "/operstate") in ("up", "unknown")
+
+
+def wifi_connected(iface: str) -> bool:
+    """Wi-Fi has a default route (iwd joined and networkd got an address and a gateway)."""
+    if _read(f"/sys/class/net/{iface}/carrier") != "1":
+        return False
+    for line in _read("/proc/net/route").splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 4 and f[0] == iface and f[1] == "00000000" and int(f[3], 16) & 0x2:
+            return True
+    return False
+
+
+def usb_peers(iface: str, conf: dict, run=subprocess.run) -> list[str]:
+    """Addresses of the computer on the USB link: usb_hosts, networkd's DHCP leases on iface, neighbour entries."""
+    out: list[str] = list(conf.get("usb_hosts") or [])
+    try:
+        r = run(["networkctl", "status", iface, "--json=short"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            d = json.loads(r.stdout)
+            for lease in ((d.get("DHCPServer") or {}).get("Leases") or []):
+                a = lease.get("Address")
+                if isinstance(a, list) and len(a) == 4:
+                    out.append(".".join(str(x) for x in a))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    try:
+        r = run(["ip", "-4", "neigh", "show", "dev", iface], capture_output=True, text=True, timeout=5)
+        for line in r.stdout.splitlines():
+            f = line.split()
+            if f and "FAILED" not in f and "INCOMPLETE" not in f:
+                out.append(f[0])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    seen, peers = set(), []
+    for a in out:
+        try:
+            ipaddress.ip_address(a)
+        except ValueError:
+            if a not in conf.get("usb_hosts", []):
+                continue
+        if a not in seen:
+            seen.add(a)
+            peers.append(a)
+    return peers
+
+
+# ---------------------------------------------------------------- state and rate limit
+
+class State:
+    def __init__(self, state_dir: str = STATE_DIR):
+        self.dir = state_dir
+        self.path = os.path.join(state_dir, "state.json")
+        self._lock = None
+
+    def lock(self):
+        os.makedirs(self.dir, exist_ok=True)
+        self._lock = open(os.path.join(self.dir, "lock"), "w")
+        fcntl.flock(self._lock, fcntl.LOCK_EX)
+        return self
+
+    def unlock(self):
+        if self._lock:
+            self._lock.close()
+            self._lock = None
+
+    def __enter__(self):
+        return self.lock()
+
+    def __exit__(self, *a):
+        self.unlock()
+
+    def load(self) -> dict:
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save(self, d: dict) -> None:
+        os.makedirs(self.dir, exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=1, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+
+def rate_limited(now: float, state: dict, min_interval_s: float) -> float:
+    """Seconds left before the next connect check may run (0 = may run now). A clock behind the last successful
+    check (it went back, or the RTC came up reset) always may run."""
+    last = state.get("last_check")
+    if not isinstance(last, (int, float)) or min_interval_s <= 0:
+        return 0.0
+    if now < last:
+        return 0.0
+    left = last + min_interval_s - now
+    return left if left > 0 else 0.0
+
+
+# ---------------------------------------------------------------- setting the clock
+
+class Clock:
+    """System clock and RTC writes, swappable in tests."""
+
+    def now(self) -> float:
+        return time.time()
+
+    def set(self, t: float) -> None:
+        time.clock_settime(time.CLOCK_REALTIME, t)
+
+    def write_rtc(self) -> bool:
+        if not os.path.exists("/dev/rtc0") and not os.path.exists("/dev/rtc"):
+            return False
+        hw = shutil.which("hwclock")
+        if not hw:
+            return False
+        r = subprocess.run([hw, "--systohc", "--utc"], capture_output=True, text=True, timeout=10)
+        if r.returncode != 0:
+            log(f"hwclock --systohc failed: {(r.stderr or r.stdout).strip()}")
+        return r.returncode == 0
+
+    def touch_saved(self) -> None:
+        """Bring systemd-timesyncd's saved clock up to now so the next boot starts from it."""
+        try:
+            os.utime(TIMESYNC_CLOCK, None)
+        except OSError:
+            pass
+
+
+def apply_offset(offset: float, conf: dict, clock: Clock, dry_run: bool = False) -> str:
+    """Correct the clock by offset if it is above threshold_s; write the RTC. Returns a short result."""
+    if abs(offset) <= conf["threshold_s"]:
+        return "ok"
+    target = clock.now() + offset
+    if target < MIN_SANE:
+        raise ValueError(f"refusing to set the clock to {fmt(target)}")
+    if dry_run:
+        return "would set"
+    clock.set(target)
+    rtc = clock.write_rtc() if conf["write_rtc"] else False
+    clock.touch_saved()
+    return "set, RTC written" if rtc else "set"
+
+
+def fmt(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+# ---------------------------------------------------------------- one check
+
+def sources(kind: str, conf: dict, run=subprocess.run) -> list[tuple[str, int]]:
+    if kind == "usb":
+        return [(h, p) for h in usb_peers(conf["usb_interface"], conf, run) for p in conf["usb_ports"]]
+    return [(h, 123) for h in conf["ntp_servers"]]
+
+
+def check(kind: str, conf: dict, state: State, clock: Clock, force: bool = False, dry_run: bool = False,
+          query=sntp_query, run=subprocess.run) -> str:
+    """One connect check for kind ('usb' or 'wifi'). Returns 'skipped', 'failed', 'ok', 'set', ... and logs."""
+    with state:
+        st = state.load()
+        left = 0.0 if force else rate_limited(clock.now(), st, conf["min_interval_min"] * 60)
+        if left > 0:
+            log(f"{kind}: skipped, last check {fmt(st['last_check'])} ({st.get('source', '?')}); "
+                f"next allowed in {int(left // 60)} min {int(left % 60)} s")
+            return "skipped"
+        srcs = sources(kind, conf, run)
+        if not srcs:
+            why = f"no host address on {conf['usb_interface']}" if kind == "usb" else "no ntp_servers"
+            log(f"{kind}: no time source ({why})")
+            return "failed"
+        errors = []
+        for host, port in srcs:
+            try:
+                offset = query(host, port, conf["timeout_s"], clock.now)
+            except (OSError, ValueError) as e:
+                errors.append(f"{host}:{port}: {e}")
+                continue
+            before = clock.now()
+            try:
+                result = apply_offset(offset, conf, clock, dry_run)
+            except (OSError, ValueError) as e:
+                log(f"{kind}: {host}:{port} offset {offset:+.3f}s, not applied: {e}")
+                errors.append(f"{host}:{port}: {e}")
+                continue
+            log(f"{kind}: {host}:{port} offset {offset:+.3f}s (clock was {fmt(before)}) -> {result}")
+            if not dry_run:
+                st.update({"last_check": clock.now(), "source": f"{kind} {host}:{port}",
+                           "offset": round(offset, 3), "result": result})
+                state.save(st)
+            return "ok" if result == "ok" else "set"
+        log(f"{kind}: no answer: " + "; ".join(errors))
+        return "failed"
+
+
+# ---------------------------------------------------------------- boot guard
+
+def saved_floor(state: State) -> tuple[float, str]:
+    best, what = 0.0, ""
+    for path, name in ((TIMESYNC_CLOCK, "timesyncd saved clock"), (SYSTEMD_BIN, "systemd build")):
+        try:
+            t = os.stat(path).st_mtime
+        except OSError:
+            continue
+        if t > best:
+            best, what = t, name
+    last = state.load().get("last_check")
+    if isinstance(last, (int, float)) and last > best:
+        best, what = float(last), "last check"
+    return best, what
+
+
+def boot_guard(conf: dict, state: State, clock: Clock, wait_rtc_s: float = 30, sleep=time.sleep) -> str:
+    """Put the clock back to the last known good time if the RTC brought it up behind that."""
+    waited = 0.0
+    while not os.path.exists(SYS + "/sys/class/rtc/rtc0") and waited < wait_rtc_s:
+        sleep(1)
+        waited += 1
+    if waited < wait_rtc_s:
+        sleep(2)  # rtc_hctosys runs right after the device registers
+    now = clock.now()
+    floor, what = saved_floor(state)
+    if floor >= MIN_SANE and now < floor - 60:
+        clock.set(floor)
+        rtc = clock.write_rtc() if conf["write_rtc"] else False
+        clock.touch_saved()
+        log(f"boot guard: clock {fmt(now)} was behind the {what} {fmt(floor)} (RTC reset?); restored"
+            + (", RTC written" if rtc else ""))
+        return "restored"
+    log(f"boot guard: clock {fmt(now)} OK")
+    return "ok"
+
+
+# ---------------------------------------------------------------- daemon
+
+def netlink_socket():
+    """rtnetlink: link, IPv4 address and IPv4 route changes. None when unavailable (we poll instead)."""
+    try:
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+        s.bind((0, 0x1 | 0x10 | 0x40))  # RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE
+        s.setblocking(False)
+        return s
+    except OSError as e:
+        log(f"netlink unavailable ({e}); polling every 30 s")
+        return None
+
+
+class Watcher:
+    """Connect detection: on each link change, re-read the link state; a link that came up (or is up when we
+    start) gets a check after settle_s, retried at retry_s while it stays up and nothing answered."""
+
+    def __init__(self, conf: dict, state: State, clock: Clock, mono=time.monotonic, checker=check):
+        self.conf, self.state, self.clock, self.mono, self.checker = conf, state, clock, mono, checker
+        self.up = {"usb": False, "wifi": False}
+        self.pending: dict[str, tuple[float, int]] = {}  # kind -> (due monotonic, attempt)
+
+    def kinds(self):
+        if self.conf["usb"]:
+            yield "usb", lambda: usb_connected(self.conf["usb_interface"])
+        if self.conf["wifi"]:
+            yield "wifi", lambda: wifi_connected(self.conf["wifi_interface"])
+
+    def links_changed(self) -> None:
+        now = self.mono()
+        for kind, probe in self.kinds():
+            up = probe()
+            if up and not self.up[kind]:
+                log(f"{kind}: connected")
+                self.pending[kind] = (now + self.conf["settle_s"], 0)
+            elif not up and self.up[kind]:
+                log(f"{kind}: disconnected")
+                self.pending.pop(kind, None)
+            self.up[kind] = up
+
+    def run_due(self) -> None:
+        now = self.mono()
+        for kind, (due, attempt) in list(self.pending.items()):
+            if due > now:
+                continue
+            del self.pending[kind]
+            if not self.up.get(kind):
+                continue
+            result = self.checker(kind, self.conf, self.state, self.clock)
+            retries = self.conf["retry_s"]
+            if result == "failed" and attempt < len(retries):
+                self.pending[kind] = (self.mono() + retries[attempt], attempt + 1)
+
+    def timeout(self) -> float | None:
+        if not self.pending:
+            return None
+        return max(0.0, min(d for d, _ in self.pending.values()) - self.mono())
+
+
+def watch(conf: dict, state: State, clock: Clock) -> int:
+    if conf["boot_guard"]:
+        boot_guard(conf, state, clock)
+    if not conf["enabled"] or not (conf["usb"] or conf["wifi"]):
+        log("connect checks off (enabled = no in clock.conf, or usb and wifi both off)")
+        return 0
+    w = Watcher(conf, state, clock)
+    nl = netlink_socket()
+    w.links_changed()
+    while True:
+        t = w.timeout()
+        if nl is None:
+            t = 30.0 if t is None else min(t, 30.0)
+        r, _, _ = select.select([nl] if nl else [], [], [], t)
+        if r:
+            try:
+                while nl.recv(65536):
+                    pass
+            except BlockingIOError:
+                pass
+            except OSError as e:
+                log(f"netlink recv: {e}")
+        if r or nl is None:
+            w.links_changed()
+        w.run_due()
+
+
+def status(conf: dict, state: State, as_json: bool) -> int:
+    st = state.load()
+    now = time.time()
+    d = {
+        "now": fmt(now),
+        "enabled": conf["enabled"],
+        "boot_guard": conf["boot_guard"],
+        "usb": {"on": conf["usb"], "interface": conf["usb_interface"],
+                "connected": usb_connected(conf["usb_interface"])},
+        "wifi": {"on": conf["wifi"], "interface": conf["wifi_interface"],
+                 "connected": wifi_connected(conf["wifi_interface"])},
+        "min_interval_min": conf["min_interval_min"],
+        "last_check": fmt(st["last_check"]) if isinstance(st.get("last_check"), (int, float)) else None,
+        "last_source": st.get("source"),
+        "last_offset_s": st.get("offset"),
+        "last_result": st.get("result"),
+        "next_check_in_s": int(rate_limited(now, st, conf["min_interval_min"] * 60)),
+    }
+    if as_json:
+        print(json.dumps(d, indent=1))
+    else:
+        for k, v in d.items():
+            print(f"{k}: {v}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="capstan-clock", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("watch", help="daemon: boot guard, then checks on USB/Wi-Fi connect")
+    c = sub.add_parser("check", help="check (and correct) the time now")
+    g = c.add_mutually_exclusive_group()
+    g.add_argument("--usb", action="store_true", help="from the computer on the USB link")
+    g.add_argument("--wifi", action="store_true", help="from ntp_servers")
+    c.add_argument("--force", action="store_true", help="ignore the once-per-interval limit")
+    c.add_argument("--dry-run", action="store_true", help="query and report, change nothing")
+    sub.add_parser("boot-guard", help="restore the last known good time if the clock is behind it")
+    s = sub.add_parser("status", help="config, last check, link state")
+    s.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    conf = load_conf()
+    state = State()
+    clock = Clock()
+    if a.cmd == "status":
+        return status(conf, state, a.json)
+    if a.cmd == "boot-guard":
+        boot_guard(conf, state, clock, wait_rtc_s=0)
+        return 0
+    if a.cmd == "watch":
+        return watch(conf, state, clock)
+    if not conf["enabled"] and not a.force:
+        log("connect checks are off (enabled = no in clock.conf); use --force")
+        return 3
+    if a.usb or a.wifi:
+        kinds = ["usb" if a.usb else "wifi"]
+    else:
+        kinds = [k for k, up in (("usb", conf["usb"] and usb_connected(conf["usb_interface"])),
+                                 ("wifi", conf["wifi"] and wifi_connected(conf["wifi_interface"]))) if up]
+        if not kinds:
+            log("neither USB nor Wi-Fi is connected")
+            return 1
+    results = [check(k, conf, state, clock, force=a.force, dry_run=a.dry_run) for k in kinds]
+    return 0 if any(r != "failed" for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

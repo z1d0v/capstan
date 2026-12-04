@@ -1,0 +1,2197 @@
+#!/usr/bin/env python3
+# capstan-audio-route -- jack-aware, mute-safe output routing and volume
+# for the Sony NW-WM1AM2 / NW-WM1ZM2 (CXD3778GF) on Capstan.
+#
+# No dependencies beyond the Python standard library and alsa-utils (amixer).
+#
+# Mute-safe switch (same wrap as Sony's HAL):
+#   1. analog playback mute on
+#   2. master volume 0
+#   3. change output device / headphone amp / gain mode
+#   4. arm std timed mute 200
+#   5. restore master volume and unmute only if a route is active and the
+#      user has not muted. Never raise hardware volume above the stored
+#      user level. Hardware volume starts at 0 on boot.
+#   Safe start: when a route comes up (boot, plug-in, SE <-> BTL) the stored
+#      level is first lowered to [volume] startup_cap (/etc/capstan/audio.conf,
+#      default 60 of 120; 0 = off) if it was above it.
+#
+# Jack selection (auto):
+#   3.5 mm:  jack status se in {3pin,4pin,5pin}
+#            -> output device headphone, headphone amp smaster-se,
+#               headphone smaster se gain mode <stored, default normal>
+#   4.4 mm:  jack status btl == btl
+#            -> output device headphone, headphone amp smaster-btl,
+#               headphone smaster btl gain mode <stored, default normal>
+#   If both are inserted, 4.4 mm (BTL) wins. Antenna or nothing (route "off"): the
+#   DAC path stays open but muted ("idle sink", [output] idle_sink, default on):
+#   output device headphone, amp smaster-se, analog playback mute on, hardware
+#   volume 0, so MPD plays silently and the player is never blocked. With
+#   idle_sink = off, or a manual `route off`, the output device is off instead.
+#
+# Unplug pause: when the route goes from a live output (se/btl) to off while MPD
+# is playing (headphones pulled, or route mode off), MPD is paused BEFORE the
+# mute and output-off, like Sony's own player. Nothing resumes on plug-in. The
+# same happens at service start when no output is live (not with the idle sink).
+# [playback] pause_on_unplug = off disables the unplug pause. Skipped when MPD has an
+# enabled output this router does not drive (e.g. a future Bluetooth or USB
+# output). MPD unreachable: logged, routing carries on.
+#
+# Bluetooth volume (0.1.0-7): while a Bluetooth headphone is connected (/run/capstan/bluetooth.json from
+# capstan-bt-codec) AND MPD's "bluetooth" output is enabled, the vol commands (keys via capstan-input, UI) set the
+# headphone's AVRCP absolute volume with `bluealsactl volume <pcm>` instead of the DAC: same 0..120 scale, mapped
+# to 0..127. The DAC volume, user_volume, the startup cap and the tables are not touched in that mode. mute/unmute
+# use `bluealsactl mute`. {"target": "wired"} in a vol request forces the DAC path. capstan-bt-codec keeps the
+# per-device level (/var/lib/capstan/bt-volume/<MAC>) and pokes {"cmd":"status"} on remote changes, so audio.json
+# follows the headphone's own buttons: volume_target, bt_volume (0..120), bt_volume_raw, bt_muted, bt_device.
+# In that mode (0.1.0-9) audio.json's top-level route is "bluetooth", active true, volume/volume_cap/muted/
+# user_mute those of the headphone, and the DAC's own values are under "wired" (user_volume stays the DAC's).
+#
+# Screen wake (0.1.0-15, 23 Nov 2026): plugging or pulling a wired headphone (3.5 mm SE or 4.4 mm BTL, and
+# a 3.5 <-> 4.4 swap) wakes the screen through capstan-sys's own screen request (`capstan-sys display mode active`:
+# capstan-input DPMS on, idle clock restarted, idle dim lifted). Only a change in which jack holds a plug counts:
+# the boot read, a route change, a gain/volume change or the USB-C charger (not a HEADPHONE extcon) never wake it.
+# 0.1.0-16: the request goes out as soon as the debounced jack read shows the change, before the route apply (whose
+# `capstan-sys dsp dsd-apply` CLI call alone took ~0.45 s), straight to capstan-sys's socket (/run/capstan/sys.sock,
+# {"cmd":"display","op":"mode","value":"active"}) from a short-lived thread, not through a ~0.4 s `capstan-sys` CLI
+# launch; the CLI is only the fallback when the socket cannot be reached. The router never waits for the panel.
+# With capstan-sys 0.1.0-28 + capstan-input 0.1.0-8: DRM DPMS On ~0.15 s after the uevent (was ~1.3 s).
+# Detection: extcon uevents on the CXD3778GF HEADPHONE extcons (SE first,
+# BTL second, both named 2-004e), confirmed by the jack status kcontrols.
+# kcontrols are also polled as a fallback. The dummy "imx-audio-cxd3778gf
+# Headphone" input is ignored (always inserted).
+import glob
+import json
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+CARD = "imxaudiocxd3778"
+SOCK = "/run/capstan/audio.sock"
+RUN_DIR = "/run/capstan"
+STATE_DIR = "/var/lib/capstan"
+VOL_FILE = STATE_DIR + "/volume"
+MUTE_FILE = STATE_DIR + "/muted"
+GAIN_FILE = STATE_DIR + "/gain"
+BALANCE_FILE = STATE_DIR + "/balance"
+STATUS_FILE = RUN_DIR + "/audio.json"
+LOCK_FILE = RUN_DIR + "/audio.lock"
+
+VOL_MIN, VOL_MAX = 0, 120
+VOL_DEFAULT = 20
+VOL_CAP_IDLE = 60          # until a route is active
+# CXD3778GF S-Master HX hardware L/R balance: 0..56 attenuation per side in 0.5 dB steps (-28..0 dB).
+# Negative balance shifts toward Left (attenuates Right); positive shifts toward Right (attenuates Left).
+BALANCE_MIN, BALANCE_MAX = -56, 56
+BALANCE_STEP_DB = 0.5
+# Safe start: at boot and whenever a headphone route comes up (plug-in, 3.5 <-> 4.4 mm), the volume starts at
+# no more than this, so a level left high for one pair of headphones never greets the next one. 0 = off.
+AUDIO_CONF = "/etc/capstan/audio.conf"
+STARTUP_CAP_DEFAULT = 60
+TIMED_MUTE_MS = 200
+JACK_DEBOUNCE_S = 0.08
+POLL_S = 2.0
+POLL_SCREEN_OFF_S = 30.0   # hwport 20261123: jacks come by uevent and bluetooth.json by inotify; poll is a fallback
+SCREEN_STATE_FILE = "/run/capstan/screen"   # written by capstan-input ("on"/"off")
+SYS_SOCK = "/run/capstan/sys.sock"           # capstan-sys daemon
+SCREEN_WAKE_REQ = {"cmd": "display", "op": "mode", "value": "active"}
+PLAYBACK_D = "/run/capstan/playback.d"     # capstan-sys generic playback hook (players other than MPD)
+# DAC idle standby wake (capstan-audio 0.7.0-5): MPD "idle player" events wake the CXD3778GF at once. If MPD started
+# playing into the powered-down DAC, the stream is held (pause 1), the route is applied, the DAC gets WAKE_SETTLE_S to
+# come up, and playback resumes from the position it started at (seekid), so the first audio is neither lost nor popped.
+WAKE_SETTLE_S = 0.05
+MPD_IDLE_RETRY_S = 5.0
+SCREEN_WAKE_TIMEOUT_S = 10.0                 # capstan-sys answers once DRM DPMS is On (or its fallbacks are done)
+
+
+def poll_interval():
+    try:
+        with open(SCREEN_STATE_FILE) as f:
+            return POLL_SCREEN_OFF_S if f.read().strip() == "off" else POLL_S
+    except OSError:
+        return POLL_S
+
+
+def jack_presence(se, btl):
+    """(se_plugged, btl_plugged) from the jack status kcontrol values: SE is plugged for 3pin/4pin/5pin, BTL for btl."""
+    return (str(se or "none").strip() in SE_PLUGGED, str(btl or "none").strip() == "btl")
+
+
+def sys_sock_request(req, path=None, timeout=None):
+    """One JSON-line request to the capstan-sys daemon; returns the decoded reply. Raises OSError/ValueError."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(SCREEN_WAKE_TIMEOUT_S if timeout is None else timeout)
+        sock.connect(path or SYS_SOCK)
+        sock.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = sock.recv(8192)
+            if not chunk:
+                break
+            buf += chunk
+    finally:
+        sock.close()
+    if not buf:
+        raise ValueError("empty reply from capstan-sys")
+    return json.loads(buf.decode())
+
+
+def _spawn_thread(fn):
+    import threading
+    t = threading.Thread(target=fn, name="screen-wake", daemon=True)
+    t.start()
+    return t
+
+
+class ScreenWaker:
+    """Asks capstan-sys for screen-on (its `display mode active` path) when the wired-jack presence changes.
+    The request goes to capstan-sys's socket from a short-lived thread; `capstan-sys display mode active` as a
+    detached child only if the socket cannot be reached. One at a time (a change while one runs is folded into it)."""
+
+    def __init__(self, argv=None, popen=None, now=time.monotonic, min_gap_s=0.5, send=None, spawn=None):
+        helper = os.environ.get("CAPSTAN_SYS_BIN") or "/usr/bin/capstan-sys"
+        self.argv = list(argv or [helper, "display", "mode", "active"])
+        self.popen = popen or subprocess.Popen
+        self.send = send or (lambda: sys_sock_request(SCREEN_WAKE_REQ))
+        self.spawn = spawn or _spawn_thread
+        self.now = now
+        self.min_gap_s = min_gap_s
+        self.proc = None
+        self.busy = False       # a socket request is in flight
+        self.last = None        # last presence seen, (se_plugged, btl_plugged); None until the first read
+        self.last_wake = None
+
+    def reap(self):
+        if self.proc is not None and self.proc.poll() is not None:
+            self.proc = None
+
+    def seen(self, se, btl, reason=""):
+        """Record the jack state; wake the screen if a plug went in or out. True if a wake was requested."""
+        cur = jack_presence(se, btl)
+        prev, self.last = self.last, cur
+        if prev is None or cur == prev:
+            return False
+        what = []
+        for name, a, b in (("3.5 mm", prev[0], cur[0]), ("4.4 mm", prev[1], cur[1])):
+            if a != b:
+                what.append(f"{name} {'in' if b else 'out'}")
+        return self.wake(", ".join(what) + (f" ({reason})" if reason else ""))
+
+    def wake(self, why):
+        self.reap()
+        t = self.now()
+        if self.busy or self.proc is not None or (self.last_wake is not None and t - self.last_wake < self.min_gap_s):
+            log(f"screen wake: {why}: request already running")
+            return False
+        self.last_wake = t
+        self.busy = True
+        log(f"screen wake: {why}")
+        try:
+            self.spawn(lambda: self._request(why, t))
+        except Exception as e:  # noqa: BLE001 -- no thread: do it inline (the socket answer is quick)
+            log(f"screen wake: thread: {e}")
+            self._request(why, t)
+        return True
+
+    def _request(self, why, t0):
+        try:
+            try:
+                st = self.send()
+                ok = st.get("ok", True) if isinstance(st, dict) else True
+                log(f"screen wake: capstan-sys {'ok' if ok else st.get('error')} in {self.now() - t0:.2f}s")
+                return
+            except (OSError, ValueError) as e:
+                log(f"screen wake: capstan-sys socket: {e}; running {' '.join(self.argv)}")
+            try:
+                self.proc = self.popen(self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, close_fds=True)
+            except OSError as e:
+                log(f"screen wake: {why}: {e}")
+                self.proc = None
+        finally:
+            self.busy = False
+
+
+def open_bt_inotify():
+    """inotify on /run/capstan for bluetooth.json writes (tmp+rename or in-place). None if unavailable."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            return None
+        os.makedirs("/run/capstan", exist_ok=True)
+        IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE = 0x8, 0x80, 0x100
+        if libc.inotify_add_watch(fd, b"/run/capstan", IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE) < 0:
+            os.close(fd)
+            return None
+        return fd
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def bt_inotify_hit(fd):
+    """Drain the inotify fd; True if bluetooth.json or the screen state changed."""
+    import struct
+    hit = False
+    while True:
+        try:
+            buf = os.read(fd, 4096)
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+        if not buf:
+            break
+        i = 0
+        while i + 16 <= len(buf):
+            _wd, _mask, _cookie, ln = struct.unpack_from("iIII", buf, i)
+            name = buf[i + 16:i + 16 + ln].split(b"\0", 1)[0]
+            if name in (b"bluetooth.json", b"screen"):
+                hit = True
+            i += 16 + ln
+    return hit
+
+def open_playback_inotify(path=None):
+    """inotify on the playback.d hook dir (an entry appears when a non-MPD player starts). None if unavailable."""
+    path = path or PLAYBACK_D
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            return None
+        IN_CLOSE_WRITE, IN_MOVED_TO, IN_CREATE = 0x8, 0x80, 0x100
+        if not os.path.isdir(path) or libc.inotify_add_watch(fd, path.encode(),
+                                                             IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE) < 0:
+            os.close(fd)
+            return None
+        return fd
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def drain_fd(fd):
+    """Drain a non-blocking fd; True if anything was read."""
+    got = False
+    while True:
+        try:
+            buf = os.read(fd, 4096)
+        except (BlockingIOError, OSError):
+            break
+        if not buf:
+            break
+        got = True
+    return got
+
+
+# 3.5 mm SE extcon is registered first, 4.4 mm BTL second; both are
+# named "2-004e" under the cxd3778gf i2c address.
+EXTCON_PARENT = "2-004e"
+
+SE_PLUGGED = frozenset(("3pin", "4pin", "5pin"))
+
+# Jack controls from the device description (/usr/share/capstan/device.json via capstan-sys's capstan_device),
+# with the NW-WM1AM2's names as the fallback when capstan_device or the file is missing.
+sys.path[:0] = [os.path.dirname(os.path.realpath(__file__)), "/usr/lib/capstan-sys",
+                os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "capstan-sys")]
+try:
+    import capstan_device  # noqa: E402
+    _DEVICE = capstan_device.load()
+except Exception:  # noqa: BLE001 -- any failure means the built-in AM2 names
+    capstan_device, _DEVICE = None, None
+del sys.path[:3]
+
+
+def jack_control(oid, default):
+    if capstan_device is None:
+        return default
+    try:
+        return capstan_device.output(_DEVICE, oid, "jack_control") or default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+JACK_SE_CONTROL = jack_control("se", "jack status se")
+JACK_BTL_CONTROL = jack_control("btl", "jack status btl")
+LIVE_ROUTES = frozenset(("se", "btl"))
+
+# MPD (loopback TCP only on this kernel, the same 127.0.0.1:6600 capstan-input and capstan-sys use).
+MPD_HOST, MPD_PORT = "127.0.0.1", 6600
+MPD_TIMEOUT_S = 0.3
+# MPD outputs whose sound goes through this router's DAC route (mpd-outputs.conf). Any other enabled output
+# (Bluetooth, USB DAC) means playback does not depend on the headphone jack, so no unplug pause.
+ROUTED_MPD_OUTPUTS = frozenset(("bitperfect", "dsp", "lowpower", "remaster"))  # lowpower: M7; remaster: FPGA DSD256
+
+# Bluetooth (capstan-bluealsa's capstan-bt-codec writes the status; bluealsactl sets the AVRCP volume).
+BT_STATUS_FILE = RUN_DIR + "/bluetooth.json"
+BT_MPD_OUTPUT = "bluetooth"
+BLUEALSACTL = "bluealsactl"
+BT_RAW_MAX = 127      # A2DP absolute volume
+BT_OWN_SET_S = 1.5    # a relative step within this of our own set builds on it, not on bluetooth.json
+
+
+def log(*a):
+    print("capstan-audio-route:", *a, file=sys.stderr, flush=True)
+
+
+def rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def atomic_write(path, data, mode=0o644, sync=True):
+    """tmp + rename. sync=False skips the fsync: for the /run (tmpfs) status files it only costs a syscall."""
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, data if isinstance(data, bytes) else data.encode())
+        if sync:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, path)
+    os.chmod(path, mode)
+
+
+# Last content this process wrote to each /run status file, with the file's (inode, mtime, size) right after the write.
+_STATUS_WRITTEN = {}
+
+
+def write_status_file(path, text, mode=0o644):
+    """Write a /run status file only when its content changed. Readers watch these files with inotify, and an
+    identical rewrite still wakes every one of them (17 Nov 2026: audio.json rewritten unchanged every 2.09 s made
+    the player UI redraw the whole window mid-scroll: a 50 ms frame, two dropped). Rewritten anyway when the file
+    is missing or was replaced by someone else since our last write. No fsync: /run is tmpfs. True if written."""
+    data = text.encode()
+    prev = _STATUS_WRITTEN.get(path)
+    if prev is not None and prev[0] == data:
+        try:
+            st = os.stat(path)
+            if (st.st_ino, st.st_mtime_ns, st.st_size) == prev[1]:
+                return False
+        except OSError:
+            pass
+    atomic_write(path, data, mode, sync=False)
+    try:
+        st = os.stat(path)
+        _STATUS_WRITTEN[path] = (data, (st.st_ino, st.st_mtime_ns, st.st_size))
+    except OSError:
+        _STATUS_WRITTEN.pop(path, None)
+    return True
+
+
+# Direct libasound.so.2 control interface via ctypes (avoids spawning `amixer` subprocesses on volume repeats,
+# jack polls, and snapshots). Falls back to `amixer` if libasound is unavailable or CAPSTAN_AUDIO_AMIXER_ONLY=1.
+_SND_CTL_ELEM_IFACE_MIXER = 2
+_SND_CTL_ELEM_TYPE_BOOLEAN = 1
+_SND_CTL_ELEM_TYPE_INTEGER = 2
+_SND_CTL_ELEM_TYPE_ENUMERATED = 3
+_SND_CTL_ELEM_TYPE_INTEGER64 = 6
+
+
+class _AlsaCtl:
+    """Thin ctypes wrapper around libasound's opaque snd_ctl_* API (zero hardcoded struct layouts)."""
+
+    def __init__(self, card, lib=None):
+        import ctypes
+        self._ct = ctypes
+        self.card = str(card)
+        self.lib = lib if lib is not None else ctypes.CDLL("libasound.so.2")
+        self._bind()
+        self.ctl = None
+        self._meta = {}  # control name -> (elem_type, count, items_tuple, int_min, int_max)
+
+    def _bind(self):
+        c = self._ct
+        L = self.lib
+        vp, p_vp, cp, ci, cu, cl, cll = (
+            c.c_void_p, c.POINTER(c.c_void_p), c.c_char_p, c.c_int, c.c_uint, c.c_long, c.c_longlong,
+        )
+        specs = [
+            ("snd_ctl_open", [p_vp, cp, ci], ci),
+            ("snd_ctl_close", [vp], ci),
+            ("snd_ctl_elem_id_malloc", [p_vp], ci),
+            ("snd_ctl_elem_id_free", [vp], None),
+            ("snd_ctl_elem_id_set_interface", [vp, ci], None),
+            ("snd_ctl_elem_id_set_name", [vp, cp], None),
+            ("snd_ctl_elem_info_malloc", [p_vp], ci),
+            ("snd_ctl_elem_info_free", [vp], None),
+            ("snd_ctl_elem_info_set_id", [vp, vp], None),
+            ("snd_ctl_elem_info", [vp, vp], ci),
+            ("snd_ctl_elem_info_get_type", [vp], ci),
+            ("snd_ctl_elem_info_get_count", [vp], cu),
+            ("snd_ctl_elem_info_get_min", [vp], cl),
+            ("snd_ctl_elem_info_get_max", [vp], cl),
+            ("snd_ctl_elem_info_get_min64", [vp], cll),
+            ("snd_ctl_elem_info_get_max64", [vp], cll),
+            ("snd_ctl_elem_info_get_items", [vp], cu),
+            ("snd_ctl_elem_info_set_item", [vp, cu], None),
+            ("snd_ctl_elem_info_get_item_name", [vp], cp),
+            ("snd_ctl_elem_value_malloc", [p_vp], ci),
+            ("snd_ctl_elem_value_free", [vp], None),
+            ("snd_ctl_elem_value_set_id", [vp, vp], None),
+            ("snd_ctl_elem_read", [vp, vp], ci),
+            ("snd_ctl_elem_write", [vp, vp], ci),
+            ("snd_ctl_elem_value_get_boolean", [vp, cu], ci),
+            ("snd_ctl_elem_value_set_boolean", [vp, cu, cl], None),
+            ("snd_ctl_elem_value_get_integer", [vp, cu], cl),
+            ("snd_ctl_elem_value_set_integer", [vp, cu, cl], None),
+            ("snd_ctl_elem_value_get_integer64", [vp, cu], cll),
+            ("snd_ctl_elem_value_set_integer64", [vp, cu, cll], None),
+            ("snd_ctl_elem_value_get_enumerated", [vp, cu], cu),
+            ("snd_ctl_elem_value_set_enumerated", [vp, cu, cu], None),
+            ("snd_strerror", [ci], cp),
+        ]
+        for fname, argtypes, restype in specs:
+            fn = getattr(L, fname)
+            if hasattr(fn, "argtypes"):
+                fn.argtypes = argtypes
+                fn.restype = restype
+
+    def _err(self, rc, what):
+        msg = self.lib.snd_strerror(rc)
+        detail = msg.decode("utf-8", "replace") if msg else f"rc={rc}"
+        raise OSError(f"libasound {what}: {detail}")
+
+    def _ensure_open(self):
+        if self.ctl:
+            return
+        dev = f"hw:{self.card}" if self.card.isdigit() else f"hw:CARD={self.card}"
+        h = self._ct.c_void_p()
+        rc = self.lib.snd_ctl_open(self._ct.byref(h), dev.encode(), 0)
+        if rc < 0 or not h.value:
+            self._err(rc, f"open({dev})")
+        self.ctl = h
+
+    def close(self):
+        self._meta.clear()
+        if self.ctl:
+            try:
+                self.lib.snd_ctl_close(self.ctl)
+            except Exception:  # noqa: BLE001
+                pass
+            self.ctl = None
+
+    def _make_id(self, name):
+        eid = self._ct.c_void_p()
+        rc = self.lib.snd_ctl_elem_id_malloc(self._ct.byref(eid))
+        if rc < 0 or not eid.value:
+            self._err(rc, "elem_id_malloc")
+        self.lib.snd_ctl_elem_id_set_interface(eid, _SND_CTL_ELEM_IFACE_MIXER)
+        self.lib.snd_ctl_elem_id_set_name(eid, str(name).encode())
+        return eid
+
+    def _describe(self, name, eid):
+        meta = self._meta.get(name)
+        if meta is not None:
+            return meta
+        info = self._ct.c_void_p()
+        rc = self.lib.snd_ctl_elem_info_malloc(self._ct.byref(info))
+        if rc < 0 or not info.value:
+            self._err(rc, "elem_info_malloc")
+        try:
+            self.lib.snd_ctl_elem_info_set_id(info, eid)
+            rc = self.lib.snd_ctl_elem_info(self.ctl, info)
+            if rc < 0:
+                self._err(rc, f"elem_info({name})")
+            typ = int(self.lib.snd_ctl_elem_info_get_type(info))
+            count = max(1, int(self.lib.snd_ctl_elem_info_get_count(info)))
+            items = ()
+            if typ == _SND_CTL_ELEM_TYPE_ENUMERATED:
+                nitems = int(self.lib.snd_ctl_elem_info_get_items(info))
+                names = []
+                for idx in range(nitems):
+                    self.lib.snd_ctl_elem_info_set_item(info, idx)
+                    rc = self.lib.snd_ctl_elem_info(self.ctl, info)
+                    if rc < 0:
+                        self._err(rc, f"elem_info_item({name}, {idx})")
+                    raw = self.lib.snd_ctl_elem_info_get_item_name(info)
+                    names.append(raw.decode("utf-8", "replace") if raw else str(idx))
+                items = tuple(names)
+            lo = hi = None   # integer range, so a write is clamped the way amixer clamps it
+            if typ == _SND_CTL_ELEM_TYPE_INTEGER:
+                lo = int(self.lib.snd_ctl_elem_info_get_min(info))
+                hi = int(self.lib.snd_ctl_elem_info_get_max(info))
+            elif typ == _SND_CTL_ELEM_TYPE_INTEGER64:
+                lo = int(self.lib.snd_ctl_elem_info_get_min64(info))
+                hi = int(self.lib.snd_ctl_elem_info_get_max64(info))
+            meta = (typ, count, items, lo, hi)
+            self._meta[name] = meta
+            return meta
+        finally:
+            self.lib.snd_ctl_elem_info_free(info)
+
+    def _cget_once(self, name):
+        self._ensure_open()
+        eid = self._make_id(name)
+        val = self._ct.c_void_p()
+        try:
+            typ, _count, items, _lo, _hi = self._describe(name, eid)
+            rc = self.lib.snd_ctl_elem_value_malloc(self._ct.byref(val))
+            if rc < 0 or not val.value:
+                self._err(rc, "elem_value_malloc")
+            self.lib.snd_ctl_elem_value_set_id(val, eid)
+            rc = self.lib.snd_ctl_elem_read(self.ctl, val)
+            if rc < 0:
+                self._err(rc, f"elem_read({name})")
+            if typ == _SND_CTL_ELEM_TYPE_BOOLEAN:
+                return bool(self.lib.snd_ctl_elem_value_get_boolean(val, 0))
+            if typ == _SND_CTL_ELEM_TYPE_INTEGER:
+                return int(self.lib.snd_ctl_elem_value_get_integer(val, 0))
+            if typ == _SND_CTL_ELEM_TYPE_INTEGER64:
+                return int(self.lib.snd_ctl_elem_value_get_integer64(val, 0))
+            if typ == _SND_CTL_ELEM_TYPE_ENUMERATED:
+                idx = int(self.lib.snd_ctl_elem_value_get_enumerated(val, 0))
+                return items[idx] if 0 <= idx < len(items) else str(idx)
+            raise OSError(f"unsupported ALSA control type {typ} for {name}")
+        finally:
+            if val.value:
+                self.lib.snd_ctl_elem_value_free(val)
+            self.lib.snd_ctl_elem_id_free(eid)
+
+    @staticmethod
+    def _clamp(v, lo, hi):
+        if lo is None or hi is None or hi < lo:
+            return v
+        return max(lo, min(hi, v))
+
+    def _cset_once(self, name, value):
+        self._ensure_open()
+        eid = self._make_id(name)
+        val = self._ct.c_void_p()
+        try:
+            typ, count, items, lo, hi = self._describe(name, eid)
+            rc = self.lib.snd_ctl_elem_value_malloc(self._ct.byref(val))
+            if rc < 0 or not val.value:
+                self._err(rc, "elem_value_malloc")
+            self.lib.snd_ctl_elem_value_set_id(val, eid)
+            if typ == _SND_CTL_ELEM_TYPE_BOOLEAN:
+                if isinstance(value, bool):
+                    b = int(value)
+                elif isinstance(value, int):
+                    b = 1 if value else 0
+                else:
+                    s = str(value).strip().lower()
+                    if s in ("on", "1", "true", "yes"):
+                        b = 1
+                    elif s in ("off", "0", "false", "no"):
+                        b = 0
+                    else:
+                        raise ValueError(f"invalid bool mixer value {value!r} for {name}")
+                for i in range(count):
+                    self.lib.snd_ctl_elem_value_set_boolean(val, i, b)
+            elif typ == _SND_CTL_ELEM_TYPE_INTEGER:
+                iv = self._clamp(int(value), lo, hi)
+                for i in range(count):
+                    self.lib.snd_ctl_elem_value_set_integer(val, i, iv)
+            elif typ == _SND_CTL_ELEM_TYPE_INTEGER64:
+                iv = self._clamp(int(value), lo, hi)
+                for i in range(count):
+                    self.lib.snd_ctl_elem_value_set_integer64(val, i, iv)
+            elif typ == _SND_CTL_ELEM_TYPE_ENUMERATED:
+                if isinstance(value, int) and not isinstance(value, bool):
+                    idx = value
+                else:
+                    s = str(value)
+                    if s in items:
+                        idx = items.index(s)
+                    else:
+                        low = [it.lower() for it in items]
+                        if s.lower() in low:
+                            idx = low.index(s.lower())
+                        else:
+                            idx = int(s)
+                if not (0 <= idx < len(items)):
+                    raise ValueError(f"invalid enum value {value!r} for {name} (items={items})")
+                for i in range(count):
+                    self.lib.snd_ctl_elem_value_set_enumerated(val, i, idx)
+            else:
+                raise OSError(f"unsupported ALSA control type {typ} for {name}")
+            rc = self.lib.snd_ctl_elem_write(self.ctl, val)
+            if rc < 0:
+                self._err(rc, f"elem_write({name}, {value})")
+        finally:
+            if val.value:
+                self.lib.snd_ctl_elem_value_free(val)
+            self.lib.snd_ctl_elem_id_free(eid)
+
+    def cget(self, name):
+        try:
+            return self._cget_once(name)
+        except OSError:
+            self.close()
+            return self._cget_once(name)
+
+    def cset(self, name, value):
+        try:
+            self._cset_once(name, value)
+        except OSError:
+            self.close()
+            self._cset_once(name, value)
+
+
+_ALSA_CTL = None
+_ALSA_CTL_DISABLED = False
+
+
+def _get_alsa_ctl():
+    global _ALSA_CTL, _ALSA_CTL_DISABLED
+    if _ALSA_CTL_DISABLED or os.environ.get("CAPSTAN_AUDIO_AMIXER_ONLY", "").strip() in ("1", "true", "yes"):
+        return None
+    if _ALSA_CTL is not None and _ALSA_CTL.card != str(CARD):
+        _ALSA_CTL.close()
+        _ALSA_CTL = None
+    if _ALSA_CTL is None:
+        try:
+            _ALSA_CTL = _AlsaCtl(CARD)
+        except (OSError, AttributeError):
+            _ALSA_CTL_DISABLED = True
+            return None
+    return _ALSA_CTL
+
+
+def _close_alsa_ctl():
+    global _ALSA_CTL
+    if _ALSA_CTL is not None:
+        _ALSA_CTL.close()
+        _ALSA_CTL = None
+
+
+def amixer(*args, quiet=False):
+    cmd = ["amixer", "-c", CARD]
+    if quiet:
+        cmd.append("-q")
+    cmd.extend(args)
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout or "").strip() or f"exit {r.returncode}"
+        raise RuntimeError(f"amixer {' '.join(args)}: {err}")
+    return r.stdout
+
+
+def _amixer_cget(name):
+    out = amixer("cget", f"name={name}")
+    typ, items, value = "INTEGER", [], None
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith(";") and "type=" in s:
+            for part in s.strip("; ").split(","):
+                if part.startswith("type="):
+                    typ = part.split("=", 1)[1]
+        elif s.startswith("; Item #"):
+            # ; Item #0 'none'
+            parts = s.split("'", 2)
+            if len(parts) >= 2:
+                items.append(parts[1])
+        elif s.startswith(": values="):
+            raw = s.split("=", 1)[1].split(",")[0].strip()
+            value = raw
+    if typ == "ENUMERATED" and items:
+        try:
+            idx = int(value)
+            if 0 <= idx < len(items):
+                return items[idx]
+        except (TypeError, ValueError):
+            pass
+        return value
+    if typ == "BOOLEAN":
+        return value in ("on", "1", "true", "True")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def cget(name):
+    ctl = _get_alsa_ctl()
+    if ctl is not None:
+        try:
+            return ctl.cget(name)
+        except OSError:
+            pass
+    return _amixer_cget(name)
+
+
+def cset(name, value):
+    ctl = _get_alsa_ctl()
+    if ctl is not None:
+        try:
+            ctl.cset(name, value)
+            return
+        except (OSError, ValueError, TypeError):
+            # a value libasound can't take as given ("50%", "0,0", a name it doesn't know): amixer parses those
+            pass
+    amixer("cset", f"name={name}", str(value), quiet=True)
+
+
+def load_user_volume():
+    raw = rd(VOL_FILE, "")
+    if raw == "":
+        return VOL_DEFAULT
+    try:
+        return max(VOL_MIN, min(VOL_MAX, int(raw.split()[0])))
+    except (ValueError, IndexError):
+        return VOL_DEFAULT
+
+
+def save_user_volume(n):
+    n = max(VOL_MIN, min(VOL_MAX, int(n)))
+    atomic_write(VOL_FILE, f"{n}\n")
+    return n
+
+
+def load_policy_flag(section, key, default, path=None):
+    """Boolean from /etc/capstan/audio.conf; missing or broken: `default`."""
+    import configparser
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(path or AUDIO_CONF)
+        return cp.getboolean(section, key, fallback=default)
+    except (configparser.Error, ValueError) as e:
+        log(f"audio.conf [{section}] {key}: {e}; using {default}")
+        return default
+
+
+def load_idle_sink(path=None):
+    """[output] idle_sink: with nothing plugged in (auto mode) keep the DAC path open but muted. Default on."""
+    return load_policy_flag("output", "idle_sink", True, path)
+
+
+def load_idle_standby_s(path=None):
+    """[output] idle_standby_s: power down the CXD3778GF (output device = off) after this many seconds with no
+    audio playing, or immediately while Bluetooth is active. 0 = disabled (default when audio.conf is absent)."""
+    import configparser
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(path or AUDIO_CONF)
+        n = cp.getint("output", "idle_standby_s", fallback=0)
+    except Exception:
+        return 0
+    return max(0, min(3600, n))
+
+
+def alsa_playback_active(proc_asound="/proc/asound"):
+    """True if any ALSA playback substream is currently RUNNING, PREPARED, or DRAINING."""
+    import glob
+
+    for p in glob.glob(os.path.join(proc_asound, "*", "pcm*p", "sub*", "status")):
+        try:
+            with open(p) as f:
+                head = f.read(128)
+        except OSError:
+            continue
+        if "state: RUNNING" in head or "state: PREPARED" in head or "state: DRAINING" in head:
+            return True
+    return False
+
+
+def load_pause_on_unplug(path=None):
+    """[playback] pause_on_unplug: pause MPD when a live jack is pulled while playing. Default on."""
+    return load_policy_flag("playback", "pause_on_unplug", True, path)
+
+
+def load_startup_cap(path=None):
+    """[volume] startup_cap from /etc/capstan/audio.conf (0-120, 0 = no cap); missing or broken: the default."""
+    import configparser
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(path or AUDIO_CONF)
+        n = cp.getint("volume", "startup_cap", fallback=STARTUP_CAP_DEFAULT)
+    except (configparser.Error, ValueError) as e:
+        log(f"audio.conf: {e}; startup cap {STARTUP_CAP_DEFAULT}")
+        return STARTUP_CAP_DEFAULT
+    return max(VOL_MIN, min(VOL_MAX, n))
+
+
+def load_user_mute():
+    return rd(MUTE_FILE, "0") in ("1", "on", "true", "yes")
+
+
+def save_user_mute(on):
+    atomic_write(MUTE_FILE, "1\n" if on else "0\n")
+
+
+
+def notify_dsd_policy():
+    """Ask capstan-sys to set MPD allowed_formats for the current route (DSD-to-PCM, or native on BTL / on SE
+    when [dsd] native_se is on and the codec module is ready). Called after audio.json is written.
+
+    Tries capstan-sys's Unix socket first (<2 ms) and only falls back to spawning the CLI (~450 ms)
+    when the socket is unreachable.
+    """
+    try:
+        rep = sys_sock_request({"cmd": "dsp", "op": "dsd-apply"}, timeout=5.0)
+        if isinstance(rep, dict) and rep.get("ok"):
+            return
+    except (OSError, ValueError):
+        pass
+    helper = os.environ.get("CAPSTAN_SYS_BIN") or "/usr/bin/capstan-sys"
+    try:
+        subprocess.run([helper, "dsp", "dsd-apply"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"dsd policy: {e}")
+
+
+def load_user_gain():
+    raw = rd(GAIN_FILE, "normal").lower()
+    return "high" if raw in ("high", "1", "hg") else "normal"
+
+
+def save_user_gain(mode):
+    mode = "high" if str(mode).lower() in ("high", "1", "hg") else "normal"
+    atomic_write(GAIN_FILE, mode + "\n")
+    return mode
+
+
+def clamp_balance(n):
+    return max(BALANCE_MIN, min(BALANCE_MAX, int(n)))
+
+
+def balance_attenuations(bal):
+    """Map signed balance (-56..+56, 0.5 dB/step) to (l_atten, r_atten) for CXD3778GF.
+    Negative shifts Left (attenuates Right); positive shifts Right (attenuates Left)."""
+    b = clamp_balance(bal)
+    if b < 0:
+        return 0, -b
+    if b > 0:
+        return b, 0
+    return 0, 0
+
+
+def load_user_balance():
+    raw = rd(BALANCE_FILE, "0")
+    try:
+        return clamp_balance(int(raw.split()[0]))
+    except (ValueError, IndexError):
+        return 0
+
+
+def save_user_balance(n):
+    n = clamp_balance(n)
+    atomic_write(BALANCE_FILE, f"{n}\n")
+    return n
+
+
+def find_jack_extcons():
+    """Return (se_path, btl_path) for the CXD3778GF HEADPHONE extcons."""
+    found = []
+    base = "/sys/class/extcon"
+    if not os.path.isdir(base):
+        return None, None
+    for name in sorted(os.listdir(base), key=lambda n: (len(n), n)):
+        path = os.path.join(base, name)
+        try:
+            devname = rd(os.path.join(path, "name"))
+            state = rd(os.path.join(path, "state"))
+            real = os.path.realpath(path)
+        except OSError:
+            continue
+        if EXTCON_PARENT not in real and devname != EXTCON_PARENT:
+            continue
+        if "HEADPHONE" not in state and "HEADPHONE" not in devname:
+            # still accept 2-004e headphone extcons whose state key is HEADPHONE
+            if "HEADPHONE" not in state:
+                continue
+        if "HEADPHONE" in state:
+            found.append(path)
+    if len(found) >= 2:
+        return found[0], found[1]
+    if len(found) == 1:
+        return found[0], None
+    return None, None
+
+
+def extcon_plugged(path):
+    if not path:
+        return False
+    state = rd(os.path.join(path, "state"))
+    for line in state.splitlines():
+        if line.startswith("HEADPHONE="):
+            return line.split("=", 1)[1].strip() == "1"
+    return False
+
+
+def read_jacks():
+    se = str(cget(JACK_SE_CONTROL) or "none")
+    btl = str(cget(JACK_BTL_CONTROL) or "none")
+    return se, btl
+
+
+class MPDError(OSError):
+    pass
+
+
+class MPDClient:
+    """Minimal MPD protocol client (standard library only): one connection per call, short timeouts."""
+
+    def __init__(self, host=None, port=None, timeout=None):
+        self.host = host or MPD_HOST
+        self.port = port or MPD_PORT
+        self.timeout = MPD_TIMEOUT_S if timeout is None else timeout
+
+    @staticmethod
+    def _read_reply(f):
+        lines = []
+        while True:
+            line = f.readline()
+            if not line:
+                raise MPDError("MPD closed the connection")
+            line = line.decode(errors="replace").rstrip("\n")
+            if line == "OK":
+                return lines
+            if line.startswith("ACK"):
+                raise MPDError(line)
+            lines.append(line)
+
+    def run(self, *commands):
+        """Send each command, return a list of reply line lists (one per command)."""
+        with socket.create_connection((self.host, self.port), self.timeout) as s:
+            s.settimeout(self.timeout)
+            f = s.makefile("rb")
+            hello = f.readline().decode(errors="replace")
+            if not hello.startswith("OK MPD"):
+                raise MPDError(f"not MPD: {hello.strip()!r}")
+            out = []
+            for c in commands:
+                s.sendall((c + "\n").encode())
+                out.append(self._read_reply(f))
+            return out
+
+    @staticmethod
+    def pairs(lines):
+        for ln in lines:
+            k, sep, v = ln.partition(": ")
+            if sep:
+                yield k, v
+
+
+class MPDIdle:
+    """Non-blocking MPD "idle player" connection for the daemon's select loop: read_events() returns True when the
+    player state changed, False when nothing (yet), None when the connection dropped (reconnect later)."""
+
+    def __init__(self, host=None, port=None, connect=None):
+        self.host = host or MPD_HOST
+        self.port = port or MPD_PORT
+        self._connect = connect or (lambda: socket.create_connection((self.host, self.port), MPD_TIMEOUT_S))
+        self.sock = None
+        self.buf = b""
+        self.next_try = 0.0
+
+    def fileno(self):
+        return self.sock.fileno() if self.sock else -1
+
+    @property
+    def connected(self):
+        return self.sock is not None
+
+    def connect(self, now=None):
+        now = time.monotonic() if now is None else now
+        if self.sock or now < self.next_try:
+            return self.connected
+        try:
+            s = self._connect()
+            s.settimeout(MPD_TIMEOUT_S)
+            hello = b""
+            while not hello.endswith(b"\n"):
+                c = s.recv(256)
+                if not c:
+                    raise MPDError("MPD closed the connection")
+                hello += c
+            if not hello.startswith(b"OK MPD"):
+                raise MPDError(f"not MPD: {hello.strip()!r}")
+            s.sendall(b"idle player\n")
+            s.setblocking(False)
+            self.sock, self.buf = s, b""
+            return True
+        except OSError as e:
+            log(f"mpd idle: {e}; retry in {MPD_IDLE_RETRY_S:.0f}s")
+            self.next_try = now + MPD_IDLE_RETRY_S
+            self.close()
+            return False
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock, self.buf = None, b""
+
+    def read_events(self):
+        if not self.sock:
+            return None
+        changed = False
+        try:
+            while True:
+                try:
+                    c = self.sock.recv(4096)
+                except BlockingIOError:
+                    break
+                if not c:
+                    raise MPDError("MPD closed the connection")
+                self.buf += c
+            while b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                if line == b"changed: player":
+                    changed = True
+                elif line == b"OK":
+                    self.sock.sendall(b"idle player\n")
+                elif line.startswith(b"ACK"):
+                    raise MPDError(line.decode(errors="replace"))
+        except OSError as e:
+            log(f"mpd idle: {e}")
+            self.next_try = time.monotonic() + 1.0
+            self.close()
+            return None
+        return changed
+
+
+def mpd_pause_if_playing(reason, client=None):
+    """Pause MPD if it is playing to a routed output. Returns 'paused', 'not-playing', 'other-output',
+    or 'unavailable'. Never raises: MPD down or slow must not stop routing."""
+    c = client or MPDClient()
+    try:
+        status, outputs = c.run("status", "outputs")
+        state = dict(MPDClient.pairs(status)).get("state")
+        if state != "play":
+            return "not-playing"
+        enabled, cur = [], {}
+        for k, v in MPDClient.pairs(outputs):
+            if k == "outputid" and cur:
+                enabled.append(cur)
+                cur = {}
+            cur[k] = v
+        if cur:
+            enabled.append(cur)
+        others = [o.get("outputname") for o in enabled
+                  if o.get("outputenabled") == "1" and o.get("outputname") not in ROUTED_MPD_OUTPUTS]
+        if others:
+            log(f"MPD playing to {', '.join(map(str, others))}; not pausing ({reason})")
+            return "other-output"
+        c.run("pause 1")
+        log(f"MPD paused ({reason})")
+        return "paused"
+    except (OSError, ValueError) as e:
+        log(f"MPD unavailable, not paused ({reason}): {e}")
+        return "unavailable"
+
+
+def stream_pause_if_playing(reason, status_glob="/run/user/*/capstan-stream/stream.json"):
+    """Best-effort pause for an active capstan-stream daemon on headphone unplug.
+
+    Never raises or blocks routing (250 ms socket timeout). No-op if capstan-stream
+    is not installed or not actively playing.
+    """
+    for st_path in glob.glob(status_glob):
+        try:
+            with open(st_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not data.get("active"):
+                continue
+            if str(data.get("state") or "").lower() not in ("playing", "buffering"):
+                continue
+            pid = int(data.get("pid") or 0)
+            if pid <= 0:
+                continue
+            try:
+                os.kill(pid, 0)
+            except PermissionError:
+                pass
+            except OSError:
+                continue
+            sock_path = os.path.join(os.path.dirname(st_path), "stream.sock")
+            if not os.path.exists(sock_path):
+                continue
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.25)
+                s.connect(sock_path)
+                s.sendall(b'{"cmd":"pause"}\n')
+                try:
+                    s.recv(512)
+                except OSError:
+                    pass
+            log(f"capstan-stream paused ({reason})")
+            return "paused"
+        except (OSError, ValueError, TypeError):
+            continue
+    return "not-playing"
+
+
+def bt_ui_to_raw(n):
+    """UI 0..120 -> AVRCP 0..127."""
+    return int(round(max(VOL_MIN, min(VOL_MAX, int(n))) * BT_RAW_MAX / VOL_MAX))
+
+
+def bt_raw_to_ui(raw):
+    """AVRCP 0..127 -> UI 0..120 (bt_raw_to_ui(bt_ui_to_raw(n)) == n for every n)."""
+    return int(round(max(0, min(BT_RAW_MAX, int(raw))) * VOL_MAX / BT_RAW_MAX))
+
+
+def read_bt_status(path=None):
+    try:
+        with open(path or BT_STATUS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def bt_connected_pcm(bt):
+    """bluetooth.json -> {"pcm", "device", "name", "raw", "muted"} of the top-level (streaming or newest) device."""
+    if not isinstance(bt, dict) or not bt.get("connected"):
+        return None
+    devs = [d for d in (bt.get("devices") or []) if isinstance(d, dict) and d.get("pcm")]
+    d = next((x for x in devs if x.get("device") == bt.get("device")), devs[-1] if devs else None)
+    if not d:
+        return None
+    raw = d.get("volume")
+    return {"pcm": d["pcm"], "device": d.get("device"), "name": d.get("name"),
+            "raw": int(raw) if isinstance(raw, int) else None, "muted": bool(d.get("muted"))}
+
+
+def mpd_output_enabled(name, client=None):
+    """True/False for MPD output `name`; None when MPD is unreachable or has no such output."""
+    c = client or MPDClient()
+    try:
+        (outputs,) = c.run("outputs")
+    except (OSError, ValueError):
+        return None
+    cur, found = {}, None
+    for k, v in MPDClient.pairs(outputs + ["outputid: end"]):
+        if k == "outputid":
+            if cur.get("outputname") == name:
+                found = cur.get("outputenabled") == "1"
+            cur = {}
+        cur[k] = v
+    return found
+
+
+def bluealsactl(*args, timeout=2.0):
+    r = subprocess.run([BLUEALSACTL, *args], capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError(f"bluealsactl {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+    return r.stdout
+
+
+def bt_read_volume(pcm):
+    """Live AVRCP volume of the PCM (max of the channels, mute bit masked) -> 0..127."""
+    out = bluealsactl("volume", pcm)
+    vals = [int(x) for x in out.split(":", 1)[-1].split() if x.isdigit()]
+    if not vals:
+        raise RuntimeError(f"bluealsactl volume: unexpected {out.strip()!r}")
+    return max(v & 0x7F for v in vals)
+
+
+def auto_route(se, btl):
+    # BTL wins if both are present.
+    if btl == "btl":
+        return "btl"
+    if se in SE_PLUGGED:
+        return "se"
+    return "off"
+
+
+class Router:
+    def __init__(self):
+        self.user_volume = load_user_volume()
+        self.user_mute = load_user_mute()
+        self.gain = load_user_gain()  # normal | high; applied to the active route
+        self.balance = load_user_balance()  # -56..+56 (0.5 dB/step, <0 Left, >0 Right)
+        self.mode = "auto"          # auto | se | btl | off
+        self.route = "off"          # last applied: off | se | btl
+        self.jack_se = "none"
+        self.jack_btl = "none"
+        self.active = False
+        self.idle = False           # nothing plugged in, DAC path open but muted (idle sink)
+        self.standby = False        # CXD3778GF powered down (output device = off) while idle or on BT
+        self.idle_since = None      # monotonic timestamp when playback last became idle
+        self.resume_at = None       # (songid, elapsed): where MPD resumes from, cached from its last non-play state
+        self.last_wake = None       # last DAC wake: reason, apply_ms (+ ms, held for MPD play) (status "dac_last_wake")
+        self.lockfd = None
+        self.bt = None              # connected BT headphone that the vol commands drive, else None (wired)
+        self.bt_last = None         # (pcm, raw, monotonic) of our last bluealsactl volume
+
+    def volume_cap(self):
+        return VOL_MAX if self.active else VOL_CAP_IDLE
+
+    def clamp_request(self, n):
+        cap = self.volume_cap()
+        return max(VOL_MIN, min(cap, int(n)))
+
+    def snapshot(self, ok=True, error=None):
+        try:
+            hw_vol = int(cget("master volume") or 0)
+        except Exception:
+            hw_vol = None
+        try:
+            analog_mute = bool(cget("analog playback mute"))
+        except Exception:
+            analog_mute = None
+        try:
+            out = str(cget("output device") or "")
+        except Exception:
+            out = None
+        try:
+            amp = str(cget("headphone amp") or "")
+        except Exception:
+            amp = None
+        try:
+            gain_se = str(cget("headphone smaster se gain mode") or "")
+        except Exception:
+            gain_se = None
+        try:
+            gain_btl = str(cget("headphone smaster btl gain mode") or "")
+        except Exception:
+            gain_btl = None
+        st = {
+            "ok": bool(ok),
+            "route": self.route,
+            "route_mode": self.mode,
+            "jack_se": self.jack_se,
+            "jack_btl": self.jack_btl,
+            "output_device": out,
+            "headphone_amp": amp,
+            "gain": self.gain,
+            "gain_se": gain_se,
+            "gain_btl": gain_btl,
+            "balance": self.balance,
+            "balance_db": round(self.balance * BALANCE_STEP_DB, 1),
+            "volume": hw_vol,
+            "user_volume": self.user_volume,
+            "volume_cap": self.volume_cap(),
+            "muted": True if analog_mute or self.user_mute or not self.active else False,
+            "user_mute": self.user_mute,
+            "analog_playback_mute": analog_mute,
+            "active": self.active,
+            "idle_sink": self.idle,
+            "dac_standby": self.standby,
+            "dac_last_wake": self.last_wake,
+        }
+        st.update(self.bt_fields())
+        if self.bt:
+            # Bluetooth is MPD's output: the top-level output fields describe it, so every reader that gates or
+            # shows playback on route/active/muted/volume (player MPRIS PlaybackStatus and PlayPause, shell, OSD)
+            # sees a live output instead of the idle jack (20 Nov 2026: PlayPause was swallowed as "no output"
+            # and the player showed paused while MPD played on the Omnia). The DAC's own values move to "wired".
+            st["wired"] = {k: st[k] for k in ("route", "active", "volume", "volume_cap", "muted", "user_mute",
+                                              "analog_playback_mute")}
+            bt_muted = bool(st["bt_muted"])
+            st.update({"route": "bluetooth", "active": True, "volume": st["bt_volume"], "volume_cap": VOL_MAX,
+                       "muted": bt_muted, "user_mute": bt_muted})
+        if error:
+            st["error"] = str(error)
+            st["ok"] = False
+        return st
+
+    def refresh_bt(self, client=None):
+        """Volume target: the connected BT headphone if MPD's bluetooth output is enabled, else None (wired).
+        Any doubt (no status file, MPD unreachable) means wired, exactly the 0.1.0-6 behaviour."""
+        t = bt_connected_pcm(read_bt_status())
+        if t and mpd_output_enabled(BT_MPD_OUTPUT, client) is not True:
+            t = None
+        self.bt = t
+        return t
+
+    def bt_fields(self):
+        t = self.bt
+        if not t:
+            return {"volume_target": "wired", "bt_device": None, "bt_name": None, "bt_volume": None,
+                    "bt_volume_raw": None, "bt_muted": None}
+        raw = t.get("raw")
+        return {"volume_target": "bluetooth", "bt_device": t.get("device"), "bt_name": t.get("name"),
+                "bt_volume": bt_raw_to_ui(raw) if raw is not None else None, "bt_volume_raw": raw,
+                "bt_muted": bool(t.get("muted"))}
+
+    def set_bt_volume(self, n, relative=False):
+        t = self.bt
+        if relative:
+            # Base: our own last set if it is recent (a held key outruns bluetooth.json), else the level
+            # capstan-bt-codec published (it includes the headphone's own changes), else a live read.
+            last = self.bt_last
+            if last and last[0] == t["pcm"] and time.monotonic() - last[2] < BT_OWN_SET_S:
+                cur = last[1]
+            elif t.get("raw") is not None:
+                cur = t["raw"]
+            else:
+                try:
+                    cur = bt_read_volume(t["pcm"])
+                except Exception as e:  # noqa: BLE001
+                    log(f"bt volume read: {e}")
+                    cur = 0
+            n = bt_raw_to_ui(cur) + int(n)
+        ui = max(VOL_MIN, min(VOL_MAX, int(n)))
+        raw = bt_ui_to_raw(ui)
+        bluealsactl("volume", t["pcm"], str(raw))
+        t["raw"] = raw
+        self.bt_last = (t["pcm"], raw, time.monotonic())
+        return self.write_status()
+
+    def set_bt_mute(self, on):
+        t = self.bt
+        bluealsactl("mute", t["pcm"], "on" if on else "off")
+        t["muted"] = bool(on)
+        return self.write_status()
+
+    def write_status(self, st=None):
+        st = st or self.snapshot()
+        try:
+            write_status_file(STATUS_FILE, json.dumps(st, indent=2) + "\n")
+        except OSError as e:
+            log(f"status write: {e}")
+        return st
+
+    def desired_route(self):
+        if self.mode == "auto":
+            return auto_route(self.jack_se, self.jack_btl)
+        if self.mode in ("se", "btl", "off"):
+            return self.mode
+        return "off"
+
+    def refresh_jacks(self):
+        try:
+            self.jack_se, self.jack_btl = read_jacks()
+        except Exception as e:
+            log(f"jack read failed: {e}")
+        return self.jack_se, self.jack_btl
+
+    def apply(self, reason="", notify=True):
+        """Mute-safe apply of desired_route(). notify=False skips the DSD policy call (a capstan-sys subprocess,
+        ~0.5 s) when the route comes back unchanged, e.g. a DAC wake from standby."""
+        self.refresh_jacks()
+        want = self.desired_route()
+        notify = notify or want != self.route
+        if want in ("se", "btl") and want != self.route:
+            cap = load_startup_cap()
+            if cap and self.user_volume > cap:
+                log(f"startup cap: {want} comes up at {cap}, not {self.user_volume} ({reason})")
+                self.user_volume = save_user_volume(cap)
+        log(f"apply {want} ({reason}) jack se={self.jack_se} btl={self.jack_btl} "
+            f"mode={self.mode} user_vol={self.user_volume} user_mute={self.user_mute}")
+        if (self.active and self.route in LIVE_ROUTES and want not in LIVE_ROUTES and load_pause_on_unplug()):
+            # Live output going away: pause the player first, so it does not sit in 'play' writing to a closed
+            # output (17 Nov 2026: stuck at 0:36 with the pause icon after an unplug). No resume on plug-in.
+            mpd_pause_if_playing(f"{self.route} -> {want}, {reason}")
+            if not self.bt and not bt_connected_pcm(read_bt_status()):
+                stream_pause_if_playing(f"{self.route} -> {want}, {reason}")
+        idle = False
+        self.standby = False
+        self.idle_since = None
+        try:
+            cset("analog playback mute", "on")
+            cset("master volume", 0)
+            try:
+                cset("sound effect", "off")
+            except Exception as e:
+                log(f"sound effect off: {e}")
+            if want == "se":
+                cset("headphone smaster se gain mode", self.gain)
+                cset("output device", "headphone")
+                cset("headphone amp", "smaster-se")
+                self.route, self.active = "se", True
+            elif want == "btl":
+                cset("headphone smaster btl gain mode", self.gain)
+                cset("output device", "headphone")
+                cset("headphone amp", "smaster-btl")
+                self.route, self.active = "btl", True
+            elif self.mode == "auto" and load_idle_sink():
+                # Nothing plugged in: keep the DAC path open so MPD can play (silently). Analog playback mute
+                # stays on and the master volume stays 0 (set above, never lifted below), so nothing is driven.
+                cset("output device", "headphone")
+                cset("headphone amp", "smaster-se")
+                self.route, self.active, idle = "off", False, True
+            else:
+                cset("output device", "off")
+                self.route, self.active = "off", False
+            self.idle = idle
+            self.apply_balance()
+            if self.active and not self.user_mute:
+                # cap is 120 once active; still never above the stored user level
+                vol = max(VOL_MIN, min(VOL_MAX, self.user_volume))
+                cset("std timed mute", TIMED_MUTE_MS)
+                cset("master volume", vol)
+                cset("analog playback mute", "off")
+            else:
+                cset("master volume", 0)
+                # stay muted; output already off if inactive
+            st = self.write_status()
+            log(f"applied route={self.route} active={self.active} "
+                f"hw_vol={st.get('volume')} mute={st.get('analog_playback_mute')}")
+            if notify:
+                notify_dsd_policy()
+            return st
+        except Exception as e:
+            log(f"ERROR during apply, leaving muted: {e}")
+            try:
+                cset("analog playback mute", "on")
+                cset("master volume", 0)
+            except Exception as e2:
+                log(f"ERROR forcing mute: {e2}")
+            self.route, self.active, self.idle = "off", False, False
+            return self.write_status(self.snapshot(ok=False, error=e))
+
+    def apply_if_changed(self, reason=""):
+        self.refresh_jacks()
+        want = self.desired_route()
+        if want == self.route:
+            # still refresh status (jack fields) but don't touch the mixer
+            return self.write_status()
+        return self.apply(reason)
+
+    def enter_standby(self, reason="idle"):
+        """Power down the CXD3778GF (S-Master HX amp, 7 V BTL boost rail, LDOs, crystal osc) mute-safely."""
+        if self.standby:
+            return self.write_status()
+        log(f"dac standby ({reason}) route={self.route} active={self.active}")
+        try:
+            cset("analog playback mute", "on")
+            cset("master volume", 0)
+            cset("output device", "off")
+            self.standby = True
+        except Exception as e:
+            log(f"dac standby failed: {e}")
+        return self.write_status()
+
+    def wake_from_standby(self, reason="wake"):
+        """Re-apply the active wired route after DAC standby."""
+        if not self.standby:
+            return self.write_status()
+        log(f"dac wake ({reason}) route={self.route}")
+        t0 = time.monotonic()
+        self.standby = False
+        self.idle_since = None
+        st = self.apply(f"wake: {reason}", notify=False)   # same route as before standby: DSD policy unchanged
+        self.last_wake = {"reason": reason, "apply_ms": round((time.monotonic() - t0) * 1000.0, 1)}
+        st["dac_last_wake"] = self.last_wake
+        return st
+
+    def on_player_event(self, client=None, now=None):
+        """MPD "idle player" fired: wake the DAC at once if MPD now plays, else cache the resume position and start the
+        idle countdown. Never raises (MPD down or slow must not stop routing)."""
+        c = client or MPDClient()
+        now = time.monotonic() if now is None else float(now)
+        try:
+            st = dict(MPDClient.pairs(c.run("status")[0]))
+        except (OSError, ValueError, IndexError) as e:
+            log(f"mpd status after player event: {e}")
+            return None
+        state = st.get("state")
+        if state == "play":
+            self.idle_since = None
+            if self.standby and not self.bt:     # on Bluetooth the wired DAC stays in standby
+                return self.wake_for_play(c, st)
+            return None
+        try:
+            pos = float(st.get("elapsed", 0.0)) if state == "pause" else 0.0
+        except ValueError:
+            pos = 0.0
+        self.resume_at = (st.get("songid"), pos)
+        if self.idle_since is None:
+            self.idle_since = now
+        return None
+
+    def wake_for_play(self, client, st, sleep=None, clock=None):
+        """MPD started playing into the powered-down DAC: hold the stream (pause), apply the route, let the DAC settle,
+        then resume from where playback started, so nothing is lost or popped."""
+        sleep = sleep or time.sleep
+        clock = clock or time.monotonic
+        t0 = clock()
+        held = False
+        try:
+            client.run("pause 1")
+            held = True
+        except (OSError, ValueError) as e:
+            log(f"dac wake: could not hold MPD ({e}); waking without hold")
+        self.wake_from_standby("mpd play")
+        sleep(WAKE_SETTLE_S)
+        songid = st.get("songid")
+        if held:
+            pos = 0.0
+            if self.resume_at and self.resume_at[0] == songid:
+                pos = self.resume_at[1]
+            cmds = ([f"seekid {songid} {pos:.3f}"] if songid is not None else []) + ["pause 0"]
+            try:
+                client.run(*cmds)
+            except (OSError, ValueError) as e:
+                log(f"dac wake: resume {cmds}: {e}")
+                try:
+                    client.run("pause 0")
+                except (OSError, ValueError) as e2:
+                    log(f"dac wake: pause 0: {e2}")
+        ms = round((clock() - t0) * 1000.0, 1)
+        self.last_wake = dict(self.last_wake or {}, reason="mpd play", ms=ms, held=held)
+        log(f"dac wake for mpd play in {ms} ms (held={held}, song={songid})")
+        return self.write_status()
+
+    def on_playback_hook(self):
+        """A non-MPD player registered in playback.d (it is starting or holds the DAC): wake at once."""
+        self.idle_since = None
+        if self.standby and not self.bt:
+            return self.wake_from_standby("playback.d")
+        return None
+
+    def check_standby(self, now=None, playing=None, conf_path=None):
+        """Transition the CXD3778GF into/out of standby based on BT output and idle playback timeout."""
+        timeout_s = load_idle_standby_s(conf_path)
+        if timeout_s <= 0:
+            if self.standby:
+                self.wake_from_standby("standby disabled")
+            self.idle_since = None
+            return False
+        if self.bt:
+            if not self.standby:
+                self.enter_standby("bluetooth")
+            return True
+        now = time.monotonic() if now is None else float(now)
+        is_playing = alsa_playback_active() if playing is None else bool(playing)
+        if is_playing:
+            self.idle_since = None
+            if self.standby:
+                self.wake_from_standby("playback")
+            return False
+        if self.idle_since is None:
+            self.idle_since = now
+            return False
+        if now - self.idle_since >= timeout_s:
+            if not self.standby:
+                self.enter_standby(f"idle {timeout_s}s")
+            return True
+        return False
+
+    def set_volume(self, n, relative=False):
+        if relative:
+            n = self.user_volume + int(n)
+        n = self.clamp_request(n)
+        self.user_volume = save_user_volume(n)
+        if self.active and not self.user_mute:
+            if self.standby:
+                return self.wake_from_standby("volume")
+            # volume-only change: no route wrap, never above stored level
+            cset("master volume", self.user_volume)
+        else:
+            # no live route, or user-muted: hardware stays 0 (or current mute)
+            if not self.active:
+                try:
+                    cset("master volume", 0)
+                except Exception as e:
+                    log(f"hw volume 0: {e}")
+        return self.write_status()
+
+    def set_mute(self, on):
+        self.user_mute = bool(on)
+        save_user_mute(self.user_mute)
+        if not self.active:
+            try:
+                cset("analog playback mute", "on")
+                cset("master volume", 0)
+            except Exception as e:
+                log(f"mute while idle: {e}")
+            return self.write_status()
+        if self.user_mute:
+            try:
+                cset("analog playback mute", "on")
+            except Exception as e:
+                log(f"user mute: {e}")
+            return self.write_status()
+        # unmute only if a route is active
+        return self.apply("user unmute")
+
+    def set_gain(self, mode):
+        """Mute-safe change of the active route's smaster gain mode."""
+        mode = save_user_gain(mode)
+        self.gain = mode
+        if not self.active or self.route not in ("se", "btl"):
+            # No live route: persist only; apply() will use it next time.
+            return self.write_status()
+        ctrl = ("headphone smaster se gain mode"
+                if self.route == "se"
+                else "headphone smaster btl gain mode")
+        log(f"gain {mode} on {self.route} ({ctrl})")
+        try:
+            cset("analog playback mute", "on")
+            cset("master volume", 0)
+            cset(ctrl, mode)
+            if not self.user_mute:
+                vol = max(VOL_MIN, min(VOL_MAX, self.user_volume))
+                cset("std timed mute", TIMED_MUTE_MS)
+                cset("master volume", vol)
+                cset("analog playback mute", "off")
+            else:
+                cset("master volume", 0)
+            st = self.write_status()
+            log(f"gain applied {mode} route={self.route} "
+                f"hw_vol={st.get('volume')} mute={st.get('analog_playback_mute')}")
+            return st
+        except Exception as e:
+            log(f"ERROR during gain change, leaving muted: {e}")
+            try:
+                cset("analog playback mute", "on")
+                cset("master volume", 0)
+            except Exception as e2:
+                log(f"ERROR forcing mute: {e2}")
+            return self.write_status(self.snapshot(ok=False, error=e))
+
+    def apply_balance(self):
+        """Write stored hardware L/R balance attenuation to CXD3778GF (best-effort)."""
+        l_att, r_att = balance_attenuations(self.balance)
+        try:
+            cset("l balance volume", l_att)
+            cset("r balance volume", r_att)
+        except Exception as e:
+            log(f"balance apply ({self.balance}): {e}")
+
+    def set_balance(self, n, relative=False):
+        """Mute-safe change of CXD3778GF L/R balance (mute, write PHV, timed mute, unmute).
+
+        The codec has no dedicated balance ramp; this is the same wrap set_gain and apply() use
+        (`analog playback mute` + `std timed mute` 200 ms). When no route is live, only the
+        persisted value is updated; apply() writes the registers while already muted.
+        """
+        if relative:
+            n = self.balance + int(n)
+        self.balance = save_user_balance(n)
+        if not self.active or self.route not in ("se", "btl"):
+            return self.write_status()
+        l_att, r_att = balance_attenuations(self.balance)
+        log(f"balance {self.balance} on {self.route}")
+        try:
+            cset("analog playback mute", "on")
+            cset("master volume", 0)
+            cset("l balance volume", l_att)
+            cset("r balance volume", r_att)
+            if not self.user_mute:
+                vol = max(VOL_MIN, min(VOL_MAX, self.user_volume))
+                cset("std timed mute", TIMED_MUTE_MS)
+                cset("master volume", vol)
+                cset("analog playback mute", "off")
+            else:
+                cset("master volume", 0)
+            return self.write_status()
+        except Exception as e:
+            log(f"ERROR during balance change, leaving muted: {e}")
+            try:
+                cset("analog playback mute", "on")
+                cset("master volume", 0)
+            except Exception as e2:
+                log(f"ERROR forcing mute: {e2}")
+            return self.write_status(self.snapshot(ok=False, error=e))
+
+    def set_mode(self, mode):
+        if mode not in ("auto", "se", "btl", "off"):
+            raise ValueError(f"route must be auto|se|btl|off, not {mode!r}")
+        self.mode = mode
+        return self.apply(f"mode {mode}")
+
+    def safe_off(self, reason="shutdown"):
+        log(f"safe off ({reason})")
+        try:
+            cset("analog playback mute", "on")
+            cset("master volume", 0)
+            cset("output device", "off")
+        except Exception as e:
+            log(f"safe off failed: {e}")
+        self.route, self.active, self.idle = "off", False, False
+        return self.write_status()
+
+
+def handle_cmd(r, req):
+    if isinstance(req, str):
+        req = {"cmd": req}
+    cmd = req.get("cmd") or ""
+    op = req.get("op")
+    if cmd in ("vol", "mute", "unmute", "status"):
+        target = req.get("target")
+        bt = r.refresh_bt() if target != "wired" else None
+        if target == "bluetooth" and not bt:
+            raise ValueError("no Bluetooth headphone is the active output")
+        if bt and cmd in ("vol", "mute", "unmute"):
+            if cmd == "vol" and op == "up":
+                return r.set_bt_volume(int(req.get("n", 1)), relative=True)
+            if cmd == "vol" and op == "down":
+                return r.set_bt_volume(-int(req.get("n", 1)), relative=True)
+            if cmd == "vol" and op == "set":
+                if "value" not in req and "n" not in req:
+                    raise ValueError("vol set needs a value")
+                return r.set_bt_volume(req.get("value", req.get("n")))
+            if cmd == "mute" or op == "mute":
+                return r.set_bt_mute(True)
+            if cmd == "unmute" or op == "unmute":
+                return r.set_bt_mute(False)
+        if target == "wired":
+            r.bt = None
+    if cmd == "vol":
+        if op == "up":
+            n = int(req.get("n", 1))
+            return r.set_volume(n, relative=True)
+        if op == "down":
+            n = int(req.get("n", 1))
+            return r.set_volume(-n, relative=True)
+        if op == "set":
+            if "value" not in req and "n" not in req:
+                raise ValueError("vol set needs a value")
+            return r.set_volume(req.get("value", req.get("n")))
+        if op == "get":
+            r.user_volume = load_user_volume()
+            return r.write_status()
+        if op == "mute":
+            return r.set_mute(True)
+        if op == "unmute":
+            return r.set_mute(False)
+        if op == "status":
+            r.refresh_jacks()
+            return r.write_status()
+        raise ValueError(f"unknown vol op {op!r}")
+    if cmd == "mute":
+        return r.set_mute(True)
+    if cmd == "unmute":
+        return r.set_mute(False)
+    if cmd == "status":
+        r.refresh_jacks()
+        return r.write_status()
+    if cmd == "gain":
+        if op == "get":
+            r.gain = load_user_gain()
+            return r.write_status()
+        if op in ("set", "normal", "high"):
+            mode = req.get("value") or req.get("mode") or (op if op in ("normal", "high") else None)
+            return r.set_gain(mode)
+        raise ValueError(f"unknown gain op {op!r}")
+    if cmd == "balance":
+        if op == "get":
+            r.balance = load_user_balance()
+            return r.write_status()
+        if op == "center":
+            return r.set_balance(0)
+        if op == "left":
+            return r.set_balance(-int(req.get("n", 1)), relative=True)
+        if op == "right":
+            return r.set_balance(int(req.get("n", 1)), relative=True)
+        if op == "set":
+            if "value" not in req and "n" not in req:
+                raise ValueError("balance set needs a value (-56..56)")
+            return r.set_balance(req.get("value", req.get("n")))
+        raise ValueError(f"unknown balance op {op!r}")
+    if cmd == "route":
+        return r.set_mode(str(req.get("mode") or req.get("value") or ""))
+    if cmd == "apply":
+        return r.apply(req.get("reason") or "client apply")
+    if cmd == "wake":
+        return r.wake_from_standby(req.get("reason") or "client wake")
+    raise ValueError(f"unknown cmd {cmd!r}")
+
+
+def send_socket(req, timeout=2.0):
+    data = (json.dumps(req) + "\n").encode()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(SOCK)
+    s.sendall(data)
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(8192)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    if not buf:
+        raise RuntimeError("empty reply from capstan-audio-route daemon")
+    return json.loads(buf.decode())
+
+
+def try_sudo_self(argv):
+    if os.geteuid() == 0:
+        return None
+    cmd = ["sudo", "-n", "--", sys.argv[0], *argv]
+    r = subprocess.run(cmd)
+    return r.returncode
+
+
+def client_or_direct(req, print_json=True, print_get=False):
+    try:
+        st = send_socket(req)
+    except (OSError, RuntimeError, json.JSONDecodeError) as e:
+        if os.geteuid() != 0:
+            # fall back to passwordless sudo of this same binary
+            rc = try_sudo_self(sys.argv[1:])
+            if rc is not None:
+                return rc
+            print(f"capstan-audio-route: daemon not running and sudo -n failed ({e})",
+                  file=sys.stderr)
+            return 1
+        # direct (root, no daemon): do the work ourselves
+        os.makedirs(RUN_DIR, exist_ok=True)
+        os.makedirs(STATE_DIR, exist_ok=True)
+        r = Router()
+        r.refresh_jacks()
+        # infer active from current mixer so vol changes don't assume a fresh boot
+        try:
+            out = str(cget("output device") or "off")
+        except Exception:
+            out = "off"
+        want = r.desired_route()
+        r.route = want if out == "headphone" and want in ("se", "btl") else "off"
+        r.active = r.route in ("se", "btl")
+        st = handle_cmd(r, req)
+    if print_get and st.get("ok", True):
+        if req.get("cmd") == "gain":
+            print(st.get("gain"))
+        elif req.get("cmd") == "balance":
+            print(st.get("balance"))
+        else:
+            print(st.get("user_volume"))
+    elif print_json:
+        print(json.dumps(st, indent=2))
+    return 0 if st.get("ok", True) else 1
+
+
+def open_uevent():
+    try:
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, 15)
+        s.bind((0, 1))
+        return s
+    except OSError as e:
+        log(f"netlink uevent unavailable ({e}); polling jack controls")
+        return None
+
+
+def is_jack_uevent(data):
+    # kobject uevents are NUL-separated key=value
+    if b"extcon" not in data:
+        return False
+    if EXTCON_PARENT.encode() not in data and b"extcon" not in data:
+        return False
+    # only HEADPHONE jack extcons, not USB / LINE-OUT / MECHANICAL
+    text = data.decode(errors="replace")
+    if "extcon" not in text:
+        return False
+    if EXTCON_PARENT in text:
+        return True
+    # fallback: any extcon change; apply_if_changed is cheap if nothing changed
+    return "extcon" in text and "HEADPHONE" in text
+
+
+def start_pause(r):
+    """Service start (boot or restart) with no live output while MPD says play: pause it, unless the idle sink
+    keeps the DAC path open (then MPD just plays silently)."""
+    if not r.active and not r.idle:
+        return mpd_pause_if_playing("start, no output")
+    return None
+
+
+def daemon():
+    os.makedirs(RUN_DIR, exist_ok=True)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    r = Router()
+
+    def shutdown(*_):
+        r.safe_off("signal")
+        try:
+            os.unlink(SOCK)
+        except OSError:
+            pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+
+    try:
+        os.unlink(SOCK)
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    nl = None
+    ino = None
+    try:
+        srv.bind(SOCK)
+        os.chmod(SOCK, 0o660)
+        try:
+            import grp
+            os.chown(SOCK, 0, grp.getgrnam("audio").gr_gid)
+        except (KeyError, OSError, ImportError) as e:
+            log(f"socket group audio: {e}")
+        srv.listen(8)
+        srv.setblocking(False)
+
+        nl = open_uevent()
+        # Boot: tables should already be loaded (After=capstan-dac-tables). Start
+        # from a known-safe mixer, then apply jack state. Hardware volume stays
+        # 0 until a route is active.
+        try:
+            r.refresh_bt()          # before the first audio.json write: no "off" blip while Bluetooth plays
+        except Exception as e:  # noqa: BLE001
+            log(f"bt status: {e}")
+            r.bt = None
+        r.safe_off("boot")
+        st = r.apply("boot")
+        keys = ('route', 'jack_se', 'jack_btl', 'user_volume', 'active', 'user_mute')
+        log(f"start: {json.dumps({k: st.get(k) for k in keys})}")
+        start_pause(r)
+        waker = ScreenWaker()
+        waker.seen(r.jack_se, r.jack_btl, "boot")     # first read: never wakes
+
+        pending_jack = False
+        jack_due = 0.0
+        last_poll = time.monotonic()
+        ino = open_bt_inotify()
+        pino = open_playback_inotify()
+        mpdi = MPDIdle()
+        mpdi.connect()
+        log(f"dac wake sources: mpd idle {'on' if mpdi.connected else 'retrying'}, "
+            f"playback.d inotify {'on' if pino is not None else 'unavailable'}")
+        log(f"bluetooth.json inotify: {'on' if ino is not None else 'unavailable'}; "
+            f"poll {POLL_S}s (screen off {POLL_SCREEN_OFF_S}s)")
+
+        while True:
+            now = time.monotonic()
+            poll_s = poll_interval()
+            timeout = max(0.0, poll_s - (now - last_poll))
+            if pending_jack:
+                timeout = max(0.0, min(timeout, jack_due - now))
+            fds = [srv.fileno()]
+            if nl:
+                fds.append(nl.fileno())
+            if ino is not None:
+                fds.append(ino)
+            if pino is not None:
+                fds.append(pino)
+            if mpdi.connected:
+                fds.append(mpdi.fileno())
+            try:
+                ready, _, _ = select.select(fds, [], [], timeout)
+            except InterruptedError:
+                continue
+            except OSError as e:
+                log(f"select: {e}")
+                time.sleep(0.5)
+                continue
+
+            if nl and nl.fileno() in ready:
+                while True:
+                    try:
+                        data = nl.recv(8192)
+                    except BlockingIOError:
+                        break
+                    except OSError as e:
+                        log(f"netlink recv: {e}")
+                        break
+                    if is_jack_uevent(data):
+                        pending_jack = True
+                        jack_due = time.monotonic() + JACK_DEBOUNCE_S
+
+            if mpdi.connected and mpdi.fileno() in ready and mpdi.read_events():
+                r.on_player_event()
+            if pino is not None and pino in ready and drain_fd(pino):
+                r.on_playback_hook()
+
+            force_poll = False
+            if ino is not None and ino in ready and bt_inotify_hit(ino):
+                force_poll = True
+
+            now = time.monotonic()
+            if pending_jack and now >= jack_due:
+                pending_jack = False
+                # Wake first (0.1.0-16): the request is a socket write from a thread, the route apply takes ~0.5 s.
+                r.refresh_jacks()
+                waker.seen(r.jack_se, r.jack_btl, "uevent")
+                r.apply_if_changed("jack uevent")
+            waker.reap()
+
+            if srv.fileno() in ready:
+                while True:
+                    try:
+                        conn, _ = srv.accept()
+                    except BlockingIOError:
+                        break
+                    except OSError as e:
+                        log(f"accept: {e}")
+                        break
+                    try:
+                        conn.settimeout(1.0)
+                        buf = b""
+                        while b"\n" not in buf and len(buf) < 8192:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        if buf:
+                            try:
+                                req = json.loads(buf.decode())
+                            except json.JSONDecodeError as e:
+                                st = {"ok": False, "error": f"bad json: {e}"}
+                            else:
+                                try:
+                                    st = handle_cmd(r, req)
+                                except Exception as e:
+                                    log(f"cmd error: {e}")
+                                    st = r.snapshot(ok=False, error=e)
+                            conn.sendall((json.dumps(st) + "\n").encode())
+                    except Exception as e:
+                        log(f"client: {e}")
+                    finally:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+
+            if force_poll or time.monotonic() - last_poll >= poll_interval():
+                last_poll = time.monotonic()
+                try:
+                    r.refresh_bt()
+                except Exception as e:  # noqa: BLE001 -- never let Bluetooth status stop routing
+                    log(f"bt status: {e}")
+                    r.bt = None
+                r.refresh_jacks()
+                waker.seen(r.jack_se, r.jack_btl, "poll")
+                r.apply_if_changed("poll")
+                r.check_standby()
+                if not mpdi.connected and mpdi.connect():
+                    r.on_player_event()     # catch up on a state change missed while disconnected
+    finally:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        if nl is not None and hasattr(nl, "close"):
+            try:
+                nl.close()
+            except OSError:
+                pass
+        if ino is not None:
+            try:
+                os.close(ino)
+            except OSError:
+                pass
+        _close_alsa_ctl()
+
+
+def parse_argv(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return "help", None
+    if argv[0] in ("daemon", "watch"):
+        return "daemon", None
+    if argv[0] == "gain":
+        if len(argv) < 2:
+            raise ValueError("gain needs normal|high|get")
+        sub = argv[1].lower()
+        if sub == "get":
+            return "get", {"cmd": "gain", "op": "get"}
+        if sub in ("normal", "high"):
+            return "client", {"cmd": "gain", "op": "set", "value": sub}
+        raise ValueError("gain needs normal|high|get")
+    if argv[0] == "balance":
+        if len(argv) < 2:
+            raise ValueError("balance needs get|set N|left [N]|right [N]|center")
+        sub = argv[1].lower()
+        if sub == "get":
+            return "get", {"cmd": "balance", "op": "get"}
+        if sub == "center":
+            return "client", {"cmd": "balance", "op": "center"}
+        if sub in ("left", "right"):
+            n = int(argv[2]) if len(argv) > 2 else 1
+            return "client", {"cmd": "balance", "op": sub, "n": n}
+        if sub == "set":
+            if len(argv) < 3:
+                raise ValueError("balance set needs a number -56..56")
+            return "client", {"cmd": "balance", "op": "set", "value": int(argv[2])}
+        raise ValueError("balance needs get|set N|left [N]|right [N]|center")
+    # "vol ..." is the documented CLI; the same words also work at the top level.
+    args = list(argv)
+    if args[0] == "vol":
+        args = args[1:]
+    if not args:
+        return "help", None
+    op = args[0]
+    if op == "up":
+        n = int(args[1]) if len(args) > 1 else 1
+        return "client", {"cmd": "vol", "op": "up", "n": n}
+    if op == "down":
+        n = int(args[1]) if len(args) > 1 else 1
+        return "client", {"cmd": "vol", "op": "down", "n": n}
+    if op == "set":
+        if len(args) < 2:
+            raise ValueError("vol set needs a number 0-120")
+        return "client", {"cmd": "vol", "op": "set", "value": int(args[1])}
+    if op == "get":
+        return "get", {"cmd": "vol", "op": "get"}
+    if op == "mute":
+        return "client", {"cmd": "vol", "op": "mute"}
+    if op == "unmute":
+        return "client", {"cmd": "vol", "op": "unmute"}
+    if op in ("status", "stat"):
+        return "client", {"cmd": "vol", "op": "status"}
+    if op == "route":
+        if len(args) < 2:
+            raise ValueError("route needs auto|se|btl|off")
+        return "client", {"cmd": "route", "mode": args[1]}
+    if op == "apply":
+        return "client", {"cmd": "apply"}
+    raise ValueError(f"unknown command {argv[0]!r}")
+
+
+HELP = """\
+usage: capstan-audio-route vol up|down|set N|get|mute|unmute|status
+       capstan-audio-route route auto|se|btl|off
+       capstan-audio-route gain normal|high|get
+       capstan-audio-route balance get|set N|left [N]|right [N]|center
+       capstan-audio-route daemon
+
+vol up [N] / down [N]  step the stored level (default 1); hardware follows
+                       only when a route is active and not user-muted
+vol set N              set 0-120 (capped at 60 until a route is active)
+vol get                print the stored user volume
+vol mute / unmute      user mute; unmute only if a route is active
+vol status             JSON status (also written to /run/capstan/audio.json)
+route auto|se|btl|off  auto follows the jacks; se/btl/off are manual
+gain normal|high|get   set or print the smaster gain for the active route
+                       (mute-safe: mute, change, timed mute, unmute).
+                       Persisted in /var/lib/capstan/gain (default normal).
+balance ...            hardware CXD3778GF L/R balance (-56..+56, 0.5 dB/step;
+                       negative shifts Left by attenuating Right, positive shifts
+                       Right by attenuating Left; center = 0).
+                       Live changes are mute-safe (mute, write, timed mute, unmute)
+                       like gain; persisted in /var/lib/capstan/balance (default 0).
+daemon                 systemd helper (watches the jacks)
+
+The stored level lives in /var/lib/capstan/volume (default 20).
+Unprivileged access is via /run/capstan/audio.sock (group audio).
+"""
+
+
+def main():
+    try:
+        kind, req = parse_argv(sys.argv[1:])
+    except ValueError as e:
+        print(f"capstan-audio-route: {e}", file=sys.stderr)
+        print(HELP, file=sys.stderr)
+        return 2
+    if kind == "help":
+        print(HELP, end="")
+        return 0
+    if kind == "daemon":
+        if os.geteuid() != 0:
+            print("capstan-audio-route: daemon must run as root", file=sys.stderr)
+            return 1
+        daemon()
+        return 0
+    if kind == "get":
+        return client_or_direct(req, print_json=False, print_get=True)
+    return client_or_direct(req)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as e:
+        log("ERROR:", e)
+        sys.exit(1)

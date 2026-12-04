@@ -1,0 +1,25 @@
+[Unit]
+Description=Capstan full-screen player (capstan-player-ui)
+# Starts immediately on graphical-session.target without waiting for MPD or
+# capstan-player: laststate + disk-cached first frame paint immediately and
+# live MPRIS state attaches asynchronously. Type=notify signals READY=1 right
+# after the first presented frame (or immediately when hidden), gating the
+# heavier session units so frame 1 gets uncontested CPU and storage I/O.
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+# Preloaded hidden at login by capstan-session.target (the session
+# package ships the wants link), so the first open is instant. Starts
+# hidden so login or a service restart does not pop the full player.
+# OpenView / capstan-player-ui <view> raises the existing process.
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/capstan-player-ui --hidden
+Restart=on-failure
+RestartSec=2
+
+[Install]
+# Pulled in by capstan-session.target; OpenView still starts it on
+# demand if it is not running.
+WantedBy=capstan-session.target

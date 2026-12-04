@@ -1,0 +1,43 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# shellcheck disable=SC2034,SC2154  # makepkg reads the variables and provides srcdir and pkgdir
+# capstan-radio-autooff 0.7.0-1: Capstan 0.7.0 release of 0.6.0-2.
+# capstan-radio-autooff: Wi-Fi and Bluetooth turn themselves off after idle_min (10) minutes unused, through
+# `capstan-sys wifi|bluetooth off` (chip powered down, saved choice off). Nothing switches a radio back on.
+# Per-radio "auto turn-off" switch in Settings (capstan-settings 0.6.0-2), on by default for a fresh install; the
+# user's choice is kept in /var/lib/capstan-radio-autooff/settings.json, which upgrades never touch.
+# 0.6.0-1: first release.
+# 0.6.0-2 (integ/features-20261129): renumbered only (0.6.0-1 was built on 27 Nov); same code.
+pkgname=capstan-radio-autooff
+pkgver=0.7.0
+pkgrel=2
+pkgdesc="Capstan: Wi-Fi and Bluetooth auto turn-off after 10 minutes unused"
+arch=('any')
+license=('MIT')
+depends=('python' 'systemd' 'sudo' 'capstan-base' 'capstan-sys')
+optdepends=('capstan-settings: the auto turn-off switches on the Wi-Fi and Bluetooth pages (0.6.0-2)'
+            'capstan-radio: the radios themselves')
+backup=('etc/capstan/radio-autooff.conf' 'etc/sudoers.d/10-capstan-radio-autooff')
+source=('capstan-radio-autooff' 'capstan-radio-autooff.service' 'capstan-radio-autooff.preset' 'radio-autooff.conf'
+        'sudoers' 'README.md' 'LICENSE')
+sha256sums=('aee36459035ef55f98e8f561171574b8fee3795ad07ab487ba88dc8ee071675d'
+            '3edbf75cb79249425acba8b5dbd614d5b59c51b4b253d2f5dc5498fad58eeab9'
+            'b3e7696a860d48787ac95cd9d746bdca3af543f8f2eb49eae3477dd25f9184ec'
+            '14b2d979b7e354bb6c5a30ade931eb9eab608a461ccf6c9a4a25230d779d0d38'
+            'e31999eb9ee9293c23e134606255de3fcec882353ecae34d6c4a21a09960bd9b'
+            '850f2f3180af12b3e5932c0ceed1bbc7cbb365624f3d246a4540bce793b2d774'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+check() {
+  python -m unittest discover -s "$startdir/tests" -p 'test_*.py'
+}
+
+package() {
+  install -Dm755 capstan-radio-autooff "$pkgdir/usr/bin/capstan-radio-autooff"
+  install -Dm644 capstan-radio-autooff.service "$pkgdir/usr/lib/systemd/system/capstan-radio-autooff.service"
+  install -Dm644 capstan-radio-autooff.preset "$pkgdir/usr/lib/systemd/system-preset/81-capstan-radio-autooff.preset"
+  install -Dm644 radio-autooff.conf "$pkgdir/etc/capstan/radio-autooff.conf"
+  install -Dm440 sudoers "$pkgdir/etc/sudoers.d/10-capstan-radio-autooff"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

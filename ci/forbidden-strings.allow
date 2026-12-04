@@ -1,0 +1,10 @@
+# path:regex pairs that are allowed (the path is an extended regex too).
+# kernel.env records the absolute paths the boot-v8 kernel was built at, so CANON=v8 can recreate them.
+devices/am2/kernel/kernel.env:V8_CANON_(SRC|OUT|TC)=/workspace/sony/
+# .gitignore names the secret files so they can never be added.
+\.gitignore:(\*\.pw|credentials\.txt)
+# ui/INSTALL.md says there is no fixed /home/<name> default.
+ui/INSTALL.md:no default of `/home/z1d0v`
+# ui/tools/library: generic example paths in a help message and a test (the public default user name).
+ui/tools/library/capstan_library_tools/util\.py:for example /home/user/Music/Library
+ui/tools/library/tests/test_config\.py:/home/z1d0v/Music/Library

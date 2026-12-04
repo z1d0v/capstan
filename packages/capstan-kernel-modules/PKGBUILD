@@ -1,0 +1,39 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT (this PKGBUILD); the modules themselves are GPL-2.0 (Linux and Sony's GPL drivers)
+# Kernel modules of the Capstan kernel 5.4.233-capstan1 (devices/am2/kernel/build-kernel.sh, KPROFILE=capstan1), installed
+# next to any other kernel's tree in /usr/lib/modules/5.4.233-capstan1, so the previous boot.img still boots with its
+# own modules. Built from a kernel build dir, not from sources: run devices/am2/kernel/build-kernel.sh first and point
+# CAPSTAN_KERNEL_OUT at its OUT (with modules-staging/). Sony's stock wlan.ko (not redistributable, can't be rebuilt)
+# is copied from the previous kernel's tree at install time (see capstan-kernel-modules.install); with modversions it
+# loads under the new release because every CRC it imports is unchanged (devices/am2/kernel/abicheck.py).
+pkgname=capstan-kernel-modules
+_krel=5.4.233-capstan1
+pkgver=${_krel//-/.}
+pkgrel=1
+pkgdesc="Kernel modules for the Capstan kernel $_krel (USB audio, AF_ALG, Sony board drivers) on the NW-WM1AM2/WM1ZM2"
+arch=('aarch64')
+url="https://github.com/z1d0v/capstan"
+license=('GPL-2.0-only')
+depends=('kmod')
+install=capstan-kernel-modules.install
+options=('!strip' '!debug')
+
+package() {
+  local out=${CAPSTAN_KERNEL_OUT:?set CAPSTAN_KERNEL_OUT to the build-kernel.sh OUT dir}
+  local src=$out/modules-staging/lib/modules/$_krel d
+  [[ -f $src/modules.order ]] || { echo "no modules for $_krel in $src" >&2; return 1; }
+  d=$pkgdir/usr/lib/modules/$_krel
+  install -d "$d"
+  # Modules and the build's own lists; depmod's output (modules.dep, .alias, ...) is generated on the device.
+  cp -r --no-preserve=ownership "$src/kernel" "$src/extra" "$d/"
+  install -m644 "$src/modules.order" "$src/modules.builtin" "$src/modules.builtin.modinfo" "$d/"
+  find "$d" -type d -exec chmod 755 {} +
+  find "$d" -type f -exec chmod 644 {} +
+  local n
+  n=$(find "$d" -name '*.ko' | wc -l)
+  echo "packaged $n modules for $_krel"
+  if find "$d" -name '*.ko' -path '*/extra/stock/*' | grep -q .; then
+    echo "a vendor module is in the package; it must come from the device at install time" >&2
+    return 1
+  fi
+}

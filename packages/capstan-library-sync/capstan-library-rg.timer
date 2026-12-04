@@ -1,0 +1,12 @@
+[Unit]
+Description=Capstan ReplayGain sidecar scan (periodic check while awake; runs only while charging)
+
+[Timer]
+# Awake time only (monotonic): never wakes a suspended player. On battery the pass exits 75 at once.
+OnBootSec=20min
+OnUnitInactiveSec=60min
+RandomizedDelaySec=5min
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

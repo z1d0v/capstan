@@ -1,0 +1,3 @@
+# The "capstan" group: the session user is a member. Package sudoers drop-ins
+# (capstan-audio, capstan-sys) grant this group, so no user name is hard-coded.
+g capstan - -

@@ -1,0 +1,37 @@
+# Build output and caches
+/build/
+/devices/am2/kernel/work/
+/image/dl/
+/image/root/
+/image/out/
+/image/mnt/
+/image/local.env
+/image/logintest.out
+/image/logintest.raw
+packages/*/src/
+packages/*/pkg/
+packages/capstan-systemd/build/
+*.pkg.tar.*
+*.part
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+*.swp
+.DS_Store
+
+# Downloaded at build time, never committed
+packages/capstan-theme-*/omarchy-*.toml
+packages/capstan-theme-*/omarchy-*.webp
+packages/capstan-mpd/mpd-*.tar.xz*
+packages/capstan-mpd/fmt*
+packages/capstan-aquamarine/aquamarine-*.tar.gz
+packages/capstan-wvkbd/wvkbd-*.tar.gz
+
+# Never commit vendor files or secrets
+dsd_rme_fw.bit
+*.tbl
+*.pw
+credentials.txt
+secrets/

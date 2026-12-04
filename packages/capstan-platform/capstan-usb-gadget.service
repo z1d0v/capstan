@@ -1,0 +1,14 @@
+[Unit]
+Description=USB-C gadget: NCM network + ACM serial console
+# Rescue/dev path: it still starts early (sysinit.target.wants) but nothing waits for it any more. It used to be
+# Before=network-pre.target, which put the UDC wait (0.5-1 s) in front of systemd-networkd, network.target,
+# systemd-user-sessions and so Hyprland. systemd-networkd configures usb0 whenever it appears (hotplug).
+After=systemd-modules-load.service sys-kernel-config.mount
+Wants=sys-kernel-config.mount
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'for i in $(seq 50); do ls /sys/class/udc/* >/dev/null 2>&1 && exit 0; sleep 0.2; done; exit 0'
+ExecStart=/usr/bin/capstan-usb-gadget
+[Install]
+WantedBy=sysinit.target

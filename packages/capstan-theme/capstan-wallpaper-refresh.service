@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Restart Capstan wallpaper after a theme change
+After=graphical-session.target
+# Theme changes can come in bursts; never let the refresh itself get rate-limited.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# reset-failed first: a unit that hit its start limit would otherwise ignore
+# every later theme change (try-restart does nothing on a failed unit).
+ExecStart=-/usr/bin/systemctl --user reset-failed capstan-wallpaper.service
+ExecStart=/usr/bin/systemctl --user restart capstan-wallpaper.service

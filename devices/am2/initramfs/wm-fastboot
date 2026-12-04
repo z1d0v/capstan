@@ -1,0 +1,21 @@
+#!/bin/sh
+# Ask U-Boot for fastboot mode on the next boot, exactly like Android's `adb reboot bootloader`: write the BCB command
+# "bootonce-bootloader" into the first 32 bytes of the eMMC `misc` partition (U-Boot clears it once read).
+# Bytes 32+ (incl. the A/B metadata at 2048) are not touched. NOT run automatically: only by hand, by the owner.
+set -e
+# misc is looked up on the internal eMMC only (parent disk sysfs device/type == MMC): a microSD card with a GPT
+# partition named "misc" is never written. Exactly one eMMC misc partition must exist.
+P=""
+for u in /sys/class/block/mmcblk*p*/uevent; do
+  grep -qx "PARTNAME=misc" "$u" 2>/dev/null || continue
+  b=$(basename "$(dirname "$u")"); d=${b%p*}
+  [ "$(cat "/sys/class/block/$d/device/type" 2>/dev/null)" = "MMC" ] || continue
+  [ -z "$P" ] || { echo "more than one eMMC misc partition; refusing"; exit 1; }
+  P=/dev/$b
+done
+[ -b "$P" ] || { echo "eMMC misc partition not found"; exit 1; }
+CUR=$(dd if="$P" bs=32 count=1 2>/dev/null | tr -d '\000')
+[ -z "$CUR" ] || [ "$CUR" = "bootonce-bootloader" ] || { echo "misc command field not empty ('$CUR'); refusing"; exit 1; }
+[ "$1" = "--yes" ] || { echo "would write 'bootonce-bootloader' to $P bytes 0-31 and reboot; re-run with --yes"; exit 0; }
+{ printf 'bootonce-bootloader'; head -c 13 /dev/zero; } | dd of="$P" bs=32 count=1 conv=notrunc,fsync 2>/dev/null
+sync; echo "BCB set on $P; rebooting into fastboot"; reboot -f

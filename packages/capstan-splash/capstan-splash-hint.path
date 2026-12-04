@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch the Capstan splash hint (theme -> boot splash variant)
+Documentation=file:///usr/share/capstan/splash/README
+
+[Path]
+PathChanged=%h/.config/capstan/splash
+Unit=capstan-splash-hint.service
+
+[Install]
+WantedBy=default.target

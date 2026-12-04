@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MIT
+# Capstan sway session for the NW-WM1AM2 / WM1ZM2 (5" 720x1280 ST7703 panel, portrait like Sony's UI).
+# Started by capstan-sway.service (capstan-start-sway) with the wlroots pixman renderer: plain CPU copies,
+# no GL emulation (the i.MX8MP GPU has no Linux userspace on Sony's 5.4 kernel). Lean on purpose: no bar,
+# no borders or titlebars, no gaps; sway has no animations. Local additions go in ~/.config/sway/config.d/.
+
+# Panel: integer scale 2 (logical 360x640). GTK draws at 2x whatever the scale is, so a fractional scale
+# would only add a downscale of every frame.
+output * scale 2
+output * adaptive_sync off
+output * max_render_time off
+# The wallpaper is capstan-wallpaper's own swaybg (user unit); sway must not start a second one.
+swaybg_command -
+
+default_border none
+default_floating_border none
+titlebar_border_thickness 0
+titlebar_padding 1
+hide_edge_borders --i3 both
+gaps inner 0
+gaps outer 0
+focus_follows_mouse no
+focus_on_window_activation focus
+mouse_warping none
+workspace_layout default
+
+# Touchscreen: no pointer image ever (wvkbd, the OSD and apps still get touch), touch mapped to the panel.
+seat * hide_cursor 1
+input type:touch map_to_output DSI-1
+
+# Every application window is full screen (capstan-player-ui, capstan-settings, foot); layer-shell surfaces
+# (widgets, bar, shade, OSD, lock, keyboard, wallpaper) are not windows and keep their own layers.
+for_window [app_id=".*"] fullscreen enable
+# Backup for the two full-screen apps, which also ask sway for full screen themselves.
+for_window [app_id="^org\.capstan\.PlayerUI$"] fullscreen enable
+for_window [app_id="^org\.capstan\.Settings$"] fullscreen enable
+
+# Player keys (gpio-keys: 164 play/pause, 163 next, 165 previous) to capstan-player's MPRIS name.
+# --locked: they work with the screen off; the hold switch grabs the keys itself (capstan-input).
+# Volume keys are capstan-input's (evdev, through capstan-audio-route), not the compositor's.
+set $mpris dbus-send --session --type=method_call --dest=org.mpris.MediaPlayer2.capstan /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player
+bindsym --locked XF86AudioPlay exec $mpris.PlayPause
+bindsym --locked XF86AudioPause exec $mpris.PlayPause
+bindsym --locked XF86AudioNext exec $mpris.Next
+bindsym --locked XF86AudioPrev exec $mpris.Previous
+
+# Developer keys over a USB keyboard. No terminal at start: the home screen is capstan-widgets.
+# Drop ambient/inheritable capabilities on the terminal so sway's CAP_SYS_ADMIN never leaks into shells.
+set $mod Mod4
+bindsym $mod+Return exec sh -c 'command -v setpriv >/dev/null 2>&1 && exec setpriv --inh-caps=-all --ambient-caps=-all foot; exec foot'
+bindsym $mod+q kill
+bindsym $mod+Shift+e exit
+
+# Active Capstan theme (colours, cursor). `capstan-theme set` writes it and reloads sway; a missing file is
+# skipped, so this config runs before any theme is applied.
+include ~/.config/capstan/theme/current/sway.conf
+# Snippets shipped by Capstan packages (e.g. the UI's), then the user's own.
+include /usr/share/capstan/sway/config.d/*.conf
+include ~/.config/sway/config.d/*
+
+# Lean lock: whatever a theme or snippet says, no borders or gaps on this panel.
+default_border none
+gaps inner 0
+gaps outer 0
+
+# Session start once the Wayland socket serves: environment to the user manager, then the session units
+# (--no-block, see the script). `exec` runs once per sway start, not on `reload`.
+exec /usr/lib/capstan/capstan-session-start sway

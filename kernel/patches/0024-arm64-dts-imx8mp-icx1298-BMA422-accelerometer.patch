@@ -1,0 +1,35 @@
+From 83f1ed4e2467b647394459d92c9b6eda02d07a96 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:00:01 +0000
+Subject: [PATCH 24/60] arm64: dts: imx8mp-icx1298: BMA422 accelerometer
+
+i2c4@0x19 as on 5.4 (ICX1298-5 axis map, IRQs GPIO3_IO28/29).
+---
+ arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 1ff7b0b98..5825065a3 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -647,8 +647,19 @@ led@0 {
+ 		};
+ 	};
+ 
++	/* BMA422 accelerometer (Sony's bma4xy build, module bma4xy) */
++	accelerometer4: bma422@19 {
++		reg = <0x19>;
++		compatible = "bosch,bma4xy";
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_acc>;
++		bma4xy,irq1-gpios = <&gpio3 28 GPIO_ACTIVE_LOW>;
++		bma4xy,irq2-gpios = <&gpio3 29 GPIO_ACTIVE_LOW>;
++		bma4xy,axis_map = "-x", "+y", "-z";	/* ICX1298-5 (PVT2) */
++		status = "okay";
++	};
++
+ 	/*
+-	 * Not described: BMA422 accelerometer @0x19 (Bosch bma4xy).
+ 	 * BQ25898 charger @0x6b: Sony's node as on 5.4 (PVT2 boards use the
+ 	 * dmp1 values) with its extcon sources. Disabled in this DTB; the
+ 	 * imx8mp-icx1298-charger.dtb variant enables it. The driver resets

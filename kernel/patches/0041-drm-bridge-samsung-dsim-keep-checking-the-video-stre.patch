@@ -1,0 +1,154 @@
+From 61a35f137244c1e88b9c6c28dfe90c6a1d3883bd Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 23:58:31 +0000
+Subject: [PATCH 41/60] drm/bridge: samsung-dsim: keep checking the video
+ stream while the display is on
+
+On 6.18-14b the stream also stopped after it had passed the check after
+enable: some seconds after a power-key screen-on DSIM_STATUS was 0x8010010f
+(all lanes stop state, HS 0 %) with LCDIF still at 59.3 Hz. The panel showed
+nothing, and at the next screen-off the panel's display-off and sleep-in
+DCS each waited for the header FIFO ("waiting for header FIFO timed out"),
+so sway's DPMS commit took ~3 s; capstan-input timed out, fell back to
+bl_power, and the next power tap raced the commit (black screen).
+
+After a passed check, keep checking every video_check_period_ms (1000,
+0644; 0 = only after enable) with 64 samples (~5 ms), confirmed by the full
+400-sample check before a restart. Restarts wait until no DSI transfer is
+queued. After 5 failed restarts keep watching instead of giving up. New
+counter video_stalls_late (0444).
+
+bundle-618-15: 10 power-tap cycles (4 s on), every stall restarted in
+~60 ms, no header FIFO timeouts, screen on 0.68-0.82 s, off 0.21-0.24 s.
+---
+ drivers/gpu/drm/bridge/samsung-dsim.c | 91 ++++++++++++++++++++++-----
+ 1 file changed, 74 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index ec73361fd..8e9a3db05 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -1664,13 +1664,19 @@ module_param(video_restarts_ok, uint, 0444);
+ MODULE_PARM_DESC(video_restarts_ok, "Stalled enables that a standby toggle recovered (Capstan)");
+ static unsigned int video_checks;
+ module_param(video_checks, uint, 0444);
++static unsigned int video_check_period_ms = 1000;
++module_param(video_check_period_ms, uint, 0644);
++MODULE_PARM_DESC(video_check_period_ms, "Keep checking the stream this often while the display is on, 0 = only after enable (Capstan)");
++static unsigned int video_stalls_late;
++module_param(video_stalls_late, uint, 0444);
++MODULE_PARM_DESC(video_stalls_late, "Stalls found after the stream had run (by the periodic check) (Capstan)");
+ 
+ #define SAMSUNG_DSIM_VCHECK_TRIES	5
+ 
+-/* percentage of status samples with the HS clock lane ready, over ~2 frames */
+-static unsigned int samsung_dsim_hs_percent(struct samsung_dsim *dsi)
++/* percentage of status samples with the HS clock lane ready, n samples 80 us apart (400: ~2 frames) */
++static unsigned int samsung_dsim_hs_percent(struct samsung_dsim *dsi, unsigned int n)
+ {
+-	unsigned int i, hs = 0, n = 400;
++	unsigned int i, hs = 0;
+ 
+ 	for (i = 0; i < n; i++) {
+ 		if (samsung_dsim_read(dsi, DSIM_STATUS_REG) & DSIM_TX_READY_HS_CLK)
+@@ -1680,35 +1686,86 @@ static unsigned int samsung_dsim_hs_percent(struct samsung_dsim *dsi)
+ 	return hs * 100 / n;
+ }
+ 
++static bool samsung_dsim_transfer_idle(struct samsung_dsim *dsi)
++{
++	unsigned long flags;
++	bool idle;
++
++	spin_lock_irqsave(&dsi->transfer_lock, flags);
++	idle = list_empty(&dsi->transfer_list);
++	spin_unlock_irqrestore(&dsi->transfer_lock, flags);
++	return idle;
++}
++
++static void samsung_dsim_video_check_next(struct samsung_dsim *dsi)
++{
++	if (video_check_period_ms)
++		schedule_delayed_work(&dsi->video_check, msecs_to_jiffies(video_check_period_ms));
++}
++
++/*
++ * First run (video_check_delay_ms after enable, then 60 ms after each restart): the full 400-sample check.
++ * Later runs (every video_check_period_ms while the display is on): 64 samples (~5 ms); only a low result is
++ * confirmed with the full check. The stream can also stop after it had run (seen on 6.18-14b: HS 0 % some
++ * seconds after a power-key screen-on that had passed the first check; the panel's display-off/sleep-in DCS
++ * at the next screen-off then waits for the header FIFO twice and the compositor's DPMS commit stalls).
++ * A restart is only done while no DSI transfer is queued, so it never cuts into the panel's commands.
++ */
+ static void samsung_dsim_video_check_work(struct work_struct *work)
+ {
+ 	struct samsung_dsim *dsi = container_of(to_delayed_work(work), struct samsung_dsim, video_check);
++	bool periodic = dsi->video_check_try == UINT_MAX;
+ 	unsigned int pct;
+ 	u32 reg;
+ 
+ 	if (!(dsi->state & DSIM_STATE_VIDOUT_AVAILABLE) || !pm_runtime_active(dsi->dev))
+ 		return;
+-
+-	pct = samsung_dsim_hs_percent(dsi);
+-	if (dsi->video_check_try == 0)
+-		video_checks++;
+-	if (pct >= 50) {
+-		if (dsi->video_check_try) {
+-			video_restarts_ok++;
+-			dev_info(dsi->dev, "video running after %u restart(s) (HS %u%%)\n", dsi->video_check_try, pct);
+-		} else {
+-			dev_dbg(dsi->dev, "video running (HS %u%%)\n", pct);
+-		}
++	if (!samsung_dsim_transfer_idle(dsi)) {
++		schedule_delayed_work(&dsi->video_check, msecs_to_jiffies(60));
+ 		return;
+ 	}
+-	if (dsi->video_check_try == 0)
+-		video_stalls++;
++
++	if (periodic) {
++		if (samsung_dsim_hs_percent(dsi, 64) >= 50) {
++			samsung_dsim_video_check_next(dsi);
++			return;
++		}
++		pct = samsung_dsim_hs_percent(dsi, 400);
++		if (pct >= 50) {
++			samsung_dsim_video_check_next(dsi);
++			return;
++		}
++		video_stalls_late++;
++		dsi->video_check_try = 0;
++		dev_info(dsi->dev, "video stopped while on (HS %u%%, status %08x)\n",
++			 pct, samsung_dsim_read(dsi, DSIM_STATUS_REG));
++	} else {
++		pct = samsung_dsim_hs_percent(dsi, 400);
++		if (dsi->video_check_try == 0)
++			video_checks++;
++		if (pct >= 50) {
++			if (dsi->video_check_try) {
++				video_restarts_ok++;
++				dev_info(dsi->dev, "video running after %u restart(s) (HS %u%%)\n",
++					 dsi->video_check_try, pct);
++			} else {
++				dev_dbg(dsi->dev, "video running (HS %u%%)\n", pct);
++			}
++			dsi->video_check_try = UINT_MAX;
++			samsung_dsim_video_check_next(dsi);
++			return;
++		}
++		if (dsi->video_check_try == 0)
++			video_stalls++;
++	}
+ 	if (dsi->video_check_try >= SAMSUNG_DSIM_VCHECK_TRIES) {
+ 		dev_warn(dsi->dev, "video did not start (HS %u%%) after %u restarts\n", pct, dsi->video_check_try);
++		dsi->video_check_try = UINT_MAX;	/* keep watching; try again later */
++		samsung_dsim_video_check_next(dsi);
+ 		return;
+ 	}
+ 	dsi->video_check_try++;
+-	dev_info(dsi->dev, "video not started after enable (HS %u%%, status %08x), restarting (try %u)\n",
++	dev_info(dsi->dev, "video not running (HS %u%%, status %08x), restarting (try %u)\n",
+ 		 pct, samsung_dsim_read(dsi, DSIM_STATUS_REG), dsi->video_check_try);
+ 	reg = samsung_dsim_read(dsi, DSIM_MDRESOL_REG);
+ 	samsung_dsim_write(dsi, DSIM_MDRESOL_REG, reg & ~DSIM_MAIN_STAND_BY);

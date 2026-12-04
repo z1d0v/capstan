@@ -1,0 +1,18 @@
+[Unit]
+Description=Capstan library sync: index new music on the player, add artist and album notes when online
+Documentation=file:///usr/share/doc/capstan-library-sync/README.md
+After=capstan-player.service capstan-player-ui.service
+Wants=capstan-player.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/capstan-library-sync watch
+Restart=on-failure
+RestartSec=30
+# Event-driven: blocks on inotify, rtnetlink and the mount table; no timer runs while nothing is pending.
+Nice=10
+IOSchedulingClass=idle
+MemoryHigh=64M
+
+[Install]
+WantedBy=capstan-session.target

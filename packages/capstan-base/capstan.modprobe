@@ -1,0 +1,12 @@
+# Android/EVK-only modules: never auto-load on Linux
+blacklist imx_rpmsg_pingpong
+blacklist snd-soc-rpmsg-wm8960
+blacklist snd-soc-rpmsg-cs42xx8
+blacklist snd-soc-rpmsg-ak4497
+# stock Sony Wi-Fi driver (qcacld, extra/stock/wlan.ko): never auto-loaded; `capstan-sys wifi on` loads it with the board
+# options (capstan-radio, /etc/capstan/radio.conf)
+blacklist wlan
+
+# Display: load the ST7703 panel and LCDIFv3 CRTC before imx-drm / sec-dsim bind.
+softdep imxdrm pre: panel-sitronix-st7703 imx-lcdifv3-crtc
+softdep sec_mipi_dsim_imx pre: panel-sitronix-st7703 imx-lcdifv3-crtc

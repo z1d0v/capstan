@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Copy the Sony files Capstan needs out of YOUR OWN player's firmware and verify each one by sha256.
+
+    capstan-firmware-extract SOURCE OUTDIR [--manifest FILE] [--partition NAME] [--accept-different] [--allow-missing]
+
+SOURCE can be:
+  * a directory: a mounted vendor partition, or a device dump such as
+    `adb pull /vendor/firmware` plus `adb pull /vendor/usr/share/audio_dac`;
+  * a .tar, .tar.gz/.tgz, .tar.xz or .zip of such a dump;
+  * a vendor partition image (ext4 via debugfs, EROFS via fsck.erofs), raw or Android sparse;
+  * a super image (raw or sparse) or the super block device itself, read only; the vendor partition is taken
+    from it (`--partition`, default: vendor_a, then vendor), and the system partition too (system_a, then
+    system; only its lib64 folder) for the optional files that live there.
+Sony's encrypted update packages can't be read; dump the files from the device instead.
+
+Files are matched by content (sha256 against tools/vendor/vendor-files.sha256), so names and folders in the
+source don't matter, and written to OUTDIR laid out like the target root
+(usr/lib/firmware/..., var/lib/capstan/dac/..., var/lib/capstan/vendor/...).
+Entries in the manifest's "#@optional" sections (until "#@required") are for optional features, such as DSEE
+Ultimate: they are extracted when found, and their absence doesn't change the exit status.
+Nothing is ever written to SOURCE. OUTDIR must not be inside the Capstan repository: these files are Sony's,
+are not redistributable, and must never be committed, packaged or published.
+
+Exit status: 0 every required file found, 1 some missing or different, 2 usage or read error.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+DEFAULT_MANIFEST = HERE / "vendor-files.sha256"
+if not DEFAULT_MANIFEST.exists():  # installed layout
+    DEFAULT_MANIFEST = Path("/usr/share/capstan/vendor-files.sha256")
+
+SPARSE_MAGIC = 0xED26FF3A
+LP_GEOMETRY_MAGIC = 0x616C4467
+LP_HEADER_MAGIC = 0x414C5030
+LP_RESERVED = 4096
+EXT4_MAGIC = 0xEF53
+EROFS_MAGIC = 0xE0F5E1E2
+CHUNK = 1 << 20
+
+
+class ExtractError(Exception):
+    pass
+
+
+def load_manifest(path: Path, optional: set[str] | None = None) -> dict[str, list[str]]:
+    """sha256 -> install paths (one hash can belong to several files, e.g. identical board files).
+    The install paths of optional entries are added to `optional` when given."""
+    by_sum: dict[str, list[str]] = {}
+    opt = False
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line in ("#@optional", "#@required"):
+            opt = line == "#@optional"
+            continue
+        if not line or line.startswith("#"):
+            continue
+        digest, rel = line.split(None, 1)
+        rel = rel.strip()
+        if rel.startswith("/") or ".." in Path(rel).parts:
+            raise ExtractError(f"bad path in manifest: {rel}")
+        by_sum.setdefault(digest.lower(), []).append(rel)
+        if opt and optional is not None:
+            optional.add(rel)
+    return by_sum
+
+
+def sha256_stream(f) -> str:
+    h = hashlib.sha256()
+    for block in iter(lambda: f.read(CHUNK), b""):
+        h.update(block)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- candidates: (display name, opener)
+
+def walk_dir(root: Path):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            try:
+                if not stat.S_ISREG(p.lstat().st_mode):
+                    continue
+            except OSError:
+                continue
+            yield str(p.relative_to(root)), (lambda p=p: open(p, "rb"))
+
+
+def walk_tar(path: Path):
+    with tarfile.open(path) as tf:
+        for m in tf:
+            if m.isfile():
+                data = tf.extractfile(m).read()
+                yield m.name, (lambda d=data: io.BytesIO(d))
+
+
+def walk_zip(path: Path):
+    with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            if not info.is_dir():
+                yield info.filename, (lambda i=info: zf.open(i))
+
+
+# ---------------------------------------------------------------- image formats
+
+def read_head(path: Path, n: int = 8192) -> bytes:
+    with open(path, "rb") as f:
+        return f.read(n)
+
+
+def is_sparse(head: bytes) -> bool:
+    return len(head) >= 28 and struct.unpack_from("<I", head)[0] == SPARSE_MAGIC
+
+
+def unsparse(src: Path, dst: Path) -> None:
+    """Android sparse image -> raw image."""
+    with open(src, "rb") as f, open(dst, "wb") as out:
+        magic, major, _minor, fhdr, chdr, blk, total_blks, total_chunks, _crc = struct.unpack("<IHHHHIIII", f.read(28))
+        if magic != SPARSE_MAGIC or major != 1:
+            raise ExtractError(f"{src}: not a version 1 sparse image")
+        f.seek(fhdr)
+        for _ in range(total_chunks):
+            ctype, _r, blocks, total = struct.unpack("<HHII", f.read(12))
+            f.seek(chdr - 12, os.SEEK_CUR)
+            body = total - chdr
+            if ctype == 0xCAC1:  # raw
+                remaining = body
+                while remaining:
+                    b = f.read(min(CHUNK, remaining))
+                    if not b:
+                        raise ExtractError(f"{src}: truncated raw chunk")
+                    out.write(b)
+                    remaining -= len(b)
+            elif ctype == 0xCAC2:  # fill
+                pattern = f.read(4)
+                block = pattern * (blk // 4)
+                for _ in range(blocks):
+                    out.write(block)
+            elif ctype == 0xCAC3:  # don't care
+                out.seek(blocks * blk, os.SEEK_CUR)
+            elif ctype == 0xCAC4:  # crc32
+                f.seek(body, os.SEEK_CUR)
+            else:
+                raise ExtractError(f"{src}: unknown sparse chunk type {ctype:#x}")
+        out.truncate(total_blks * blk)
+
+
+def is_super(head: bytes) -> bool:
+    return len(head) >= LP_RESERVED + 4 and struct.unpack_from("<I", head, LP_RESERVED)[0] == LP_GEOMETRY_MAGIC
+
+
+def super_partitions(path: Path) -> dict[str, list[tuple[int, int, int]]]:
+    """name -> [(target_type, start_byte, length_bytes)] from slot 0 of the primary metadata."""
+    with open(path, "rb") as f:
+        f.seek(LP_RESERVED)
+        geo = f.read(52)
+        magic, _size = struct.unpack_from("<II", geo)
+        if magic != LP_GEOMETRY_MAGIC:
+            raise ExtractError(f"{path}: no super geometry")
+        max_size, _slots, _lbs = struct.unpack_from("<III", geo, 40)
+        f.seek(LP_RESERVED * 3)  # reserved + primary geometry + backup geometry
+        hdr = f.read(256)
+        magic, _maj, _min, hsize = struct.unpack_from("<IHHI", hdr)
+        if magic != LP_HEADER_MAGIC:
+            raise ExtractError(f"{path}: no super metadata header")
+        tables_size = struct.unpack_from("<I", hdr, 44)[0]
+        if hsize + tables_size > max_size:
+            raise ExtractError(f"{path}: corrupt super metadata")
+        f.seek(LP_RESERVED * 3 + hsize)
+        tables = f.read(tables_size)
+    (po, pn, ps), (eo, en, es) = (struct.unpack_from("<III", hdr, 80 + 12 * i) for i in range(2))
+    extents = [struct.unpack_from("<QIQI", tables, eo + i * es) for i in range(en)]
+    parts: dict[str, list[tuple[int, int, int]]] = {}
+    for i in range(pn):
+        e = tables[po + i * ps: po + (i + 1) * ps]
+        name = e[:36].rstrip(b"\0").decode("ascii", "replace")
+        _attr, first, num, _grp = struct.unpack_from("<IIII", e, 36)
+        parts[name] = [(t, data * 512, nsec * 512) for nsec, t, data, _src in extents[first:first + num]]
+    return parts
+
+
+def extract_super_partition(path: Path, wanted: str | None, dst: Path, names: list[str] | None = None,
+                            required: bool = True) -> str | None:
+    parts = super_partitions(path)
+    names = [wanted] if wanted else (names or ["vendor_a", "vendor"])
+    name = next((n for n in names if parts.get(n)), None)
+    if not name and not required:
+        return None
+    if not name:
+        have = ", ".join(sorted(n for n, e in parts.items() if e)) or "none"
+        raise ExtractError(f"{path}: no {' or '.join(names)} partition in super (has: {have})")
+    with open(path, "rb") as f, open(dst, "wb") as out:
+        for ttype, start, length in parts[name]:
+            if ttype == 1:  # zero
+                out.seek(length, os.SEEK_CUR)
+                continue
+            if ttype != 0:
+                raise ExtractError(f"{path}: {name} uses an unsupported extent type {ttype}")
+            f.seek(start)
+            remaining = length
+            while remaining:
+                b = f.read(min(CHUNK, remaining))
+                if not b:
+                    raise ExtractError(f"{path}: super image is truncated")
+                out.write(b)
+                remaining -= len(b)
+        out.truncate(out.tell())
+    return name
+
+
+def fs_type(head: bytes) -> str | None:
+    if len(head) >= 1082 and struct.unpack_from("<H", head, 1080)[0] == EXT4_MAGIC:
+        return "ext4"
+    if len(head) >= 1028 and struct.unpack_from("<I", head, 1024)[0] == EROFS_MAGIC:
+        return "erofs"
+    return None
+
+
+def dump_fs(image: Path, kind: str, dst: Path, folders: list[str] | None = None) -> None:
+    """Copy the filesystem's files to dst (ext4: only `folders` when given, those that exist)."""
+    dst.mkdir(parents=True, exist_ok=True)
+    if kind == "ext4":
+        tool = shutil.which("debugfs") or shutil.which("debugfs", path="/usr/sbin:/sbin")
+        if not tool:
+            raise ExtractError("reading an ext4 image needs debugfs (e2fsprogs)")
+        if folders:
+            for i, folder in enumerate(folders):
+                sub = dst / str(i)
+                sub.mkdir()
+                r = subprocess.run([tool, "-R", f"rdump {folder} {sub}", str(image)], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True)
+                if r.returncode != 0:
+                    raise ExtractError(f"{Path(tool).name} failed on {image}:\n{r.stdout}")
+            return
+        cmd = [tool, "-R", f"rdump / {dst}", str(image)]
+    else:
+        tool = shutil.which("fsck.erofs")
+        if not tool:
+            raise ExtractError("reading an EROFS image needs fsck.erofs (erofs-utils)")
+        cmd = [tool, f"--extract={dst}", str(image)]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode != 0:
+        raise ExtractError(f"{Path(tool).name} failed on {image}:\n{r.stdout}")
+
+
+def candidates(source: Path, partition: str | None, tmp: Path, log):
+    if source.is_dir():
+        yield from walk_dir(source)
+        return
+    if not (source.is_file() or source.is_block_device()):
+        raise ExtractError(f"{source}: no such file or directory")
+    img = source
+    head = read_head(img)
+    # Images first: a filesystem image starts with zeros, which tarfile happily reads as an empty archive.
+    if source.is_file() and not (is_sparse(head) or is_super(head) or fs_type(head)):
+        if zipfile.is_zipfile(source):
+            yield from walk_zip(source)
+            return
+        if tarfile.is_tarfile(source):
+            yield from walk_tar(source)
+            return
+    if is_sparse(head):
+        log(f"unsparsing {source.name}")
+        raw = tmp / "unsparsed.img"
+        unsparse(img, raw)
+        img, head = raw, read_head(raw)
+    if is_super(head):
+        if not partition:  # optional files (DSEE Ultimate's library) live on the system partition
+            yield from system_candidates(img, tmp, log)
+        part = tmp / "partition.img"
+        name = extract_super_partition(img, partition, part)
+        log(f"using {name} from the super image")
+        img, head = part, read_head(part)
+        if is_sparse(head):
+            raise ExtractError("sparse image inside super: not supported")
+    kind = fs_type(head)
+    if not kind:
+        raise ExtractError(f"{source}: not a directory, archive, super, ext4 or EROFS image "
+                           "(Sony's encrypted update packages can't be read; dump the files from the device)")
+    log(f"reading {kind} filesystem")
+    tree = tmp / "tree"
+    dump_fs(img, kind, tree)
+    yield from walk_dir(tree)
+
+
+SYSTEM_FOLDERS = ["/system/lib64", "/lib64"]  # system-as-root, or a plain system partition
+
+
+def system_candidates(img: Path, tmp: Path, log):
+    """The system partition's lib64 files, if the super image has a readable one; nothing otherwise."""
+    part = tmp / "system.img"
+    name = extract_super_partition(img, None, part, names=["system_a", "system"], required=False)
+    if not name:
+        return
+    kind = fs_type(read_head(part))
+    if not kind:
+        log(f"skipping {name}: not an ext4 or EROFS filesystem")
+        part.unlink()
+        return
+    log(f"reading lib64 from {name} ({kind})")
+    tree = tmp / "system-tree"
+    dump_fs(part, kind, tree, SYSTEM_FOLDERS)
+    part.unlink()
+    for rel, opener in walk_dir(tree):
+        yield f"{name}:{rel}", opener
+
+
+# ---------------------------------------------------------------- main
+
+def inside(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def extract(source: Path, outdir: Path, manifest: Path, partition: str | None = None,
+            accept_different: bool = False, log=print) -> dict:
+    optional: set[str] = set()
+    by_sum = load_manifest(manifest, optional)
+    wanted = {p: s for s, paths in by_sum.items() for p in paths}
+    by_name: dict[str, list[str]] = {}
+    for p in wanted:
+        by_name.setdefault(Path(p).name, []).append(p)
+
+    out = outdir.resolve()
+    if (REPO / ".git").exists() and inside(out, REPO.resolve()):
+        raise ExtractError(f"{outdir} is inside the Capstan repository; pick a private folder outside it")
+    src = source.resolve()
+    if src.is_dir() and (inside(out, src) or inside(src, out)):
+        raise ExtractError("OUTDIR and SOURCE must not contain each other")
+
+    found: dict[str, str] = {}      # install path -> source name
+    different: dict[str, tuple[str, str]] = {}  # install path -> (source name, sha256)
+    with tempfile.TemporaryDirectory(prefix="capstan-fw-") as t:
+        tmp = Path(t)
+        for name, opener in candidates(source, partition, tmp, log):
+            with opener() as f:
+                digest = sha256_stream(f)
+            targets = by_sum.get(digest)
+            if targets:
+                for rel in targets:
+                    if rel not in found:
+                        with opener() as f:
+                            write_file(out, rel, f)
+                        found[rel] = name
+            else:
+                for rel in by_name.get(Path(name).name, []):
+                    if rel not in found and rel not in different:
+                        different[rel] = (name, digest)
+                        if accept_different:
+                            with opener() as f:
+                                write_file(out, rel, f)
+    different = {k: v for k, v in different.items() if k not in found}
+    missing = sorted(p for p in wanted if p not in found and p not in different)
+    return {"found": found, "different": different, "missing": missing, "total": len(wanted), "optional": optional}
+
+
+def write_file(out: Path, rel: str, f) -> None:
+    if not out.exists():
+        out.mkdir(parents=True, mode=0o700)
+    dst = out / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".part")
+    with open(tmp, "wb") as o:
+        shutil.copyfileobj(f, o, CHUNK)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, dst)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="capstan-firmware-extract",
+        description="Copy and verify the Sony files Capstan needs from your own player's firmware.",
+        epilog="The files are Sony's: keep OUTDIR private and never publish it or images built with it.")
+    ap.add_argument("source", type=Path,
+                    help="device dump directory or archive, vendor/super image, or super block device")
+    ap.add_argument("outdir", type=Path, help="private output folder, laid out like the target root")
+    ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST, help="sha256 list (default: %(default)s)")
+    ap.add_argument("--partition", help="logical partition to read from a super image (default: vendor_a, then vendor)")
+    ap.add_argument("--accept-different", action="store_true",
+                    help="also copy files whose name matches but whose sha256 differs (other firmware releases)")
+    ap.add_argument("--allow-missing", action="store_true", help="exit 0 even if files are missing or different")
+    ap.add_argument("-q", "--quiet", action="store_true")
+    a = ap.parse_args(argv)
+    log = (lambda *_: None) if a.quiet else (lambda m: print(m, file=sys.stderr))
+    try:
+        r = extract(a.source, a.outdir, a.manifest, a.partition, a.accept_different, log)
+    except (ExtractError, OSError, tarfile.TarError, zipfile.BadZipFile, struct.error) as e:
+        print(f"capstan-firmware-extract: {e}", file=sys.stderr)
+        return 2
+    opt = r["optional"]
+    for rel in sorted(r["different"]):
+        name, digest = r["different"][rel]
+        verb = "copied, UNVERIFIED" if a.accept_different else "not copied"
+        print(f"differs  {rel}  ({name}, sha256 {digest[:16]}…; {verb}){'  [optional]' if rel in opt else ''}")
+    for rel in r["missing"]:
+        print(f"missing  {rel}{'  [optional]' if rel in opt else ''}")
+    print(f"verified {len(r['found'])}/{r['total']}, differ {len(r['different'])}, missing {len(r['missing'])}"
+          f" -> {a.outdir}")
+    if r["found"]:
+        print("Keep this folder private: the files are Sony's and must never be published.")
+    ok = not any(p not in opt for p in (*r["missing"], *r["different"]))
+    return 0 if ok or a.allow_missing else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

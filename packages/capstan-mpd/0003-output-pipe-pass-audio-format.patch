@@ -1,0 +1,36 @@
+Capstan: the pipe output passes the audio format to its command
+
+The command runs with CAPSTAN_PIPE_RATE, CAPSTAN_PIPE_FORMAT (MPD sample format: 16, 24, 32, f, ...)
+and CAPSTAN_PIPE_CHANNELS set, so capstan-dsp opens its ALSA device at the stream rate. MPD reopens
+the output (and so restarts the command) whenever the format changes.
+SPDX-License-Identifier: GPL-2.0-or-later
+
+--- a/src/output/plugins/PipeOutputPlugin.cxx
++++ b/src/output/plugins/PipeOutputPlugin.cxx
+@@ -4,6 +4,9 @@
+ #include "PipeOutputPlugin.hxx"
+ #include "../OutputAPI.hxx"
+ #include "lib/fmt/SystemError.hxx"
++#include "pcm/AudioFormat.hxx"
++
++#include <fmt/format.h>
+ 
+ #include <string>
+ #include <stdexcept>
+@@ -41,9 +44,14 @@
+ }
+ 
+ inline void
+-PipeOutput::Open([[maybe_unused]] AudioFormat &audio_format)
++PipeOutput::Open(AudioFormat &audio_format)
+ {
+-	fh = popen(cmd.c_str(), "w");
++	/* Capstan: tell the command what it gets (capstan-dsp reopens its ALSA device at this rate). */
++	const std::string full = fmt::format("CAPSTAN_PIPE_RATE={} CAPSTAN_PIPE_FORMAT={} CAPSTAN_PIPE_CHANNELS={} {}",
++					     audio_format.sample_rate,
++					     sample_format_to_string(audio_format.format),
++					     audio_format.channels, cmd);
++	fh = popen(full.c_str(), "w");
+ 	if (fh == nullptr)
+ 		throw FmtErrno("Error opening pipe {:?}", cmd);
+ }

@@ -1,0 +1,25 @@
+[Unit]
+Description=Capstan: Wi-Fi and Bluetooth auto turn-off after 10 minutes unused
+Documentation=file:///usr/share/doc/capstan-radio-autooff/README.md
+After=capstan-sys.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/capstan-radio-autooff watch
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=30
+Nice=10
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+MemoryHigh=24M
+StateDirectory=capstan-radio-autooff
+RuntimeDirectory=capstan-radio-autooff
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONOPTIMIZE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

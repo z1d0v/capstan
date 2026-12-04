@@ -1,0 +1,14 @@
+[Unit]
+Description=Capstan player (MPRIS + library index)
+After=mpd.service dbus.socket capstan-player-ui.service
+Wants=mpd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/capstan-player-service
+Restart=on-failure
+RestartSec=2
+# Event-driven: the process blocks on MPD idle and D-Bus. Never poll.
+
+[Install]
+WantedBy=default.target capstan-session.target

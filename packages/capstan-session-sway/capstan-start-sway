@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Start sway on the Walkman panel. Preferred path is capstan-sway.service at boot; this script can also be run
+# from a console login. The panel is composited by the wlroots pixman renderer by default (CPU, no GL emulation);
+# set WLR_RENDERER (e.g. gles2 on Linux 6.18+ with etnaviv) to override for benchmarking.
+if [ -z "${LANG:-}" ] && [ -r /etc/locale.conf ]; then
+  . /etc/locale.conf
+fi
+export LANG="${LANG:-en_US.UTF-8}"
+# capstan-display links the panel's imx-drm node as /run/capstan/panel-card. libseat only opens real /dev/dri
+# paths, so hand wlroots the resolved node, not the link.
+card=$(readlink -f "${CAPSTAN_PANEL_CARD:-/run/capstan/panel-card}" 2>/dev/null)
+[ -n "$card" ] && [ -e "$card" ] || { echo "capstan-start-sway: /run/capstan/panel-card is missing" >&2; exit 1; }
+export WLR_DRM_DEVICES="$card"
+export WLR_RENDERER="${WLR_RENDERER:-pixman}"
+if [ "$WLR_RENDERER" = "gles2" ]; then
+  export MESA_SHADER_CACHE_DISABLE="${MESA_SHADER_CACHE_DISABLE:-false}"
+  export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/mesa_shader_cache}"
+  mkdir -p "$MESA_SHADER_CACHE_DIR" 2>/dev/null || true
+fi
+export WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}"
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=sway
+export NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}"
+config=/usr/share/capstan/sway/config
+[ -r "$config" ] || config=/etc/sway/config
+# capstan-sway.service grants AmbientCapabilities=CAP_SYS_ADMIN because a re-opened DRM primary fd is only
+# authenticated with CAP_SYS_ADMIN. That is not a 5.4 quirk: drm_file_alloc() still does
+# file->authenticated = capable(CAP_SYS_ADMIN) in 6.18. With libseat/seatd the fd comes from seatd (root) and is
+# already authenticated, so on Linux 6+ this script drops sys_admin before exec'ing sway (and any child it spawns).
+# Boot-tested on the NW-WM1AM2 (6.18, 28 Nov 2026): CapEff=0x0, splash handed over in 2.3 s with no gap, DPMS off/on
+# (one documented retry on on) and input opened.
+# Set CAPSTAN_KEEP_SYS_ADMIN=1 to keep it. The unit does not pass the variable through, so for the service use a
+# drop-in (systemctl edit capstan-sway: [Service] Environment=CAPSTAN_KEEP_SYS_ADMIN=1); for a console run, export it.
+# GLES2 (etnaviv): set WLR_RENDERER=gles2 in a unit drop-in and keep ExecStart=/usr/bin/capstan-start-sway (see
+# 50-capstan-gles.conf.example). Do not replace ExecStart with a separate script that execs sway directly: the
+# old /usr/local/bin/capstan-start-sway-gles left CAP_SYS_ADMIN in place.
+krel=${CAPSTAN_KERNEL_RELEASE:-$(uname -r)}
+case "$krel" in
+  [6-9].*|[1-9][0-9].*)
+    if [ "${CAPSTAN_KEEP_SYS_ADMIN:-0}" != 1 ] && command -v setpriv >/dev/null 2>&1; then
+      exec setpriv --inh-caps=-sys_admin --ambient-caps=-sys_admin sway -c "$config" "$@" > "$HOME/.sway.log" 2>&1
+    fi
+    ;;
+esac
+exec sway -c "$config" "$@" > "$HOME/.sway.log" 2>&1

@@ -1,0 +1,69 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# The NW-WM1AM2's own sound effects as capstan-dsp plugins: DC Phase Linearizer, 10-band EQ, Dynamic Normalizer,
+# and DSEE Ultimate, which runs the player's own library from the user's firmware (not shipped here; see README).
+# The coefficient tables were derived from the player's firmware for interoperability (see NOTICE).
+# vinyl-am2 (capstan-dsp's color slot): the Vinyl Processor's settings read at run time from the user's own
+# firmware copy (/var/lib/capstan/vendor/vinyl/vinylcoeff.csv, sha256-checked, never shipped). Needs capstan-dsp 0.1.0-7.
+pkgname=capstan-effects-am2
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Capstan: the NW-WM1AM2's DC Phase Linearizer, 10-band EQ, Dynamic Normalizer, Vinyl and DSEE Ultimate as capstan-dsp plugins"
+arch=('aarch64')
+url="https://github.com/z1d0v/capstan"
+license=('MIT')
+depends=('glibc' 'capstan-dsp>=0.1.0-7')
+makedepends=('gcc')
+replaces=('capstan-effects-sony')
+conflicts=('capstan-effects-sony')
+source=('plugin_dcpl.c' 'plugin_eq_am2.c' 'plugin_normalizer.c'
+        'dcpl.c' 'dcpl.h' 'dcpl_tables.h' 'sony_eq.c' 'sony_eq.h' 'sony_eq_tables.h' 'dynnorm.c' 'dynnorm.h'
+        'capstan-dsp-plugin.h' 'LICENSE'
+        'plugin_dsee.c' 'dsee.sha256'
+        'plugin_vinyl.c' 'vinyl.c' 'vinyl.h')
+sha256sums=('a6b6f34ed3560f18f98034f58ff945fbbe6a45195fb9cc2f87d89af4dc3ee61c'
+            'd72ad203f9066e3416d9f99d89bb508224472318600f38189d78819656059fd5'
+            '6b8f9451428bfc71c64adc12b7045c1129a7ae42e98bf7f4ecc54d36c6b4c98b'
+            '9e6357e353be7b4fe8fe70f6181d6a2576498ab3377525fc011bd72da293741b'
+            'fc589fcb9a35cc4f497a1ab4421c52229140fe239c7a678e5d0f63bb393325f9'
+            '4bb1be2bca150280a0718282833785d883388fd818bcc0f4958d4c8e4a65b45d'
+            '241c09af49edb50ff965b7c245902a4130cc89a769c8aa5681fd515c68cc42d5'
+            '3d3058533f9a5063fa23f37ee5fe7385fd852feb683aae7112534d12c4303385'
+            'd9cdf4c130290182555131c69901444d52dd10115874cb1dc000daaea23d5f66'
+            'bf45f1196b42c9515222fa06c588c7a3beb04e11b55ac641b23579bf824852f3'
+            '0e22b043a9b1337597837893983c50205a6dba8c82dbe9838ddf81d1b6929e85'
+            'c84b624cb06b09003d16fa24a47d7d7d61c6e8619499c4b212f6f1e800f34e81'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968'
+            '5e0ffd049b28d10335eb689c060b97c1d78988638231740f3f304f5dd0d135f1'
+            '79dadecc957bbe643a5b62cd4853ab76bcf565355a20fdd0b63645d0d1fb82d8'
+            '8636647cbe8e86869972808fa059d4126effbeec290faef743eaaefff953c16e'
+            '096123775010b457389758ca1fe820aa62f4d5d7ff6866a7fabb65b8ff38f02c'
+            '2d6fa053e4b6381bf55b36a772fca8f5a5b171c10c364141b0ab3281c7dfe488')
+
+prepare() {
+  # the DSEE plugin's sources are a tree (dsee/, with the bionic/Arm math functions in dsee/libm/); makepkg only
+  # checks flat files, so the tree is checked against dsee.sha256 (itself checked by makepkg)
+  cp -a "$startdir/dsee" .
+  sha256sum --quiet -c dsee.sha256
+}
+
+build() {
+  # -ffp-contract=off keeps the arithmetic identical to the player's; never build these with -ffast-math
+  local cf=(-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffp-contract=off -fPIC -shared -I.)
+  gcc $CFLAGS "${cf[@]}" $LDFLAGS -o dcpl-am2.so plugin_dcpl.c dcpl.c -lm
+  gcc $CFLAGS "${cf[@]}" $LDFLAGS -o eq-am2.so plugin_eq_am2.c sony_eq.c -lm
+  gcc $CFLAGS "${cf[@]}" $LDFLAGS -o normalizer-am2.so plugin_normalizer.c dynnorm.c -lm
+  gcc $CFLAGS "${cf[@]}" $LDFLAGS -o vinyl-am2.so plugin_vinyl.c vinyl.c dsee/sha256.c -lm
+  # DSEE: its math functions need their own flags (dsee/libm/README.md), so build.sh sets them per file
+  CC=gcc sh dsee/build.sh build-dsee
+}
+
+package() {
+  install -Dm755 dcpl-am2.so eq-am2.so normalizer-am2.so vinyl-am2.so build-dsee/dsee-am2.so \
+    -t "$pkgdir/usr/lib/capstan-dsp/"
+  install -dm755 "$pkgdir/var/lib/capstan/vendor/dsee"  # the user's own files go here (capstan-firmware-extract)
+  install -dm755 "$pkgdir/var/lib/capstan/vendor/vinyl"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 dsee/libm/LICENSE.Apache-2.0 "$pkgdir/usr/share/licenses/$pkgname/LICENSE.Apache-2.0"
+  install -Dm644 dsee/libm/README.md "$pkgdir/usr/share/licenses/$pkgname/libm-origins.md"
+}

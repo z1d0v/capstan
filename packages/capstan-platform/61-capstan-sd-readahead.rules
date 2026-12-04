@@ -1,0 +1,11 @@
+# capstan-platform (SH-23 item 6): bigger read-ahead on the microSD (root fs and the music library, type SD; the
+# internal eMMC, type MMC, is left alone). Playback reads files front to back, so the kernel's read-ahead window
+# grows to this size: a 16/44.1 FLAC (~100 kB/s) is then read about once every 5 s instead of about once a second,
+# and the card and its host controller can sit idle in between. 512 measured on the device (29 Nov 2026, 6.18):
+# sequential 61 -> 79 MiB/s, 72 % fewer requests at a DSD128 rate; 1024 measured the same as 512 (the host caps
+# the request size), so the larger window would only cost page cache. Small reads (MPD's tag scan, the library-sync
+# directory walk, opening a file) start with a small window and are not inflated: the kernel's first window is a
+# few times the request, growing only on sequential reads. Default 128 kB. Override: a copy of this file with the
+# same name in /etc/udev/rules.d (e.g. 128 to go back), then
+# `udevadm trigger -s block -c change` or a reboot.
+SUBSYSTEM=="block", ACTION=="add|change", KERNEL=="mmcblk[0-9]", ATTRS{type}=="SD", ATTR{queue/read_ahead_kb}="512"

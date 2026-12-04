@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+name: packages
+on:
+  push:
+    branches: [main]
+    paths: ['packages/**', 'ui/**', 'ci/**', '.github/workflows/packages.yml']
+  pull_request:
+    paths: ['packages/**', 'ui/**', 'ci/**', '.github/workflows/packages.yml']
+  release:
+    types: [published]
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  aarch64:
+    # Native arm64 runner: the packages build in a clean Arch Linux ARM root without emulation.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libarchive-tools
+      - name: Build all packages in an Arch Linux ARM root
+        run: sudo ci/alarm-root.sh build/alarm /src/ci/build-packages.sh
+      - name: Archive package repository
+        # Arch epoch filenames contain ':' (e.g. 1:0.8.0), which upload-artifact@v4 rejects as raw paths.
+        run: tar -cf "${{ runner.temp }}/capstan-repo-aarch64.tar" -C build repo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capstan-repo-aarch64
+          path: ${{ runner.temp }}/capstan-repo-aarch64.tar

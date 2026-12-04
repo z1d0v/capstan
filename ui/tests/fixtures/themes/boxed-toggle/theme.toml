@@ -1,0 +1,59 @@
+# Test fixture: a boxed theme with toggle-style controls (square corners,
+# outlined tiles, list switches, monospace), the layout family Atlas liner
+# uses. Fixture only: never shipped, no fonts, images or icons of its own.
+[theme]
+id = "boxed-toggle"
+name = "Boxed toggle"
+description = "Test fixture for the boxed / toggle-style layout."
+author = "Capstan (test fixture)"
+version = "2"
+license = "CC0"
+inherits = "tokyo-night"
+
+[fonts]
+family = "DejaVu Sans Mono"
+body_weight = 400
+title_weight = 700
+content_weight = 400
+ui = "DejaVu Sans"
+ui_size = 12
+ui_weight = 400
+mono = "DejaVu Sans Mono"
+mono_size = 11
+mono_weight = 400
+display = "DejaVu Sans"
+display_size = 18
+display_weight = 700
+
+[type]
+caption = 16
+body = 20
+title = 24
+display = 64
+
+[layout]
+radius = 0
+radius_small = 0
+radius_large = 0
+gap = 8
+gap_tight = 4
+gap_loose = 16
+pad = 12
+pad_tight = 8
+border_size = 2
+button_style = "square"
+control_style = "toggle"
+text_size = "small"
+button_height = 48
+icon_size = 24
+icon_size_sm = 16
+icon_size_lg = 32
+progress_height = 3
+tile_cols = 3
+tile_rows = 3
+min_touch = 48
+min_touch_px = 48
+
+[capstan]
+radius_tile = 0
+border_tile = 3

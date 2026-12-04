@@ -1,0 +1,82 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# 0.7.0-3 (perf/boot-tier1): capstan-dsp-restore After=capstan-player-ui.service (the DSP state is re-applied after
+#          the first frame; MPD is paused until then).
+# capstan-audio 0.7.0-1: Capstan 0.7.0 release of 0.6.0-6.
+# Sony's CXD3778GF volume/tone tables are NOT in this package: they are extracted from the owner's own device into
+# /var/lib/capstan/dac (docs/VENDOR-FILES.md). capstan-dac-tables.service is skipped until they exist; it waits up to 15 s for the codec's /proc table nodes (6.18 binds the card later).
+# capstan-audio 0.6.0-6 (integ/features-20261129): 0.6.0-5 below plus hold/audio-balance (3.1 test build, on the
+# player): hardware L/R balance -56..+56 in 0.5 dB steps (CXD3778GF PHV_L/R); live changes mute-safe like gain.
+# capstan-audio 0.6.0-5 (integ/features-20261129): 0.6.0-3 plus hold/dsd-remaster-8fs's opt-in disabled remaster MPD
+# pipe output (capstan-remaster -> hw:imxaudiocxd3778,3) and unplug-pause routing (3.2 test build). -3.1/-4 are the
+# audio-balance test/hold numbers.
+# capstan-audio 0.6.0-3: main's 0.6.0-2 (libasound ctypes mixer) plus the device line's 0.6.0-2: the lowpower output
+# buffers 32 s (period 8 s) so the player can light-sleep while the M7 plays (capstan-sys 0.6.0-7 assumes it).
+# capstan-audio 0.6.0-1 (Capstan 0.6.0): the lowpower MPD output (Cortex-M7 path, LPA kernel only, enabled "no")
+# and audio.conf [lowpower] mode = off; capstan-audio-route routes it like the wired outputs.
+# capstan-audio 0.1.0-16: the jack screen wake goes out before the route apply, straight to capstan-sys's socket from a
+# thread (no CLI launch; the CLI is the fallback): DPMS On ~0.15 s after the uevent with capstan-sys 0.1.0-28 and
+# capstan-input 0.1.0-8 (was ~1.3 s with 0.1.0-15).
+# capstan-audio 0.1.0-15: plugging or pulling a wired headphone (3.5/4.4 mm) wakes the screen through
+# `capstan-sys display mode active`; the USB-C charger never does.
+# capstan-audio 0.1.0-14: capstan-audio-route is event-driven for Bluetooth (inotify on /run/capstan/bluetooth.json)
+# and its fallback poll is 30 s while the screen is off (2 s on); 0.1.0-11..13: SE native DSD table, stop_dsd_silence.
+# 0.7.0-2: capstan-audio.modules-load loads snd-soc-fsl-sai before imx-cxd3778gf, so on 6.18 the sound card
+#          probes at once instead of deferring until udev coldplug loads the SAI.
+# 0.7.0-4: CXD3778GF idle standby, [output] idle_standby_s = 15 (immediate on Bluetooth).
+# 0.7.0-5: instant DAC wake: MPD "idle player" events and the playback.d hook wake it at once (the 2/30 s poll is
+#          only a fallback); MPD playback that starts into the standby DAC is held (pause), the route applied, and
+#          resumed from its start position (seekid), so the first audio is not lost or popped. A wake back to the
+#          same route skips the DSD policy subprocess (~0.5 s), so the hold lasts about as long as the DAC power-up.
+pkgname=capstan-audio
+pkgver=0.7.0
+pkgrel=8
+pkgdesc="Capstan audio: jack-aware routing and volume daemon, CXD3778GF DAC table loader, MPD outputs and DSP restore (NW-WM1AM2 / WM1ZM2)"
+arch=('any')
+license=('MIT')
+depends=('python' 'alsa-utils' 'alsa-ucm-conf' 'capstan-base' 'capstan-sys' 'sudo')
+optdepends=('capstan-dsp: the DSP output (EQ, limiter)' 'capstan-effects-am2: the player'"'"'s own effects')
+backup=('etc/asound.conf' 'etc/default/capstan-dac-tables' 'etc/sudoers.d/10-capstan-audio-route' 'etc/capstan/audio.conf')
+source=('capstan-audio-route' 'capstan-audio-route.service' 'capstan-audio.tmpfiles' 'capstan-audio.modules-load'
+        'capstan-dac-tables' 'capstan-dac-tables.service' 'capstan-dac-tables.default' 'sudoers'
+        'asound.conf' 'ucm-imx-audio-cxd3778gf.conf' 'ucm-HiFi.conf' 'mpd-outputs.conf'
+        'capstan-dsp-restore.service' '81-capstan-audio-user.preset' 'audio.conf' 'aloop-618.conf' 'LICENSE')
+sha256sums=('30069282c901c57334fbea54ab2bad7765533024c0e59c8e9f5af59726fc5ae2'
+            '1c85ff601f33ff7f96a10c3598dbc1d95e3fc6e211beaf4ae899c33b16b2b609'
+            '084f38ea3052e73cb9ef907d589294eaef851ed75a6874536845f9879858cb95'
+            '64098cdc3b094db2b1a97291928e058029972d0a2d9eed9aa1902212f860103c'
+            '198b77df8ece736363b42ebaf86cc1fbc0fc417c922134bf1d7c73a7ecaad0c9'
+            'a625fadc0bf47605b0d085ca50ee262c17f530761913351c376f24084b3807eb'
+            '6423c1ff327b7d3894c19f078de9e119462a0656d647faa8917991a873a2afac'
+            '40f60aba00e1cc1e05f6b7bfedcd4d3b8388a487fd78984adeb26fa9b6ba82c9'
+            'a2bacd35ad0d51ced882f3e13f8ffd6eeea5118c62b0a86d3672852a32c55d1e'
+            'e9266f0e1c14a5c2a87083ec2cc898ab527f0475f2c3dc542d514064a13d5b98'
+            '8e365fb0569b3dc91dffb1f256510d00950952ea12d6f75172a42c18ec3c0501'
+            'b690be7e430255028b8b3c9b79807a8c0a5a3714ac40b0c622d2d112779f0278'
+            '0329408811590d8c2aef8448f7f7dd4bf7c46ef1a6678a2e964d50e47fb1615f'
+            '25c4b47337d1e0865f34b79cf32857b612e22366904f9c31a9e14fd48b4727f8'
+            '500aecfae7535ef949be4f15f5b69d86df4b93bf4c68e193e242f04613cc6e75'
+            'cfad1638aedf62f7fbe802e21bbff195668ed51b47369a9362f5667a21ba9cce'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+package() {
+  install -Dm755 capstan-audio-route "$pkgdir/usr/bin/capstan-audio-route"
+  install -Dm755 capstan-dac-tables "$pkgdir/usr/bin/capstan-dac-tables"
+  install -Dm644 capstan-audio-route.service capstan-dac-tables.service -t "$pkgdir/usr/lib/systemd/system/"
+  install -Dm644 capstan-audio.tmpfiles "$pkgdir/usr/lib/tmpfiles.d/capstan-audio.conf"
+  install -Dm644 capstan-audio.modules-load "$pkgdir/usr/lib/modules-load.d/capstan-audio.conf"
+  install -Dm644 capstan-dac-tables.default "$pkgdir/etc/default/capstan-dac-tables"
+  install -Dm644 audio.conf "$pkgdir/etc/capstan/audio.conf"
+  # PCMs: walkman_hires (bit-perfect hw:...,0), walkman_remaster (hw:...,3), default = dmix. No softvol.
+  install -Dm644 asound.conf "$pkgdir/etc/asound.conf"
+  install -Dm644 ucm-imx-audio-cxd3778gf.conf \
+    "$pkgdir/usr/share/alsa/ucm2/conf.d/imx-audio-cxd3778gf/imx-audio-cxd3778gf.conf"
+  install -Dm644 ucm-HiFi.conf "$pkgdir/usr/share/alsa/ucm2/conf.d/imx-audio-cxd3778gf/HiFi.conf"
+  install -Dm440 sudoers "$pkgdir/etc/sudoers.d/10-capstan-audio-route"
+  # MPD outputs (bitperfect + dsp) for the user's mpd.conf, and the DSP state restore at MPD start
+  install -Dm644 mpd-outputs.conf "$pkgdir/usr/share/capstan/mpd/outputs.conf"
+  install -Dm644 capstan-dsp-restore.service "$pkgdir/usr/lib/systemd/user/capstan-dsp-restore.service"
+  install -Dm644 81-capstan-audio-user.preset "$pkgdir/usr/lib/systemd/user-preset/81-capstan-audio.preset"
+  install -Dm644 aloop-618.conf "$pkgdir/usr/share/doc/capstan-audio/aloop-618.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Capstan system status, brightness and power helper
+After=systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/bin/capstan-sys daemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

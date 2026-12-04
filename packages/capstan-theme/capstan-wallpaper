@@ -1,0 +1,68 @@
+#!/bin/bash
+# Paint the active Capstan wallpaper with swaybg. Prefer a raster;
+# gdk-pixbuf (and so swaybg) does not load SVG without librsvg.
+#
+# Wait for the compositor's Wayland socket and IPC so we do not race
+# session start. The socket may be wayland-0 or wayland-1.
+set -euo pipefail
+
+BG="${HOME}/.config/capstan/theme/background"
+if [ ! -e "$BG" ]; then
+  echo "capstan-wallpaper: no background symlink at $BG" >&2
+  exit 0
+fi
+
+runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export XDG_RUNTIME_DIR="$runtime"
+
+pick_wayland_display() {
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    case "$WAYLAND_DISPLAY" in
+      /*) [ -S "$WAYLAND_DISPLAY" ] && return 0 ;;
+      *)  [ -S "$runtime/$WAYLAND_DISPLAY" ] && return 0 ;;
+    esac
+  fi
+  local s
+  for s in "$runtime"/wayland-[0-9]; do
+    if [ -S "$s" ]; then
+      WAYLAND_DISPLAY=$(basename "$s"); export WAYLAND_DISPLAY
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Wait for the Wayland socket (cheap, cannot hang), then for the compositor (sway or Hyprland) to answer
+# IPC through capstan-compositor, each probe bounded. A wedged compositor must not leave this script blocked
+# forever; exit 1 so systemd Restart=on-failure can try again.
+IPC_WAIT_S=15
+
+deadline=$((SECONDS + IPC_WAIT_S))
+until pick_wayland_display && capstan-compositor --timeout 2 wait --timeout 1 >/dev/null 2>&1; do
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "capstan-wallpaper: compositor not ready (XDG_RUNTIME_DIR=$runtime WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-unset})" >&2
+    exit 1
+  fi
+  sleep 0.2
+done
+
+target=$(readlink -f "$BG" 2>/dev/null || printf '%s' "$BG")
+case "$target" in
+  *.svg|*.SVG)
+    dir=$(dirname "$target")
+    base=$(basename "$target")
+    base=${base%.*}
+    for cand in \
+      "$dir/${base}.png" \
+      "$dir/01-panel-portrait-720x1280.png" \
+      "$dir/01-panel.png" \
+      "$dir/01-panel-landscape-1280x720.png"
+    do
+      if [ -f "$cand" ]; then
+        target=$cand
+        break
+      fi
+    done
+    ;;
+esac
+exec /usr/bin/swaybg -i "$target" -m fill

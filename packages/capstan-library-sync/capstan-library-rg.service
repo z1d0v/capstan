@@ -1,0 +1,17 @@
+[Unit]
+Description=Capstan ReplayGain sidecar scan (only while charging or plugged in)
+Documentation=file:///usr/share/doc/capstan-library-sync/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/capstan-rg-scan --check --catalog %h/.local/share/capstan-player/replaygain.json --queue %h/.local/state/capstan-library-sync/rg-queue.json
+# 75: on battery, disabled in library-sync.conf, deferred while low-power playback, unplugged, or stopped
+# (systemctl stop / TimeoutStartSec: capstan-rg-scan handles SIGTERM and exits 75). Not a failure.
+# SIGTERM too: a stop that lands before the handler is installed (interpreter start-up) is not a failure either;
+# for Type=oneshot systemd counts SIGTERM as a failure unless it is listed here.
+SuccessExitStatus=75 SIGTERM
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+MemoryHigh=96M
+TimeoutStartSec=30min

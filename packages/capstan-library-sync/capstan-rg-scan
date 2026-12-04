@@ -1,0 +1,772 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""capstan-rg-scan: on-device charging-only ReplayGain 2.0 sidecar scanner for Capstan.
+
+Scans album directories under the music library and writes `.capstan-replaygain` sidecars
+(`#capstan-rg 1` + 5-column TSV) that capstan-mpd reads natively when a track has no ReplayGain
+tags. Source audio files are NEVER modified.
+
+Loudness is measured with `capstan-rg-measure` (exact ITU-R BS.1770-4 / EBU R128 K-weighting,
+-18.0 LUFS reference, -70 LUFS absolute / -10 LU relative gating) for both track and album gain.
+With `--check`, runs only while charging or plugged in (exits 75 on battery; stops if unplugged,
+including mid-track). Does not run on battery even if the player is idle. While music plays on the
+low-power (Cortex-M7) output, a pass defers the same way notes and the indexer do.
+
+Never writes ReplayGain tags into the audio files. Sidecars live in the album directory; a catalog
+may also be written under the player's data dir. MPD applies them only when ReplayGain is enabled,
+and embedded tags still win. `replaygain_limit yes` is already the capstan-sys default (no CEW).
+Peaks are sample peaks, not ITU true peaks.
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import json
+import math
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+SIDECAR_NAME = ".capstan-replaygain"
+SIDECAR_HEADER = "#capstan-rg 1"
+RG2_REF_LUFS = -18.0
+ABS_GATE_LUFS = -70.0
+REL_GATE_OFFSET = -10.0
+EX_TEMPFAIL = 75
+
+# SIGTERM/SIGINT (systemctl stop, the unit's TimeoutStartSec, shutdown): finish like an unplug. The handler only
+# sets this; the pass stops between steps (no half-written sidecar), the decoder/meter are killed by the watcher,
+# finished albums still reach the catalog, and the exit is 75 (SuccessExitStatus), not "failed".
+STOP = threading.Event()
+WATCH_S = 0.5           # watcher period: stop checks and page-cache drops while a track is measured
+
+AUDIO_EXTS = frozenset((
+    ".flac", ".wav", ".mp3", ".ogg", ".oga", ".opus",
+    ".m4a", ".alac", ".aif", ".aiff", ".wv", ".ape",
+))
+
+
+def log(msg: str) -> None:
+    print(f"capstan-rg-scan: {msg}", file=sys.stderr, flush=True)
+
+
+def is_charging(sysroot: str = "") -> bool:
+    """True when plugged in or the battery is Charging/Full (same idea as capstan-library-sync power_state).
+
+    A full pack still on USB reports status Full, not Charging; the charger node's `online` flag
+    also counts. On battery (Discharging, no charger online) this is False.
+    """
+    psy = Path(sysroot + "/sys/class/power_supply")
+    if not psy.is_dir():
+        return False
+    try:
+        entries = sorted(psy.iterdir())
+    except OSError:
+        return False
+    for dev in entries:
+        try:
+            typ = (dev / "type").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            typ = ""
+        if typ == "battery":
+            try:
+                if (dev / "status").read_text(encoding="utf-8").strip().lower() in ("charging", "full"):
+                    return True
+            except OSError:
+                pass
+        else:
+            try:
+                if (dev / "online").read_text(encoding="utf-8").strip() in ("1", "on", "yes", "true"):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+CONF_PATHS = (
+    "/etc/capstan/library-sync.conf",
+    os.path.expanduser("~/.config/capstan-player/library-sync.conf"),
+)
+LP_OUTPUT = "lowpower"
+
+
+def load_kv(paths: list[str] | tuple[str, ...] | None = None) -> dict[str, str]:
+    """Read simple key=value conf files (later files override). Comments and unknown keys are ignored."""
+    out: dict[str, str] = {}
+    for path in (paths or CONF_PATHS):
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for raw in text.splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _truthy(v: str, default: bool) -> bool:
+    if not v:
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def load_rg_conf(paths: list[str] | tuple[str, ...] | None = None) -> dict:
+    kv = load_kv(paths)
+    try:
+        mins = float(kv["rg_max_minutes"]) if kv.get("rg_max_minutes") else 20.0
+    except ValueError:
+        mins = 20.0
+    try:
+        port = int(kv["mpd_port"]) if kv.get("mpd_port") else 6600
+    except ValueError:
+        port = 6600
+    return {
+        "enabled": _truthy(kv.get("enabled", "yes"), True),
+        "rg": _truthy(kv.get("rg", "yes"), True),
+        "rg_max_minutes": mins,
+        "roots": [p for p in (kv.get("roots") or "").split(":") if p],
+        "defer_while_lowpower": _truthy(kv.get("defer_while_lowpower", "yes"), True),
+        "mpd_host": kv.get("mpd_host") or "127.0.0.1",
+        "mpd_port": port,
+    }
+
+
+def lowpower_playing(host: str = "127.0.0.1", port: int = 6600, timeout: float = 0.25) -> bool:
+    """True when MPD is playing on the Cortex-M7 lowpower output. Unreachable MPD is treated as idle."""
+    sock_path = os.environ.get("CAPSTAN_MPD_SOCKET", "")
+    try:
+        if sock_path:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            s.connect(sock_path)
+        else:
+            s = socket.create_connection((host, port), timeout=timeout)
+    except OSError:
+        return False
+    try:
+        f = s.makefile("rwb")
+        if not (f.readline() or b"").startswith(b"OK MPD"):
+            return False
+        f.write(b"command_list_begin\nstatus\noutputs\ncommand_list_end\nclose\n")
+        f.flush()
+        state, name, enabled = "", None, []
+        for raw in f:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if line in ("OK", "list_OK") or line.startswith("ACK"):
+                continue
+            if ":" not in line:
+                continue
+            key, _, val = line.partition(":")
+            key, val = key.lower().strip(), val.strip()
+            if key == "state":
+                state = val
+            elif key == "outputname":
+                name = val
+            elif key == "outputenabled" and val == "1" and name:
+                enabled.append(name)
+        return state == "play" and LP_OUTPUT in enabled
+    except OSError:
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def compute_gated_lufs(blocks) -> float | None:
+    """Exact ITU-R BS.1770-4 double-gated integrated loudness from 400 ms block mean-square energies."""
+    # Streaming passes (no gated copies of a long album's blocks). sum() over a generator is the same (compensated)
+    # float sum as sum() over the old lists, so the result is bit-identical.
+    def gated(threshold: float) -> tuple[float, int]:
+        def keep():
+            return (z for z in blocks if z > 0.0 and (-0.691 + 10.0 * math.log10(z)) > threshold)
+        return sum(keep()), sum(1 for _ in keep())
+
+    tot_abs, n_abs = gated(ABS_GATE_LUFS)
+    if not n_abs:
+        return None
+    rel_thresh = -0.691 + 10.0 * math.log10(tot_abs / n_abs) + REL_GATE_OFFSET
+    tot_rel, n_rel = gated(max(rel_thresh, ABS_GATE_LUFS))
+    if not n_rel:
+        return None
+    return -0.691 + 10.0 * math.log10(tot_rel / n_rel)
+
+
+def decoder_argv(path: Path) -> list[str] | None:
+    """Return a decoder argv emitting WAV to stdout, or [] if `capstan-rg-measure` reads it directly."""
+    ext = path.suffix.lower()
+    if ext == ".wav":
+        return []
+    if ext == ".flac" and shutil.which("flac"):  # the reference decoder: a few MB, no thread pool
+        return ["flac", "-d", "-c", "-s", "--", str(path)]
+    if ext == ".mp3" and shutil.which("mpg123"):
+        return ["mpg123", "-w", "-", "-q", "--", str(path)]
+    if ext in (".ogg", ".oga") and shutil.which("oggdec"):
+        return ["oggdec", "-Q", "-o", "-", "--", str(path)]
+    if ext == ".opus" and shutil.which("opusdec"):
+        return ["opusdec", "--quiet", "--force-wav", "--", str(path), "-"]
+    if shutil.which("ffmpeg"):
+        # One decoding thread: ffmpeg's default pool (one per core) only adds frame buffers here.
+        return ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-i", str(path), "-f", "wav", "-"]
+    return None
+
+
+def drop_cache(path: Path) -> None:
+    """Drop the file's clean page-cache pages (POSIX_FADV_DONTNEED). The pages a decoder reads are charged to the
+    unit's cgroup, so a 300 MB hi-res track alone would sit at MemoryHigh=96M and the pass would be throttled by
+    reclaim; a scanned file is not read again soon. Best effort: no-op where fadvise is missing."""
+    fadvise = getattr(os, "posix_fadvise", None)
+    if fadvise is None:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return
+    try:
+        fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _kill_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def measure_track(path: Path, measure_bin: str, should_stop=None) -> dict | None:
+    """Measure one audio file -> {lufs, gain_db, peak, blocks, ...}, or None if unsupported/failed.
+
+    `should_stop` is an optional zero-arg callable (e.g. unplugged). When it, or STOP (SIGTERM), becomes true
+    the decoder and meter are killed so a long track cannot keep the CPU busy on battery. While the track is
+    read, the file's page cache is dropped every WATCH_S so the unit's memory stays at the processes' own size.
+    """
+    dec = decoder_argv(path)
+    if dec is None:
+        return None
+
+    procs: list[subprocess.Popen] = []
+    stop = threading.Event()
+
+    def stopping() -> bool:
+        return STOP.is_set() or (should_stop is not None and bool(should_stop()))
+
+    def watch() -> None:
+        while not stop.wait(WATCH_S):
+            drop_cache(path)
+            if stopping():
+                for p in list(procs):
+                    _kill_proc(p)
+                return
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+
+    out = ""
+    try:
+        if not dec:
+            p_mea = subprocess.Popen(
+                [measure_bin, "--blocks", str(path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                start_new_session=True,
+            )
+            procs.append(p_mea)
+            out, _ = p_mea.communicate()
+            rc = p_mea.returncode
+        else:
+            p_dec = subprocess.Popen(
+                dec, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            procs.append(p_dec)
+            p_mea = subprocess.Popen(
+                [measure_bin, "--blocks"],
+                stdin=p_dec.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                start_new_session=True,
+            )
+            procs.append(p_mea)
+            assert p_dec.stdout is not None
+            p_dec.stdout.close()
+            out, _ = p_mea.communicate()
+            p_dec.wait()
+            rc = p_mea.returncode
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"{path}: measure failed: {e}")
+        return None
+    finally:
+        stop.set()
+        for p in procs:
+            _kill_proc(p)
+        watcher.join(timeout=1.0)
+        drop_cache(path)
+
+    if stopping():
+        return None
+    if rc != 0 or not (out or "").strip():
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        log(f"{path}: capstan-rg-measure returned invalid JSON")
+        return None
+
+
+def fmt_gain(val: float | None) -> str:
+    return "" if val is None else f"{val:.2f}"
+
+
+def fmt_peak(val: float | None) -> str:
+    return "" if val is None else f"{val:.6f}"
+
+
+def sidecar_is_fresh(album_dir: Path, audio_files: list[Path]) -> bool:
+    """True when .capstan-replaygain exists, is valid, is at least as new as every audio file,
+    and already has a row for every audio filename in album_dir."""
+    sc = album_dir / SIDECAR_NAME
+    try:
+        sc_mtime = sc.stat().st_mtime_ns
+        text = sc.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    lines = text.splitlines()
+    if not lines or lines[0] != SIDECAR_HEADER:
+        return False
+    seen: set[str] = set()
+    for line in lines[1:]:
+        parts = line.split("\t")
+        if len(parts) == 5 and parts[0]:
+            seen.add(parts[0])
+    for af in audio_files:
+        try:
+            if af.stat().st_mtime_ns > sc_mtime:
+                return False
+        except OSError:
+            return False
+        if af.name not in seen:
+            return False
+    return True
+
+
+def _visible_names(d: Path) -> set[str] | None:
+    try:
+        return {n for n in os.listdir(d) if not n.startswith(".")}
+    except OSError:
+        return None
+
+
+def write_sidecar(album_dir: Path, rows: list[dict]) -> Path:
+    """Atomically write `.capstan-replaygain` in exact `#capstan-rg 1` 5-column TSV format.
+
+    The album directory keeps its mtime: the sidecar is a dot-file that nothing indexes (MPD reads it when a track
+    is decoded), but creating it moves the directory mtime, which capstan-library-sync's fingerprint and its
+    "new albums" check read, so every scanned album looked new after the next rescan or daemon restart (a needless
+    library rescan, and the album queued for ReplayGain again). The old mtime is put back only if no visible
+    entry came or went while the sidecar was written, so a real change in that instant is never hidden."""
+    lines = [SIDECAR_HEADER]
+    for r in sorted(rows, key=lambda x: x["filename"]):
+        name = r["filename"]
+        if any(c in name for c in ("\t", "\n", "\r", "/")):
+            continue
+        lines.append("\t".join((
+            name,
+            fmt_gain(r.get("track_gain")),
+            fmt_peak(r.get("track_peak")),
+            fmt_gain(r.get("album_gain")),
+            fmt_peak(r.get("album_peak")),
+        )))
+    content = "\n".join(lines) + "\n"
+    dest = album_dir / SIDECAR_NAME
+    tmp = album_dir / f".{SIDECAR_NAME}.tmp.{os.getpid()}"
+    try:
+        before = os.stat(album_dir)
+    except OSError:
+        before = None
+    names = _visible_names(album_dir) if before is not None else None
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, dest)
+    if before is not None and names is not None and _visible_names(album_dir) == names:
+        try:
+            os.utime(album_dir, ns=(before.st_atime_ns, before.st_mtime_ns))
+        except OSError:
+            pass
+    return dest
+
+
+def update_catalog(catalog_path: Path, new_entries: dict[str, dict], library_tracks: int | None = None) -> None:
+    """Merge scanned tracks into replaygain.json atomically (same schema as capstan_library_tools)."""
+    existing: dict[str, dict] = {}
+    if catalog_path.is_file():
+        try:
+            doc = json.loads(catalog_path.read_text(encoding="utf-8"))
+            raw_tracks = doc.get("tracks", [])
+            if isinstance(raw_tracks, list):
+                for item in raw_tracks:
+                    if isinstance(item, dict) and item.get("path"):
+                        existing[str(item["path"])] = dict(item)
+            elif isinstance(raw_tracks, dict):
+                for k, v in raw_tracks.items():
+                    if isinstance(v, dict):
+                        rec = dict(v)
+                        rec["path"] = str(k)
+                        existing[str(k)] = rec
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            pass
+    existing.update(new_entries)
+    payload: dict = {
+        "version": 1,
+        "standard": "ReplayGain 2.0",
+        "reference_lufs": -18,
+        "tracks": [existing[k] for k in sorted(existing)],
+    }
+    if library_tracks is not None:
+        payload["library_tracks"] = int(library_tracks)
+    catalog_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = catalog_path.with_name(catalog_path.name + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, catalog_path)
+
+
+def discover_albums(roots: list[Path]) -> list[tuple[Path, Path, list[Path]]]:
+    """Yield (root, album_dir, sorted audio_files) for every directory containing audio files."""
+    out: list[tuple[Path, Path, list[Path]]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            d = Path(dirpath)
+            files = sorted(
+                d / f for f in filenames
+                if not f.startswith(".") and Path(f).suffix.lower() in AUDIO_EXTS
+            )
+            if files:
+                out.append((root, d, files))
+    return out
+
+
+def default_roots() -> list[Path]:
+    try:
+        from capstan_library.paths import default_roots as _dr  # type: ignore[import-not-found]
+        return [Path(p) for p in _dr()]
+    except Exception:  # noqa: BLE001
+        return [Path.home() / "Music" / "Library"]
+
+
+def load_rg_queue(path: Path) -> list[str]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = doc.get("albums") if isinstance(doc, dict) else doc
+    if not isinstance(raw, list):
+        return []
+    out, seen = [], set()
+    for item in raw:
+        p = str(item)
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def save_rg_queue(path: Path, albums: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps({"version": 1, "albums": albums}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def dequeue_rg_albums(path: Path, albums: list[str]) -> None:
+    drop = set(albums)
+    q = [a for a in load_rg_queue(path) if a not in drop]
+    try:
+        save_rg_queue(path, q)
+    except OSError as e:
+        log(f"{path}: could not update queue: {e}")
+
+
+def albums_from_queue(queue_path: Path) -> list[tuple[Path, Path, list[Path]]]:
+    """Treat each queued path as an album dir (or a root to walk)."""
+    out: list[tuple[Path, Path, list[Path]]] = []
+    seen: set[Path] = set()
+    for raw in load_rg_queue(queue_path):
+        d = Path(raw)
+        if not d.is_dir():
+            continue
+        found = discover_albums([d])
+        if not found:
+            # the path itself may be the album
+            continue
+        for item in found:
+            if item[1] not in seen:
+                seen.add(item[1])
+                out.append(item)
+    return out
+
+
+def scan_roots(
+    roots: list[Path],
+    *,
+    measure_bin: str,
+    check_charging: bool = False,
+    sysroot: str = "",
+    force: bool = False,
+    dry_run: bool = False,
+    max_albums: int = 0,
+    max_minutes: float = 20.0,
+    catalog_path: Path | None = None,
+    defer_lowpower: bool = True,
+    mpd_host: str = "127.0.0.1",
+    mpd_port: int = 6600,
+    queue_path: Path | None = None,
+) -> dict:
+    if check_charging and not is_charging(sysroot):
+        return {"ok": False, "exit": EX_TEMPFAIL, "reason": "on battery"}
+    if defer_lowpower and lowpower_playing(mpd_host, mpd_port):
+        return {"ok": False, "exit": EX_TEMPFAIL, "reason": "playing on the low-power output"}
+
+    albums = []
+    seen_dirs: set[Path] = set()
+    if queue_path is not None:
+        stale = [raw for raw in load_rg_queue(queue_path) if not Path(raw).is_dir()]
+        if stale:
+            dequeue_rg_albums(queue_path, stale)
+        for item in albums_from_queue(queue_path):
+            if item[1] not in seen_dirs:
+                seen_dirs.add(item[1])
+                albums.append(item)
+    for item in discover_albums(roots):
+        if item[1] not in seen_dirs:
+            seen_dirs.add(item[1])
+            albums.append(item)
+    total_tracks = sum(len(files) for _, _, files in albums)
+    deadline = (time.monotonic() + max_minutes * 60.0) if max_minutes > 0 else None
+    scanned_albums = 0
+    skipped_albums = 0
+    scanned_tracks = 0
+    stopped_reason = ""
+    catalog_updates: dict[str, dict] = {}
+
+    for root, album_dir, files in albums:
+        if max_albums > 0 and scanned_albums >= max_albums:
+            stopped_reason = "max_albums"
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            stopped_reason = "max_minutes"
+            break
+        if STOP.is_set():
+            stopped_reason = "stopped"
+            break
+        if check_charging and not is_charging(sysroot):
+            stopped_reason = "unplugged"
+            break
+        if defer_lowpower and lowpower_playing(mpd_host, mpd_port):
+            stopped_reason = "lowpower"
+            break
+        if not force and sidecar_is_fresh(album_dir, files):
+            skipped_albums += 1
+            if queue_path is not None:
+                dequeue_rg_albums(queue_path, [str(album_dir)])
+            continue
+
+        rows: list[dict] = []
+        album_blocks = array.array("d")  # 8 bytes a block (a list of floats is ~4x): long albums stay small
+        album_peak = 0.0
+        aborted = False
+
+        for f in files:
+            if STOP.is_set():
+                stopped_reason = "stopped"
+                aborted = True
+                break
+            if check_charging and not is_charging(sysroot):
+                stopped_reason = "unplugged"
+                aborted = True
+                break
+            if defer_lowpower and lowpower_playing(mpd_host, mpd_port):
+                stopped_reason = "lowpower"
+                aborted = True
+                break
+
+            def _stop() -> bool:
+                if check_charging and not is_charging(sysroot):
+                    return True
+                return bool(defer_lowpower and lowpower_playing(mpd_host, mpd_port))
+
+            res = measure_track(f, measure_bin, should_stop=_stop if (check_charging or defer_lowpower) else None)
+            if res is None:
+                if STOP.is_set():
+                    stopped_reason = "stopped"
+                    aborted = True
+                    break
+                if _stop():
+                    stopped_reason = "unplugged" if (check_charging and not is_charging(sysroot)) else "lowpower"
+                    aborted = True
+                    break
+                continue
+            tg = res.get("gain_db")
+            tp = res.get("peak")
+            if tp is not None and float(tp) > album_peak:
+                album_peak = float(tp)
+            blks = res.get("blocks")
+            if isinstance(blks, list):
+                album_blocks.extend(float(z) for z in blks)
+            res = blks = None  # the parsed JSON (one float object per block) goes before the next track
+            st = f.stat()
+            rows.append({
+                "filename": f.name,
+                "relpath": f.relative_to(root).as_posix(),
+                "track_gain": float(tg) if tg is not None else None,
+                "track_peak": float(tp) if tp is not None else None,
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+            })
+
+        if aborted or not rows:
+            if aborted:
+                break
+            continue
+
+        album_lufs = compute_gated_lufs(album_blocks)
+        album_gain = round(RG2_REF_LUFS - album_lufs, 2) if album_lufs is not None else None
+        ap = album_peak if album_gain is not None else None
+        for r in rows:
+            r["album_gain"] = album_gain
+            r["album_peak"] = ap
+            entry: dict = {"path": r["relpath"], "size": r["size"], "mtime_ns": r["mtime_ns"]}
+            if r["track_gain"] is not None:
+                entry["track_gain"] = round(r["track_gain"], 2)
+            if r["track_peak"] is not None:
+                entry["track_peak"] = round(r["track_peak"], 6)
+            if album_gain is not None:
+                entry["album_gain"] = album_gain
+            if ap is not None:
+                entry["album_peak"] = round(ap, 6)
+            catalog_updates[r["relpath"]] = entry
+
+        if not dry_run:
+            try:
+                write_sidecar(album_dir, rows)
+            except OSError as e:
+                log(f"{album_dir}: could not write sidecar: {e}")
+                continue
+        if queue_path is not None:
+            dequeue_rg_albums(queue_path, [str(album_dir)])
+        scanned_albums += 1
+        scanned_tracks += len(rows)
+        log(f"{album_dir}: {len(rows)} tracks (album_gain={fmt_gain(album_gain)} dB, peak={fmt_peak(ap)})")
+
+    if catalog_path and catalog_updates and not dry_run:
+        try:
+            update_catalog(catalog_path, catalog_updates, library_tracks=total_tracks)
+        except OSError as e:
+            log(f"{catalog_path}: could not write catalog: {e}")
+
+    # Stopped by an unplug, low-power playback or SIGTERM: exit 75 (EX_TEMPFAIL, the unit's SuccessExitStatus) like
+    # the up-front checks, so the stop is visible and the rest waits for the next pass. Caps (max_albums/max_minutes)
+    # are 0.
+    return {
+        "ok": True,
+        "exit": EX_TEMPFAIL if stopped_reason in ("unplugged", "lowpower", "stopped") else 0,
+        "albums_total": len(albums),
+        "albums_scanned": scanned_albums,
+        "albums_skipped": skipped_albums,
+        "tracks_scanned": scanned_tracks,
+        "stopped": stopped_reason or None,
+    }
+
+
+def _on_stop_signal(_signum, _frame) -> None:
+    STOP.set()  # nothing else here (no I/O in a signal handler); the pass logs the stop
+
+
+def install_stop_handlers() -> None:
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_stop_signal)
+        except (ValueError, OSError):  # not the main thread (tests driving main() from a thread)
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Capstan on-device ReplayGain 2.0 sidecar scanner")
+    ap.add_argument("--root", action="append", help="Music root to scan (repeatable; default: library roots)")
+    ap.add_argument("--measure-bin", default=os.environ.get("CAPSTAN_RG_MEASURE", "/usr/bin/capstan-rg-measure"))
+    ap.add_argument("--check", action="store_true", help="Run only while charging or plugged in (exit 75 on battery)")
+    ap.add_argument("--sysroot", default=os.environ.get("CAPSTAN_RG_SYSROOT", ""), help="Fake sysroot for tests")
+    ap.add_argument("--force", action="store_true", help="Rescan even when .capstan-replaygain is fresh")
+    ap.add_argument("--dry-run", action="store_true", help="Measure without writing sidecars or catalog")
+    ap.add_argument("--max-albums", type=int, default=0, help="Stop after N albums (0 = unlimited)")
+    ap.add_argument("--max-minutes", type=float, default=None,
+                    help="Time cap in minutes (0 = unlimited; default: conf or 20)")
+    ap.add_argument("--catalog", default="", help="Optional replaygain.json path to update")
+    ap.add_argument("--queue", default=os.environ.get("CAPSTAN_RG_QUEUE", ""),
+                    help="Import queue (JSON album paths). Queued albums are scanned first and dropped when done.")
+    ap.add_argument("--conf", action="append", default=[], help="library-sync.conf path (repeatable; later wins)")
+    ap.add_argument("--json", action="store_true", help="Print JSON summary")
+    args = ap.parse_args(argv)
+    install_stop_handlers()
+
+    conf = load_rg_conf(args.conf or None)
+    if not conf["enabled"] or not conf["rg"]:
+        log("off (enabled = no or rg = no in library-sync.conf)")
+        if args.json:
+            print(json.dumps({"ok": False, "exit": EX_TEMPFAIL, "reason": "disabled"}))
+        return EX_TEMPFAIL
+
+    if args.root:
+        roots = [Path(os.path.expanduser(p)) for p in args.root]
+    elif conf["roots"]:
+        roots = [Path(os.path.expanduser(p)) for p in conf["roots"]]
+    else:
+        roots = default_roots()
+    cat = Path(os.path.expanduser(args.catalog)) if args.catalog else None
+    max_minutes = conf["rg_max_minutes"] if args.max_minutes is None else args.max_minutes
+    res = scan_roots(
+        roots,
+        measure_bin=args.measure_bin,
+        check_charging=args.check,
+        sysroot=args.sysroot,
+        force=args.force,
+        dry_run=args.dry_run,
+        max_albums=args.max_albums,
+        max_minutes=max_minutes,
+        catalog_path=cat,
+        defer_lowpower=conf["defer_while_lowpower"],
+        mpd_host=conf["mpd_host"],
+        mpd_port=conf["mpd_port"],
+        queue_path=Path(os.path.expanduser(args.queue)) if args.queue else None,
+    )
+    if res.get("stopped") == "stopped":
+        log("stopped (SIGTERM/SIGINT); finished albums are kept, the rest waits for the next pass")
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif not res["ok"]:
+        log(res.get("reason") or "skipped")
+    return int(res.get("exit", 0))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

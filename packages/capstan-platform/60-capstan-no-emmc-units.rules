@@ -1,0 +1,13 @@
+# capstan-platform: keep systemd from tracking block devices Capstan never mounts.
+# The internal eMMC (type MMC: 29 Android partitions + boot0/boot1) would otherwise become ~12 .device units per
+# partition (by-partlabel, by-partuuid, by-path, by-id ...), about 400 in all, plus 16 brd ramdisks. PID1 creates
+# them during coldplug while its job queue (idle priority) waits: ~1.5 s with nothing started before basic.target.
+# udev still probes these devices and creates the /dev/disk/by-* symlinks (by-partlabel/boot_a etc. keep working);
+# only the systemd .device units are skipped.
+# Exception: the `userdata` partition is allowed through so Capstan can optionally use internal eMMC `userdata`
+# (PARTLABEL=userdata / LABEL=CAPSTAN_ROOT) as its Linux root without systemd timing out on the root/mount .device unit.
+# Use the kernel GPT uevent property PARTNAME (not blkid's ID_PART_ENTRY_NAME) because 60-capstan-* runs before
+# 60-persistent-storage.rules where blkid populates ID_PART_ENTRY_NAME.
+# The SD card (type SD: AM2ROOT, AM2FAT, AM2MUSIC) is not matched.
+SUBSYSTEM=="block", KERNEL=="mmcblk*", ATTRS{type}=="MMC", ENV{PARTNAME}!="userdata", ENV{SYSTEMD_READY}="0"
+SUBSYSTEM=="block", KERNEL=="ram[0-9]*", ENV{SYSTEMD_READY}="0"

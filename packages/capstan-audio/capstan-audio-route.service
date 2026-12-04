@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Capstan audio routing and volume helper
+# alsa-restore must run BEFORE this daemon applies the saved user volume/mute. After= alone only orders it when
+# both jobs are queued; on the fast boot (boot-v8) alsa-restore is only pulled in later by sound.target (udev), so it
+# ran after the daemon and restored the "safe off" mixer stored at the last shutdown (hw volume 0, output off,
+# analog mute on). Wants= queues it with us, so the order always holds. At shutdown this unit stops first (safe off),
+# then alsactl store; the next boot restores that and this daemon re-applies the user's state on top.
+After=capstan-dac-tables.service alsa-restore.service systemd-udevd.service
+Wants=capstan-dac-tables.service alsa-restore.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/bin/capstan-audio-route daemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

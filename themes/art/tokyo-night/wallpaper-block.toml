@@ -1,0 +1,12 @@
+[wallpaper]
+default = "halation"                 # preselected until the user picks (0.8.0 add-on 2 wallpaper picker)
+file = "backgrounds/halation"        # the default again: UIs and capstan-theme without options support use this
+mode = "fill"
+# Logical stems: backgrounds/<id>-portrait-720x1280.png. Order = the order in the picker.
+options = [
+  { id = "halation",      name = "Halation",      file = "backgrounds/halation" },
+  { id = "spectrum-city", name = "Spectrum city", file = "backgrounds/spectrum-city" },
+  { id = "last-train",    name = "Last train",    file = "backgrounds/last-train" },
+  { id = "snow-canal",    name = "Snow canal",    file = "backgrounds/snow-canal" },
+  { id = "listening-bar", name = "Listening bar", file = "backgrounds/listening-bar" },
+]

@@ -1,0 +1,165 @@
+From 9ba8dfe841eb9fd1b3fdd12a8b1ce9620d11e0fd Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 14:14:00 +0000
+Subject: [PATCH 53/60] dmaengine: imx-sdma: wake the engine before register
+ access in free/terminate
+
+On the audiomix SDMA (drvdata->pm_runtime) sdma_clk_enable() is a no-op and the
+clocks are only on while the engine is runtime-active. Until the first slave
+config forbids runtime suspend, SDMA2 sits runtime-suspended with ipg/ahb gated.
+Unbinding a client in that state (micfil unbind via capstan-hw-power, no
+playback since boot) runs snd_dmaengine_pcm_unregister -> dma_release_channel
+-> sdma_free_chan_resources -> sdma_terminate_all, whose STATSTOP write hits
+the gated block:
+
+  SError Interrupt on CPU2 ... pc : sdma_terminate_all.part.0+0x180/0x1f0
+  Kernel panic - not syncing: Asynchronous SError Interrupt
+
+- free_chan_resources (process context): pm_runtime_resume_and_get() around
+  the register cleanup and pm_runtime_put_autosuspend() after it. If runtime
+  PM is disabled and the engine is off, or the resume fails, only the
+  software state is released.
+- terminate_all (may be atomic, PCM trigger STOP): pm_runtime_get_if_active();
+  a suspended engine runs no channel, so the STATSTOP write is skipped and only
+  the descriptors are retired.
+- Non-runtime-PM engines (SDMA1) keep clk_enable/clk_disable as before.
+- /sys/module/imx_sdma/parameters/free_wakes_engine (0444, Y) marks kernels
+  with this fix, so userspace can gate a client unbind on it.
+
+Built on test/618-rme-fw-pio together with the PCM-owned runtime reference
+(previous commit; pcm_rpm still defaults to N).
+---
+ drivers/dma/imx-sdma.c | 83 ++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 75 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+index b6cb1d070..285d909bf 100644
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -1421,19 +1421,54 @@ static void sdma_channel_terminate_work(struct work_struct *work)
+ 	vchan_dma_desc_free_list(&sdmac->vc, &sdmac->terminated);
+ }
+ 
++/* Read-only marker for userspace (capstan-hw-power micfil_off): releasing a channel no longer needs a live engine. */
++static bool free_wakes_engine = true;
++module_param(free_wakes_engine, bool, 0444);
++MODULE_PARM_DESC(free_wakes_engine, "channel free/terminate wake or skip a runtime-suspended engine (always Y)");
++
++/*
++ * Runtime PM engines (audiomix SDMA2/3) gate ipg/ahb in runtime suspend, and any register access then raises an
++ * asynchronous SError. terminate_all may run in atomic context (PCM trigger STOP), so it cannot resume the engine:
++ * take a reference only if it is already active. A suspended engine runs no channel, so there is nothing to stop.
++ * Returns 1 with a reference held, 0 if the registers must not be touched, -errno on a clock error.
++ */
++static int sdma_hw_get_if_active(struct sdma_engine *sdma)
++{
++	int ret;
++
++	if (!sdma->drvdata->pm_runtime)
++		return sdma_clk_enable(sdma) ?: 1;
++
++	ret = pm_runtime_get_if_active(sdma->dev);
++	if (ret < 0)	/* runtime PM disabled (probe/remove): trust is_on */
++		return sdma->is_on ? 2 : 0;
++	return ret ? 1 : 0;
++}
++
++static void sdma_hw_put(struct sdma_engine *sdma, int ref)
++{
++	if (!sdma->drvdata->pm_runtime)
++		sdma_clk_disable(sdma);
++	else if (ref == 1)
++		pm_runtime_put_autosuspend(sdma->dev);
++}
++
+ static int sdma_terminate_all(struct dma_chan *chan)
+ {
+ 	struct sdma_channel *sdmac = to_sdma_chan(chan);
+ 	unsigned long flags;
+-	int ret = 0;
++	int hw;
+ 
+-	ret = sdma_clk_enable(sdmac->sdma);
+-	if (ret)
+-		return ret;
++	hw = sdma_hw_get_if_active(sdmac->sdma);
++	if (hw < 0)
++		return hw;
+ 
+ 	spin_lock_irqsave(&sdmac->vc.lock, flags);
+ 
+-	sdma_disable_channel(chan);
++	if (hw)
++		sdma_disable_channel(chan);
++	else
++		sdmac->status = DMA_ERROR;
+ 
+ 	if (sdmac->desc) {
+ 		vchan_terminate_vdesc(&sdmac->desc->vd);
+@@ -1450,7 +1485,8 @@ static int sdma_terminate_all(struct dma_chan *chan)
+ 
+ 	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+ 
+-	sdma_clk_disable(sdmac->sdma);
++	if (hw)
++		sdma_hw_put(sdmac->sdma, hw);
+ 
+ 	return 0;
+ }
+@@ -1845,6 +1881,9 @@ static int sdma_alloc_chan_resources(struct dma_chan *chan)
+ static void sdma_free_chan_resources(struct dma_chan *chan)
+ {
+ 	struct sdma_channel *sdmac = to_sdma_chan(chan);
++	struct sdma_engine *sdma = sdmac->sdma;
++	bool rpm;
++	int ret;
+ 
+ 	/*
+ 	 * Per fw_data is null which means firmware not loaded and sdma
+@@ -1860,8 +1899,24 @@ static void sdma_free_chan_resources(struct dma_chan *chan)
+ 	if (unlikely(!sdmac->sdma->fw_data))
+ 		return;
+ 
+-	if (sdma_clk_enable(sdmac->sdma))
++	/*
++	 * Process context: wake a runtime-suspended engine for the register writes below. A client unbinding
++	 * before any playback this boot (micfil unbind with SDMA2 still suspended) otherwise faults on the gated
++	 * clocks (SError in sdma_terminate_all). With runtime PM disabled (remove), rpm is false and is_on decides.
++	 */
++	rpm = sdma->drvdata->pm_runtime && pm_runtime_enabled(sdma->dev);
++	if (rpm) {
++		ret = pm_runtime_resume_and_get(sdma->dev);
++		if (ret < 0) {
++			dev_warn(sdma->dev, "ch%d free: resume failed (%d), skipping register cleanup\n",
++				 sdmac->channel, ret);
++			goto sw_only;
++		}
++	} else if (sdma->drvdata->pm_runtime && !sdma->is_on) {
++		goto sw_only;
++	} else if (sdma_clk_enable(sdma)) {
+ 		return;
++	}
+ 
+ 	sdma_terminate_all(chan);
+ 
+@@ -1877,7 +1932,19 @@ static void sdma_free_chan_resources(struct dma_chan *chan)
+ 	sdma_set_channel_priority(sdmac, 0);
+ 	kfree(sdmac->audio_config);
+ 	sdmac->audio_config = NULL;
+-	sdma_clk_disable(sdmac->sdma);
++	if (rpm)
++		pm_runtime_put_autosuspend(sdma->dev);
++	else
++		sdma_clk_disable(sdma);
++	return;
++
++sw_only:
++	sdma_terminate_all(chan);	/* no register access: the engine is not active */
++	sdma_channel_synchronize(chan);
++	sdmac->event_id0 = 0;
++	sdmac->event_id1 = 0;
++	kfree(sdmac->audio_config);
++	sdmac->audio_config = NULL;
+ }
+ 
+ static struct sdma_desc *sdma_transfer_init(struct sdma_channel *sdmac,

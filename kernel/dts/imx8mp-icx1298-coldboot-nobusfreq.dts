@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * NW-WM1AM2 (ICX1298) 6.18 COLD-BOOT fallback variant without DDR busfreq.
+ *
+ * Identical to imx8mp-icx1298-coldboot.dts (charger, MU1, legacy imx_rpmsg,
+ * rpmsg_i2s LPA, audio_reserved DMA pool) except &{/busfreq} stays disabled.
+ * Packaged alongside dtbo-618.img so Option D bring-up can switch to a
+ * non-DVFS DTB with a single fastboot flash if DDR busfreq causes display
+ * flicker or hangs on first boot.
+ */
+
+#include "imx8mp-icx1298-coldboot.dts"
+
+&{/busfreq} {
+	status = "disabled";
+};

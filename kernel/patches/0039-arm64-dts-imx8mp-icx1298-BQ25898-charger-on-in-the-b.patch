@@ -1,0 +1,48 @@
+From 95d6af0e402562a5542647b91052d1249bd77005 Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 23:28:48 +0000
+Subject: [PATCH 39/60] arm64: dts: imx8mp-icx1298: BQ25898 charger on in the
+ base DTB
+
+The charger node was disabled, so bq25898_icx_charger never probed and the
+LC709204 gauge's proxied battery status returned -EPROBE_DEFER (-517) on
+6.18. Enable it (limit_54=Y stays the default). The -charger variant now
+builds the same tree.
+
+On the device (bundle-618-14): REG00-REG14 identical to Sony 5.4, battery
+status Full, Type-C 1500 mA input limit, 1984 mA charge current, 4.208 V
+(battery care), 64 mA termination.
+---
+ arch/arm64/boot/dts/freescale/imx8mp-icx1298-charger.dts | 3 ++-
+ arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts         | 4 ++--
+ 2 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298-charger.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-charger.dts
+index 2ca2d3a0a..23eb71841 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298-charger.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-charger.dts
+@@ -2,7 +2,8 @@
+ /*
+  * NW-WM1AM2 (ICX1298) 6.18 test variant: imx8mp-icx1298.dts with the
+  * BQ25898 charger enabled (bq25898_icx_charger, limit_54=1 by default).
+- * Use only after the base DTB passed the Type-C checks (TEST.md 5c).
++ * Since bundle-618-14 the base DTB has the charger on too, so this is the
++ * same tree (kept for the cold-boot variant that includes it).
+  */
+ 
+ #include "imx8mp-icx1298.dts"
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 79706d9c2..28070d366 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -740,8 +740,8 @@ charger1: charger@6b {
+ 		ti,jeita-high-temp-voltage = <0>; /* 0mV */
+ 		ti,boost-max-current = <(1000 * 1000)>;
+ 		ti,fast-charge-timer = <12>;
+-		/* driver ported (bq25898_icx_charger), kept off: see STUBBED.md */
+-		status = "disabled";
++		/* bq25898_icx_charger (limit_54=Y), on since bundle-618-14: see STUBBED.md */
++		status = "okay";
+ 		svs,dead-battery = <3500000>; /* 3.5V */
+ 		svs,dead-battery-time = <3600000>; /* 3600s */
+ 		svs,dead-battery-prepare = <3400000>; /* 3.4V */

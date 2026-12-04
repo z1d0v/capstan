@@ -1,0 +1,17 @@
+[Unit]
+Description=Capstan Bluetooth codec policy and status (BlueALSA)
+After=bluetooth.service bluealsa.service
+Requisite=bluetooth.service
+Wants=bluealsa.service
+PartOf=bluetooth.service
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/capstan-bt-codec daemon
+ExecStopPost=/usr/bin/capstan-bt-codec clear
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=bluetooth.service

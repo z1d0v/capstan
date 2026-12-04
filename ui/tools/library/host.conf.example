@@ -1,0 +1,25 @@
+# ~/.config/capstan-player/host.conf
+# Host-side library tools. Fill in your own values; nothing is hard-coded.
+# You can also pass the same keys as flags or environment variables
+# (CAPSTAN_SYNC_HOST, CAPSTAN_SYNC_USER, CAPSTAN_SYNC_IDENTITY,
+#  CAPSTAN_SYNC_TARGET, CAPSTAN_MUSIC, CAPSTAN_COVERS_DIR,
+#  CAPSTAN_DATA_DIR, CAPSTAN_REPLAYGAIN, CAPSTAN_USER_AGENT).
+
+# music=/path/to/Music
+# host=player.example
+# user=capstan
+# identity=~/.ssh/id_ed25519
+# target=~/Music/Library
+# covers_dir=~/Capstan/covers
+# data_dir=~/Capstan/data
+# replaygain_json=~/Capstan/data/replaygain.json
+# user_agent=CapstanLibraryTools/0.1.0 (https://github.com/z1d0v)
+
+# Artist bios and album notes (capstan-fetch-notes; README "capstan-fetch-notes").
+# notes=on runs the notes step after every capstan-sync --apply. data_dir is required.
+# Texts are written on the device from web lookups (no cloud key, no local model).
+# notes=on
+# notes_target=~/.local/share/capstan-player
+# notes_review_sites=pitchfork.com,theguardian.com,npr.org
+# discogs_token_file=~/.config/capstan-player/discogs.token
+# notes_retry_days=7

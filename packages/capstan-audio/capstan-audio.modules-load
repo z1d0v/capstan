@@ -1,0 +1,7 @@
+# Also loaded by the boot.img initramfs; listed so `systemctl restart systemd-modules-load` restores them.
+snd-soc-cxd3778gf
+snd-soc-lif-md6000-rme
+# Audio path: load FSL SAI before imx-cxd3778gf so the 6.18 audio card probes immediately
+# without hitting EPROBE_DEFER waiting on udev coldplug.
+snd-soc-fsl-sai
+imx-cxd3778gf

@@ -1,0 +1,39 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT (this PKGBUILD); the firmware is LicenseRef-QualcommAtheros_ath10k (redistributable in
+# binary form, unmodified, for use with a Qualcomm Atheros chipset; licence text installed below)
+# QCA9377 SDIO firmware for the mainline ath10k_sdio driver (Linux 6.x kernels). Only the four files the
+# WM1AM2/ZM2 needs are taken from linux-firmware, fetched at build time and never vendored in this repo.
+# Sony 5.4 doesn't use these: its qcacld wlan.ko loads qwlan30.bin/bdwlan30_*.bin from the user's own firmware.
+# Board data: board-2.bin has no bus=sdio entry for this module, so ath10k falls back to board.bin (generic
+# QCA9377 reference data). Sony's calibrated board file for the AM2/ZM2 antenna is NOT shipped (not ours to
+# redistribute); to use it, copy it from your own player into the firmware search path that wins over this one:
+#   install -Dm644 /usr/lib/firmware/bdwlan30_0100.bin /usr/lib/firmware/updates/ath10k/QCA9377/hw1.0/board.bin
+# (0100 = radio.conf model_index 1, channel_index 0). See README.
+pkgname=capstan-firmware-qca9377
+_commit=a1ebb5ad7eae3caca60b8b3db5792cf43339ba58   # linux-firmware main, 2026-11-22
+pkgver=20261122
+pkgrel=1
+pkgdesc="QCA9377 SDIO firmware (ath10k) from linux-firmware for Capstan on NW-WM1AM2 / WM1ZM2"
+arch=('any')
+url="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git"
+license=('LicenseRef-QualcommAtheros_ath10k')
+_p="$url/plain"
+source=("firmware-sdio-5.bin::$_p/ath10k/QCA9377/hw1.0/firmware-sdio-5.bin?id=$_commit"
+        "notice_ath10k_firmware-sdio-5.txt::$_p/ath10k/QCA9377/hw1.0/notice_ath10k_firmware-sdio-5.txt?id=$_commit"
+        "board.bin::$_p/ath10k/QCA9377/hw1.0/board.bin?id=$_commit"
+        "board-2.bin::$_p/ath10k/QCA9377/hw1.0/board-2.bin?id=$_commit"
+        "LICENSE.QualcommAtheros_ath10k::$_p/LICENSES/LICENSE.QualcommAtheros_ath10k?id=$_commit"
+        'README')
+sha256sums=('017b4ae7bdb5821ecb439fbf96d198421a57926918f2513db5fbd6d9c01debe6'
+            '7fef27f33c95ed680c21809edacdd90736ed3c903e6c224eb72f947c35e9856c'
+            '127d35d82edb46278f30c448cbca664d755ff0d5fed57b649959cdbc4208c768'
+            '0fdcc7838f478da81704de88f7b33e28862110c6d5decf7818543f8e37e6cd98'
+            '90d159da6ab4fbf4b39e7d91b1ef49f82ed65856f2703bd08e7443b3a561d905'
+            '56887229cf4fa31af36e675c6c5db59308207770b02175d418dd17652b42bbe4')
+
+package() {
+  local d="$pkgdir/usr/lib/firmware/ath10k/QCA9377/hw1.0"
+  install -Dm644 firmware-sdio-5.bin notice_ath10k_firmware-sdio-5.txt board.bin board-2.bin -t "$d/"
+  install -Dm644 LICENSE.QualcommAtheros_ath10k "$pkgdir/usr/share/licenses/$pkgname/LICENSE.QualcommAtheros_ath10k"
+  install -Dm644 README "$pkgdir/usr/share/doc/$pkgname/README"
+}

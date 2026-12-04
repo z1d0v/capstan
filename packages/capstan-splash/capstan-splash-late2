@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# capstan-splash.service helper: signal late 2 to the initramfs daemon, or (no daemon) show one frame of the splash
+# that matches the AM2FAT splash hint. A theme id selects that theme's pack (SH-61, capstan-splash 2.4): the root-fs
+# copy /var/lib/capstan/splash.pack when it is the same pack as AM2FAT's (64-byte header compare, so the boot reads
+# the root fs), else AM2FAT's own. A missing / invalid hint or pack means the built-in fallback, Modern's dark splash
+# (fallback-modern.pack, capstan-splash 0.7.0-3); the old logo frame is no longer used here.
+SPL=${CAPSTAN_SPLASH_SHARE:-/usr/share/capstan/splash}
+FAT=${CAPSTAN_AM2FAT:-/mnt/am2fat}
+V=default
+[ -r $FAT/capstan/splash ] && V=$(head -c 64 $FAT/capstan/splash 2>/dev/null | head -n 1)
+case "$V" in ""|-*|*[!a-z0-9-]*) V=default;; esac
+exec ${CAPSTAN_SPLASH_BIN:-/usr/bin/capstan-splash} late 2 "$SPL/fallback-modern.pack" --theme "$V" \
+  --pack $FAT/capstan/splash.pack --pack-cache /var/lib/capstan/splash.pack --wait-card 3 --timeout 180

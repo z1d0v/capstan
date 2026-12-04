@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""capstan-splash-pack: turn a theme's splash PNG into a boot splash pack (SH-61).
+
+  capstan-splash-pack ID OUT [--themes DIR] [--png PNG]     write the pack for splash ID to OUT (atomic)
+  capstan-splash-pack --list                                 the splash ids this version knows
+  capstan-splash-pack --tag ID [--themes DIR] [--png PNG]    print the source stamp (no pack written)
+
+A theme's splash art (720x1280, see docs/SPLASH.md) already has the progress line painted at about 38 %: a 240 x 3 px
+line at x=240 (its theme's y), the track at 55 % over the art and the fill in the theme accent. The pack keeps the
+art, puts the *empty* track back under the painted fill (the art under it is taken from the rows just above and
+below the line), and stores the full and empty line pixels so capstan-splash can paint any fill. Format: see
+capstan-splash.c (load_pack). Exit 0 on success; 1 (and nothing written) if the art is missing, the wrong size, or
+the line is not where SPLASHES says (it is searched for, then refused).
+
+Standard library + pycairo (a capstan-ui dependency) to read the PNG; Pillow is used if pycairo is missing.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import struct
+import sys
+from pathlib import Path
+
+VALID_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,30}$")
+DEFAULT_Y0 = 680
+DEFAULT_ACCENT = "#c39f64"
+
+W, H = 720, 1280
+IMG_BYTES = W * H * 4
+BAR_X, BAR_W, BAR_H = 240, 240, 3
+TRACK_ALPHA = 0.55          # the art's track opacity (round3 splash3.py: paint_with_alpha(0.55))
+FILL_TOL = 8                # max per-channel distance between the art's fill and the accent
+VERSION = 1
+THEMES = "/usr/share/capstan/themes"
+
+# splash id -> (theme dir, art path in the theme, line y in the art, fill colour = the theme's accent)
+SPLASHES: dict[str, tuple[str, str, int, str]] = {
+    "modern":        ("modern",        "splash/splash-modern.png",         728, "#c39f64"),   # colors.toml accent
+    "midnight-gold": ("midnight-gold", "splash/splash-midnight-gold.png",  714, "#e8b730"),
+    "tokyo-night":   ("tokyo-night",   "splash/splash-tokyo-night.png",    564, "#7aa2f7"),
+    "atlas-liner":   ("atlas-liner",   "splash/splash-atlas-liner.png",    714, "#e08a4f"),
+    "sage-bureau":   ("sage-bureau",   "splash/splash-sage-bureau.png",    674, "#38634f"),
+    "washi":         ("washi",         "splash/splash-washi.png",          686, "#b3302a"),
+}
+
+
+class PackError(Exception):
+    pass
+
+
+def _rgb(hexs: str) -> tuple[int, int, int]:
+    h = hexs.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def load_png_bgrx(path: Path) -> bytearray:
+    """720x1280 PNG -> XRGB8888 bytes (B,G,R,0xFF per pixel)."""
+    try:
+        import cairo  # type: ignore
+
+        s = cairo.ImageSurface.create_from_png(str(path))
+        if (s.get_width(), s.get_height()) != (W, H):
+            raise PackError(f"{path}: {s.get_width()}x{s.get_height()}, want {W}x{H}")
+        if s.get_format() not in (cairo.FORMAT_RGB24, cairo.FORMAT_ARGB32):
+            raise PackError(f"{path}: unsupported pixel format")
+        s.flush()
+        st, data = s.get_stride(), bytes(s.get_data())
+        if st == W * 4:
+            out = bytearray(data[:IMG_BYTES])
+        else:
+            out = bytearray(b"".join(data[y * st:y * st + W * 4] for y in range(H)))
+        if sys.byteorder != "little":
+            raise PackError("big-endian host")
+        if s.get_format() == cairo.FORMAT_ARGB32 and out[3::4] != b"\xff" * (W * H):
+            raise PackError(f"{path}: has transparency")
+    except ImportError:
+        from PIL import Image  # type: ignore
+
+        im = Image.open(path)
+        if im.size != (W, H):
+            raise PackError(f"{path}: {im.size[0]}x{im.size[1]}, want {W}x{H}")
+        if im.mode in ("RGBA", "LA") and im.getextrema()[-1][0] < 255:
+            raise PackError(f"{path}: has transparency")
+        r, g, b = im.convert("RGB").split()
+        out = bytearray(IMG_BYTES)
+        out[0::4], out[1::4], out[2::4] = b.tobytes(), g.tobytes(), r.tobytes()
+    out[3::4] = b"\xff" * (W * H)
+    return out
+
+
+def _px(f: bytearray, x: int, y: int) -> tuple[int, int, int]:
+    i = (y * W + x) * 4
+    return f[i + 2], f[i + 1], f[i]
+
+
+def _near(a, b, tol=FILL_TOL) -> bool:
+    return all(abs(p - q) <= tol for p, q in zip(a, b, strict=True))
+
+
+def _is_line_at(f: bytearray, y: int, acc) -> bool:
+    if y < 1 or y + BAR_H >= H:
+        return False
+    for r in range(BAR_H):
+        if not all(_near(_px(f, x, y + r), acc) for x in range(250, 321, 5)):
+            return False
+    return not any(_near(_px(f, 285, yy), acc, 20) for yy in (y - 1, y + BAR_H))
+
+
+def find_line(f: bytearray, y0: int, acc) -> int:
+    if _is_line_at(f, y0, acc):
+        return y0
+    for d in range(1, 560):
+        for y in (y0 - d, y0 + d):
+            if _is_line_at(f, y, acc):
+                return y
+    raise PackError(f"no {BAR_W}x{BAR_H} line in the accent near y={y0}")
+
+
+def coverage(x: int, r: int) -> float:
+    """Area of pixel (x, r) inside the 240 x 3 stadium (radius 1.5) at x=240, rows 0..2 (16x16 supersampling)."""
+    if 242 <= x <= 477:
+        return 1.0
+    n = 16
+    inside = 0
+    rad = BAR_H / 2
+    lx, rx, cy = BAR_X + rad, BAR_X + BAR_W - rad, rad
+    for i in range(n):
+        px = x + (i + 0.5) / n
+        for j in range(n):
+            py = r + (j + 0.5) / n
+            if lx <= px <= rx:
+                inside += 1
+            else:
+                cx = lx if px < lx else rx
+                if (px - cx) ** 2 + (py - cy) ** 2 <= rad * rad:
+                    inside += 1
+    return inside / (n * n)
+
+
+def _mix(a, b, t):
+    return tuple(min(255, max(0, round(p * (1 - t) + q * t))) for p, q in zip(a, b, strict=True))
+
+
+def _u32(c) -> int:
+    return 0xFF000000 | c[0] << 16 | c[1] << 8 | c[2]
+
+
+def _accent_from_theme(png: Path, sid: str, themes: str = THEMES) -> str:
+    """Read the theme's accent hex from colors.toml next to splash/ or under themes/<sid>."""
+    import tomllib
+
+    roots = []
+    if png.parent.name == "splash":
+        roots.append(png.parent.parent)
+    roots.append(Path(themes) / sid)
+    for root in roots:
+        p = root / "colors.toml"
+        if not p.is_file():
+            continue
+        try:
+            data = tomllib.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for key in ("accent", "color4"):
+            val = data.get(key)
+            if isinstance(val, str) and re.fullmatch(r"#?[0-9a-fA-F]{6}", val.strip()):
+                return "#" + val.strip().lstrip("#")
+    return DEFAULT_ACCENT
+
+
+def make_pack(sid: str, png: Path, *, themes: str = THEMES) -> bytes:
+    if sid in SPLASHES:
+        _theme, _rel, y0, acc_hex = SPLASHES[sid]
+    elif VALID_ID.match(sid) and sid != "default":
+        y0 = DEFAULT_Y0
+        acc_hex = _accent_from_theme(png, sid, themes=themes)
+    else:
+        raise PackError(f"invalid splash id {sid!r}")
+    acc = _rgb(acc_hex)
+    f = load_png_bgrx(png)
+    y = find_line(f, y0, acc)
+
+    def bg(x, r):   # the art under the line: rows just above and below, interpolated
+        return _mix(_px(f, x, y - 1), _px(f, x, y + BAR_H), (r + 1) / (BAR_H + 1))
+
+    # track colour, solved from the unfilled part of the middle row: P = (1-a) B + a T
+    acc_sum = [0.0, 0.0, 0.0]
+    xs = range(340, 471)
+    for x in xs:
+        p, b = _px(f, x, y + 1), bg(x, 1)
+        for k in range(3):
+            acc_sum[k] += (p[k] - (1 - TRACK_ALPHA) * b[k]) / TRACK_ALPHA
+    track = tuple(min(255, max(0, round(v / len(xs)))) for v in acc_sum)
+    fill_end = BAR_X + round(BAR_W * 0.38) + 2      # the art's fill ends at ~331.2: rebuild through 333
+    full, empty = [], []
+    for r in range(BAR_H):
+        for x in range(BAR_X, BAR_X + BAR_W):
+            c = coverage(x, r)
+            e = _mix(bg(x, r), track, TRACK_ALPHA * c) if x <= fill_end else _px(f, x, y + r)
+            empty.append(_u32(e))
+            full.append(_u32(_mix(e, acc, c)))
+    for r in range(BAR_H):          # the frame carries the empty track
+        for i, x in enumerate(range(BAR_X, BAR_X + BAR_W)):
+            v = empty[r * BAR_W + i]
+            o = ((y + r) * W + x) * 4
+            f[o:o + 4] = struct.pack("<I", v)
+    body = struct.pack(f"<{len(full)}I", *full) + struct.pack(f"<{len(empty)}I", *empty) + bytes(f)
+    tag = hashlib.blake2b(body, digest_size=8).digest()
+    idb = sid.encode("ascii").ljust(32, b"\0")
+    geo = struct.pack("<HHHHII", BAR_X, y, BAR_W, BAR_H, _u32(acc) & 0xFFFFFF, _u32(track) & 0xFFFFFF)
+    hdr = b"CSPLPAK1" + geo + tag + idb
+    assert len(hdr) == 64
+    return hdr + body
+
+
+def art_path(sid: str, themes: str = THEMES) -> Path:
+    if sid in SPLASHES:
+        theme, rel, _y, _a = SPLASHES[sid]
+        return Path(themes) / theme / rel
+    for rel in (f"splash/splash-{sid}.png", "splash/splash.png"):
+        cand = Path(themes) / sid / rel
+        if cand.is_file():
+            return cand
+    return Path(themes) / sid / f"splash/splash-{sid}.png"
+
+
+def source_tag(sid: str, png: Path) -> str:
+    st = png.stat()
+    return f"v{VERSION} {sid} {png} {st.st_size} {int(st.st_mtime)}"
+
+
+def write_atomic(data: bytes, out: Path) -> None:
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        try:
+            mv = memoryview(data)
+            while mv:
+                n = os.write(fd, mv)
+                mv = mv[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, out)
+        tmp = None
+        try:
+            dfd = os.open(str(out.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def main(argv: list[str]) -> int:
+    args, opts = [], {}
+    it = iter(argv)
+    for a in it:
+        if a in ("--themes", "--png"):
+            opts[a] = next(it, "")
+        elif a in ("--list", "--tag"):
+            opts[a] = True
+        else:
+            args.append(a)
+    if opts.get("--list"):
+        print("\n".join(SPLASHES))
+        return 0
+    if not args or not (args[0] in SPLASHES or (VALID_ID.match(args[0]) and args[0] != "default")):
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    sid = args[0]
+    themes_dir = opts.get("--themes") or THEMES
+    png = Path(opts["--png"]) if opts.get("--png") else art_path(sid, themes_dir)
+    if sid not in SPLASHES and not opts.get("--png") and not png.is_file():
+        print(f"capstan-splash-pack: unknown splash {sid!r}", file=sys.stderr)
+        return 2
+    try:
+        if opts.get("--tag"):
+            print(source_tag(sid, png))
+            return 0
+        if len(args) != 2:
+            return 2
+        data = make_pack(sid, png, themes=themes_dir)
+        write_atomic(data, Path(args[1]))
+    except (OSError, PackError, ValueError) as e:
+        print(f"capstan-splash-pack: {sid}: {e}", file=sys.stderr)
+        return 1
+    print(f"capstan-splash-pack: {sid} -> {args[1]} ({len(data)} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

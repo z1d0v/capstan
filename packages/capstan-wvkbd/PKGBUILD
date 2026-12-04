@@ -1,0 +1,47 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# wvkbd on-screen keyboard for Capstan (NW-WM1AM2 / WM1ZM2), mobile layout, themed via capstan-osk.
+# Arch Linux ARM has no wvkbd package, so this builds upstream v0.21 (GPL-3.0).
+pkgname=capstan-wvkbd
+_pkgname=wvkbd
+pkgver=0.21
+pkgrel=3
+pkgdesc="On-screen keyboard for wlroots-style compositors (wvkbd mobintl) plus the capstan-osk toggle"
+arch=(aarch64)
+url="https://github.com/jjsullivan5196/wvkbd"
+license=(GPL-3.0-or-later)
+provides=("wvkbd=$pkgver")
+conflicts=(wvkbd)
+depends=(glibc wayland libxkbcommon pango cairo glib2 harfbuzz procps-ng util-linux)
+makedepends=(pkgconf wayland)
+source=("$_pkgname-$pkgver.tar.gz::https://github.com/jjsullivan5196/wvkbd/archive/refs/tags/v$pkgver.tar.gz"
+        capstan-osk
+        capstan-hide-accents.patch)
+sha256sums=('e0a88358cf5a76f812a766f9323a2633da1297bfb11a1e38d420689efdd26f9d'
+            'f256723ed2814fee39e1266c26ec681a5ad120e74a703dfb343a5abb46c9c797'
+            '379aab4154b59e94173965cc7f1463f6127890b4923f3a0456b9f0213d0d0bed')
+
+prepare() {
+  cd "$_pkgname-$pkgver"
+  patch -p1 < "$srcdir/capstan-hide-accents.patch"
+}
+
+check() {
+  cd "$_pkgname-$pkgver"
+  # no Wayland needed: swipe / accent helpers only
+  cc -std=gnu99 -Wall -o test_capstan capstan.c tests/test_capstan.c
+  ./test_capstan
+}
+
+build() {
+  cd "$_pkgname-$pkgver"
+  # scdoc is not available in the build root; build the binary only.
+  make LAYOUT=mobintl PREFIX=/usr wvkbd-mobintl
+}
+
+package() {
+  cd "$_pkgname-$pkgver"
+  install -Dm755 wvkbd-mobintl "$pkgdir/usr/bin/wvkbd-mobintl"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm755 "$srcdir/capstan-osk" "$pkgdir/usr/bin/capstan-osk"
+}

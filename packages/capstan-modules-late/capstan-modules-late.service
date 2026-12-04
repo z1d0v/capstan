@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Capstan: load non-UI kernel modules moved out of the initramfs (after Hyprland starts)
+Documentation=file:///usr/lib/capstan/modules-late.list
+After=systemd-modules-load.service capstan-sway.service capstan-hyprland.service
+ConditionPathExists=/usr/lib/capstan/modules-late.list
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/capstan-modules-late
+ExecStartPost=-/usr/bin/capstan-accel-off
+ExecStartPost=-/usr/bin/capstan-hw-power apply
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

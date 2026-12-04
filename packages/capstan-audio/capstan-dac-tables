@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+# capstan-dac-tables -- load the CXD3778GF volume/tone tables into the driver's
+# /proc interface, the same way Android's `dacdat auto icx1298 0x400000 <v>` does.
+#
+# The table files themselves are Sony's and are NOT shipped
+# with this script; they are installed separately into TABLE_DIR.
+#
+# Format (from cxd3778gf_table.c write_table/check_data and dacdat disasm):
+#   file = payload (exact driver table size) + u32le sum(bytes) + u32le xor
+#          where xor ^= byte << (8*(i%4)).  The whole file is written verbatim,
+#          starting at offset 0, in ONE open().  The driver holds a global mutex
+#          from the first write (pos 0) until the last byte arrives, so a short
+#          write would leave the audio driver locked until reboot -> we validate
+#          everything first and write each file with a single write().
+#
+#   ovt     <- ov_1298.tbl      (15730+8)   [std]   or ov_1298_cew.tbl     [cew]
+#   ovt_dsd <- ov_dsd_1298.tbl  (6292+8)    [std]   or ov_dsd_1298_cew.tbl [cew]
+#   tct     <- tc_1298.tbl      (960+8)     (same for both)
+#   dgt, tct_nh, tct_sg, tct_snw510: not loaded by Android on 1298 (kernel defaults).
+#   ovt_se_dsd <- se_dsd_1298.tbl (6534+8), optional: the SE native DSD table of the Capstan codec module
+#          (0004 v2; Sony's stock NW-WM1 SE DSD rows, M1->M2 transform verified identical on BTL DSD, see INSTALL).
+#          std variant only (no CEW SE DSD table exists; with cew a previously loaded one is dropped). Loaded only
+#          when the node exists and the file is there; a bad or missing file never blocks the Sony tables.
+#
+# Usage: capstan-dac-tables [--check] [--variant std|cew]
+import os
+import sys
+import struct
+import argparse
+
+PROC = "/proc/icx_audio_cxd3778gf_data"
+TABLE_DIR = os.environ.get("CAPSTAN_DAC_DIR", "/var/lib/capstan/dac")
+SIZES = {"ovt": 5*121*13*2, "ovt_dsd": 4*121*13, "tct": 3*320, "ovt_se_dsd": 6*121*5 + 6*121*4}
+SE_DSD_FILES = {"std": "se_dsd_1298.tbl", "cew": None}   # cew: Sony retuned the M2 CEW tables (not the WM1 CEW
+                                                         # ones), so no SE DSD table can be derived for it
+SE_DSD_LOADED = "/sys/module/snd_soc_cxd3778gf/parameters/dsd_se_table_loaded"
+SE_DSD_PHV_MAX = 0xE4                     # = the highest SE PCM PHV (SE_PCM_HG); the module caps lower
+FILES = {
+    "std": {"ovt": "ov_1298.tbl",     "ovt_dsd": "ov_dsd_1298.tbl",     "tct": "tc_1298.tbl"},
+    "cew": {"ovt": "ov_1298_cew.tbl", "ovt_dsd": "ov_dsd_1298_cew.tbl", "tct": "tc_1298.tbl"},
+}
+ORDER = ("ovt", "ovt_dsd", "tct")          # same order as dacdat
+
+def log(*a): print("capstan-dac-tables:", *a, file=sys.stderr, flush=True)
+
+def validate(node, path):
+    d = open(path, "rb").read()
+    want = SIZES[node] + 8
+    if len(d) != want:
+        raise ValueError(f"{path}: size {len(d)} != {want}")
+    p = d[:-8]
+    s, x = struct.unpack("<II", d[-8:])
+    cs = sum(p) & 0xffffffff
+    cx = 0
+    for i, b in enumerate(p):
+        cx ^= b << (8 * (i & 3))
+    if cs == 0 or cs != s or cx != x:
+        raise ValueError(f"{path}: checksum mismatch sum {cs:#x}/{s:#x} xor {cx:#x}/{x:#x}")
+    if node == "ovt":
+        for e in range(2):              # index 0 of every table must be silent
+            for t in range(13):
+                r = p[((e*13+t)*121)*5:][:5]
+                if not ((r[0] == 0x33 and r[1] == 0x33) or r[3] == 0):
+                    raise ValueError(f"{path}: eff{e} table{t} vol0 not muted: {r.hex()}")
+    if node == "ovt_se_dsd":                # same checks as the module's cxd3778gf_se_dsd_table_check()
+        a, b = p[:6*121*5], struct.unpack(f"<{6*121}I", p[6*121*5:])
+        for t in range(6):
+            pf = pp = pc = 0
+            for v in range(121):
+                r = a[(t*121+v)*5:][:5]; f = b[t*121+v]
+                if (v == 0 and (f != 0 or r[3] > 4)) or f > 32768 or r[3] > SE_DSD_PHV_MAX or r[4] > 3 \
+                        or f < pf or r[3] < pp or r[4] < pc:
+                    raise ValueError(f"{path}: slot {t} vol {v} out of range or not monotonic")
+                pf, pp, pc = f, r[3], r[4]
+    if node == "ovt_dsd":
+        v = struct.unpack(f"<{len(p)//4}I", p)
+        if any(v[t*121] != 0 for t in range(13)) or max(v) > 32768:
+            raise ValueError(f"{path}: DSD table vol0 not 0 or value > 32768")
+    return d
+
+def load(node, data):
+    target = os.path.join(PROC, node)
+    fd = os.open(target, os.O_RDWR)       # dacdat uses O_RDWR
+    try:
+        n = os.write(fd, data)            # one write from pos 0
+    finally:
+        os.close(fd)
+    if n != len(data):
+        raise OSError(f"{target}: short write {n}/{len(data)} (driver may be locked; reboot)")
+    with open(target, "rb") as f:         # read_table returns the payload only
+        back = f.read()
+    if back != data[:-8]:
+        raise OSError(f"{target}: read-back mismatch")
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--variant", default=os.environ.get("CAPSTAN_DAC_VARIANT", "std"), choices=FILES)
+    ap.add_argument("--check", action="store_true", help="validate files only, write nothing")
+    a = ap.parse_args()
+    if not a.check and not os.path.isdir(PROC):
+        log(f"{PROC} missing (cxd3778gf not loaded?)"); return 1
+    blobs = {}
+    for node in ORDER:                     # validate ALL before touching /proc
+        blobs[node] = validate(node, os.path.join(TABLE_DIR, FILES[a.variant][node]))
+    log(f"variant {a.variant}: all tables valid")
+    if a.check:
+        load_se_dsd(a.variant, True)
+        return 0
+    for node in ORDER:
+        load(node, blobs[node]); log(f"{node}: loaded {len(blobs[node])} bytes, read-back OK")
+    load_se_dsd(a.variant, False)
+    return 0
+
+
+def se_dsd_clear():
+    """Make the module drop a loaded SE DSD table: a well-formed blob its check rejects (vol 0 fader != 0) zeroes the
+    table and sets dsd_se_table_loaded=0 (capstan-sys then keeps 3.5 mm on DSD-to-PCM). No read-back: it is zeroed."""
+    pay = bytearray(SIZES["ovt_se_dsd"]); pay[6*121*5] = 1
+    cx = 0
+    for i, b in enumerate(pay):
+        cx ^= b << (8 * (i & 3))
+    fd = os.open(os.path.join(PROC, "ovt_se_dsd"), os.O_RDWR)
+    try:
+        os.write(fd, bytes(pay) + struct.pack("<II", sum(pay) & 0xffffffff, cx))
+    finally:
+        os.close(fd)
+
+
+def load_se_dsd(variant, check):
+    """Optional SE native DSD table. Never fatal: without it the module keeps SE DSD silent (stock behaviour)."""
+    node = os.path.join(PROC, "ovt_se_dsd")
+    if SE_DSD_FILES.get(variant) is None:
+        try:
+            if not check and os.path.exists(node) and open(SE_DSD_LOADED).read().strip() == "1":
+                se_dsd_clear(); log(f"ovt_se_dsd: none for variant {variant}; loaded table dropped")
+        except OSError as e:
+            log(f"ovt_se_dsd: {e}")
+        return
+    path = os.path.join(TABLE_DIR, SE_DSD_FILES[variant])
+    if not os.path.exists(path):
+        return
+    try:
+        blob = validate("ovt_se_dsd", path)
+    except Exception as e:
+        log(f"ovt_se_dsd: {e} (not loaded)"); return
+    if check:
+        log("ovt_se_dsd: valid"); return
+    if not os.path.exists(node):
+        log("ovt_se_dsd: the codec module has no SE DSD node (stock module), skipped"); return
+    try:
+        load("ovt_se_dsd", blob); log(f"ovt_se_dsd: loaded {len(blob)} bytes, read-back OK")
+    except Exception as e:
+        log(f"ovt_se_dsd: {e}")
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        log("ERROR:", e); sys.exit(1)

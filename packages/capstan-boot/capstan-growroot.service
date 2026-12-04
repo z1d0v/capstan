@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=First-boot microSD partition setup (AM2ROOT grow and optional AM2MUSIC creation)
+ConditionPathExists=!/var/lib/capstan/growroot.done
+After=systemd-remount-fs.service local-fs.target
+Before=systemd-user-sessions.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/capstan-growroot
+[Install]
+WantedBy=multi-user.target

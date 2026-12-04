@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Capstan live spectrum feed (socket)
+
+[Socket]
+ListenStream=%t/capstan-levels.sock
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

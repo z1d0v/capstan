@@ -1,0 +1,244 @@
+From 89536abee488b5ec0b5b0c8c0aaaad867f5c52c9 Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 17:36:10 +0000
+Subject: [PATCH 31/60] debug: ramcon RAM earlycon and head.S boot markers for
+ UART-less NW-WM1AM2 bring-up
+
+---
+ arch/arm64/Kconfig.debug             |   9 ++
+ arch/arm64/kernel/head.S             |  27 ++++++
+ drivers/tty/serial/Kconfig           |   8 ++
+ drivers/tty/serial/Makefile          |   1 +
+ drivers/tty/serial/earlycon-ramcon.c | 127 +++++++++++++++++++++++++++
+ 5 files changed, 172 insertions(+)
+ create mode 100644 drivers/tty/serial/earlycon-ramcon.c
+
+diff --git a/arch/arm64/Kconfig.debug b/arch/arm64/Kconfig.debug
+index 265c44610..6bdea20d9 100644
+--- a/arch/arm64/Kconfig.debug
++++ b/arch/arm64/Kconfig.debug
+@@ -21,3 +21,12 @@ config ARM64_RELOC_TEST
+ 	tristate "Relocation testing module"
+ 
+ source "drivers/hwtracing/coresight/Kconfig"
++
++config CAPSTAN_BOOT_MARKER_PA
++	hex "Physical address for early head.S boot markers (0 = off)"
++	default 0x0
++	help
++	  If not 0, the primary CPU stores 8-byte progress markers at this
++	  physical address while the MMU is still off (entered with the MMU
++	  off only, e.g. via kexec). Debug aid for boards without a UART.
++
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+index ca04b338c..bbc05bcc3 100644
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -82,9 +82,35 @@
+ 	 *  x20        primary_entry() .. __primary_switch()    CPU boot mode
+ 	 *  x21        primary_entry() .. start_kernel()        FDT pointer passed at boot in x0
+ 	 */
++
++#if CONFIG_CAPSTAN_BOOT_MARKER_PA
++	/* Capstan: 8-byte progress marker at a fixed physical address; MMU-off entry only (x19 == 0). */
++	.macro	capstan_mark, off, val
++	cbnz	x19, .Lcapstan_mark_skip\@
++	mov_q	x8, CONFIG_CAPSTAN_BOOT_MARKER_PA + \off
++	mov_q	x9, \val
++	str	x9, [x8]
++	dsb	sy
++.Lcapstan_mark_skip\@:
++	.endm
++#else
++	.macro	capstan_mark, off, val
++	.endm
++#endif
++
+ SYM_CODE_START(primary_entry)
+ 	bl	record_mmu_state
+ 	bl	preserve_boot_args
++	capstan_mark 0x00, 0x3144414548383136	// "618HEAD1": entered head.S
++#if CONFIG_CAPSTAN_BOOT_MARKER_PA
++	cbnz	x19, 2f
++	mov_q	x8, CONFIG_CAPSTAN_BOOT_MARKER_PA + 0x08
++	str	x21, [x8]			// FDT address as passed in x0
++	mrs	x9, CurrentEL
++	str	x9, [x8, #8]
++	dsb	sy
++2:
++#endif
+ 
+ 	adrp	x1, early_init_stack
+ 	mov	sp, x1
+@@ -127,6 +153,7 @@ SYM_CODE_START(primary_entry)
+ 	 * the TCR will have been set.
+ 	 */
+ 	bl	__cpu_setup			// initialise processor
++	capstan_mark 0x18, 0x3244414548383136	// "618HEAD2": EL set up, __cpu_setup done
+ 	b	__primary_switch
+ SYM_CODE_END(primary_entry)
+ 
+diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
+index 2b9c8b39d..83c03929d 100644
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -85,6 +85,14 @@ config SERIAL_EARLYCON_SEMIHOST
+ 	  This is enabled with "earlycon=smh" on the kernel command line.
+ 	  The console is enabled when early_param is processed.
+ 
++config SERIAL_EARLYCON_RAMCON
++	bool "Early console in a reserved RAM window (ramcon)"
++	select SERIAL_EARLYCON
++	help
++	  earlycon=ramcon,<phys>[,nonce] writes the console into a reserved RAM
++	  window, for boards without a reachable UART. The window survives a warm
++	  reset and can be read by the next kernel. If unsure, say N.
++
+ config SERIAL_EARLYCON_RISCV_SBI
+ 	bool "Early console using RISC-V SBI"
+ 	depends on RISCV_SBI
+diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
+index a2ccbc508..4fbfc98ff 100644
+--- a/drivers/tty/serial/Makefile
++++ b/drivers/tty/serial/Makefile
+@@ -9,6 +9,7 @@ serial_base-y := serial_core.o serial_base_bus.o serial_ctrl.o serial_port.o
+ obj-$(CONFIG_SERIAL_EARLYCON) += earlycon.o
+ obj-$(CONFIG_SERIAL_EARLYCON_SEMIHOST) += earlycon-semihost.o
+ obj-$(CONFIG_SERIAL_EARLYCON_RISCV_SBI) += earlycon-riscv-sbi.o
++obj-$(CONFIG_SERIAL_EARLYCON_RAMCON) += earlycon-ramcon.o
+ 
+ # These Sparc drivers have to appear before others such as 8250
+ # which share ttySx minor node space.  Otherwise console device
+diff --git a/drivers/tty/serial/earlycon-ramcon.c b/drivers/tty/serial/earlycon-ramcon.c
+new file mode 100644
+index 000000000..fc36fb922
+--- /dev/null
++++ b/drivers/tty/serial/earlycon-ramcon.c
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ramcon: an earlycon that writes console output into a fixed, reserved RAM window instead of a UART.
++ *
++ * Capstan (Sony NW-WM1AM2) debug aid: the board has no reachable UART, and the kexec'd 6.18 kernel can hang before
++ * any driver comes up. The window sits in memory the Sony 5.4 kernel reserves (no-map) and never touches, so 5.4
++ * can read it after the board resets (warm reset: DRAM keeps its contents).
++ *
++ *   earlycon=ramcon,0x94300000[,NONCE]      (window: RAMCON_SIZE bytes from that physical address)
++ *
++ * Layout: page 0 = header (struct ramcon_hdr) + a small ring used while only the earlycon fixmap page is mapped;
++ * from early_initcall on, the rest of the window (page 1 .. RAMCON_SIZE) is ioremapped and used as the main ring.
++ * All accesses are Device-nGnRE writes, followed by a barrier, so nothing sits in a cache when the board resets.
++ */
++#include <linux/console.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/serial_core.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++
++#define RAMCON_MAGIC	0x314e4352	/* "RCN1" */
++#define RAMCON_SIZE	0x3f000		/* header page + main ring; the page after it holds the head.S markers */
++#define RAMCON_EARLY	0x100		/* early ring starts here in page 0 */
++
++struct ramcon_hdr {			/* little endian, read by the 5.4 dump tool */
++	u32 magic;
++	u32 hdr_size;
++	u32 early_off, early_size, early_head, early_total;
++	u32 main_off, main_size, main_head, main_total;
++	u32 phase;			/* 1 = early ring, 2 = main ring */
++	u32 writes;
++	char nonce[48];
++};
++
++static void __iomem *rc_page, *rc_main;
++static phys_addr_t rc_pa;
++static struct ramcon_hdr rc;
++static DEFINE_RAW_SPINLOCK(rc_lock);
++
++static void rc_sync_hdr(void)
++{
++	const u32 *src = (const u32 *)&rc;
++	int i;
++
++	/* skip the nonce after setup: only the counters change */
++	for (i = 0; i < offsetof(struct ramcon_hdr, nonce) / 4; i++)
++		writel_relaxed(src[i], rc_page + i * 4);
++}
++
++static void rc_put(void __iomem *base, u32 size, u32 *head, u32 *total, const char *s, unsigned int n)
++{
++	while (n--) {
++		writeb_relaxed(*s++, base + *head);
++		if (++*head >= size)
++			*head = 0;
++		(*total)++;
++	}
++}
++
++static void ramcon_write(struct console *con, const char *s, unsigned int n)
++{
++	unsigned long flags;
++
++	if (!rc_page)
++		return;
++	raw_spin_lock_irqsave(&rc_lock, flags);
++	if (rc_main)
++		rc_put(rc_main, rc.main_size, &rc.main_head, &rc.main_total, s, n);
++	else
++		rc_put(rc_page + rc.early_off, rc.early_size, &rc.early_head, &rc.early_total, s, n);
++	rc.writes++;
++	rc_sync_hdr();
++	mb();
++	raw_spin_unlock_irqrestore(&rc_lock, flags);
++}
++
++static int __init early_ramcon_setup(struct earlycon_device *device, const char *opt)
++{
++	struct uart_port *port = &device->port;
++	int i;
++
++	if (!port->membase || (port->mapbase & ~PAGE_MASK))
++		return -ENODEV;
++	rc_pa = port->mapbase;
++	rc_page = port->membase;
++	memset(&rc, 0, sizeof(rc));
++	rc.magic = RAMCON_MAGIC;
++	rc.hdr_size = sizeof(rc);
++	rc.early_off = RAMCON_EARLY;
++	rc.early_size = PAGE_SIZE - RAMCON_EARLY;
++	rc.main_off = PAGE_SIZE;
++	rc.main_size = RAMCON_SIZE - PAGE_SIZE;
++	rc.phase = 1;
++	if (opt)
++		strscpy(rc.nonce, opt, sizeof(rc.nonce));
++	for (i = 0; i < sizeof(rc.nonce); i++)
++		writeb_relaxed(rc.nonce[i], rc_page + offsetof(struct ramcon_hdr, nonce) + i);
++	rc_sync_hdr();
++	mb();
++	device->con->write = ramcon_write;
++	return 0;
++}
++EARLYCON_DECLARE(ramcon, early_ramcon_setup);
++
++/* Switch to the big ring as soon as ioremap works. */
++static int __init ramcon_main_init(void)
++{
++	void __iomem *m;
++	unsigned long flags;
++
++	if (!rc_page)
++		return 0;
++	m = ioremap(rc_pa + rc.main_off, rc.main_size);
++	if (!m)
++		return 0;
++	raw_spin_lock_irqsave(&rc_lock, flags);
++	rc_main = m;
++	rc.phase = 2;
++	rc_sync_hdr();
++	mb();
++	raw_spin_unlock_irqrestore(&rc_lock, flags);
++	pr_info("ramcon: main ring %u bytes at %pa+0x%x\n", rc.main_size, &rc_pa, rc.main_off);
++	return 0;
++}
++early_initcall(ramcon_main_init);

@@ -1,0 +1,37 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Default Capstan session: sway with the wlroots pixman renderer at output scale 2. capstan-sway.service (system
+# unit, runs as the session user), capstan-start-sway and the session config in /usr/share/capstan/sway/config
+# (local additions: ~/.config/sway/config.d/). Choose between this and capstan-session-hyprland with
+# `capstan-sys session compositor sway|hyprland` (takes effect at the next session start).
+# 0.1.0-4: set Environment=NO_AT_BRIDGE=1 in capstan-sway.service and capstan-start-sway
+#          so GTK3 apps do not D-Bus-activate at-spi-bus-launcher and a second dbus-broker at boot.
+# 0.7.0-2: export persistent MESA_SHADER_CACHE_DIR when WLR_RENDERER=gles2 (etnaviv).
+# 0.7.0-1 (Capstan 0.7.0): release version, was 0.1.0-4; same files as 0.1.0-4.
+pkgname=capstan-session-sway
+pkgver=0.7.0
+pkgrel=2
+pkgdesc="Capstan sway session (capstan-sway.service, capstan-start-sway, pixman renderer, scale 2)"
+arch=('any')
+license=('MIT')
+# capstan-sway by name: a plain 'sway' dependency would resolve to Arch Linux ARM's full build.
+depends=('capstan-session' 'capstan-platform' 'capstan-sway' 'seatd' 'dbus')
+optdepends=('capstan-theme: theme colours (sway.conf) and the wallpaper units'
+            'capstan-splash: boot splash, ended by sway'"'"'s first frame'
+            'foot: terminal on Super+Return')
+install=capstan-session-sway.install
+source=('capstan-start-sway' 'capstan-sway.service' 'config' '50-capstan-gles.conf.example' 'LICENSE')
+sha256sums=('4e8c043d7ecafcc31a2a5d282967f9e169076b2c4a4bec43e693ea7ae23fa5b0'
+            '186f583e6f0f3add27fc1c33434e576777931c20e0f1824a236c0ab94d33eaeb'
+            '1f5425abfd2313c9bbd90a190f0fa1d1cd89bb0b015d4a63f023bddaefd74aa0'
+            'bb6bbff5fbdc670c2c9872b8667c01f5b6ee2f360ba2e48cc23f0e0e6501e10d'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+package() {
+  install -Dm755 capstan-start-sway "$pkgdir/usr/bin/capstan-start-sway"
+  install -Dm644 capstan-sway.service "$pkgdir/usr/lib/systemd/system/capstan-sway.service"
+  install -Dm644 config "$pkgdir/usr/share/capstan/sway/config"
+  install -d "$pkgdir/usr/share/capstan/sway/config.d"
+  install -Dm644 50-capstan-gles.conf.example "$pkgdir/usr/share/doc/$pkgname/50-capstan-gles.conf.example"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

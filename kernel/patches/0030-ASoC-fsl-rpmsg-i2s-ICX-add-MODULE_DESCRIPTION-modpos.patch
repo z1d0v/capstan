@@ -1,0 +1,32 @@
+From 1d3b11bdeb55116952392880aad1ff139769cded Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 16:20:40 +0000
+Subject: [PATCH 30/60] ASoC: fsl: rpmsg-i2s ICX: add MODULE_DESCRIPTION
+ (modpost)
+
+---
+ sound/soc/fsl/imx-i2s-rpmsg-icx.c | 1 +
+ sound/soc/fsl/imx-pcm-rpmsg-icx.c | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/sound/soc/fsl/imx-i2s-rpmsg-icx.c b/sound/soc/fsl/imx-i2s-rpmsg-icx.c
+index d84cca1d9..b5002ed29 100755
+--- a/sound/soc/fsl/imx-i2s-rpmsg-icx.c
++++ b/sound/soc/fsl/imx-i2s-rpmsg-icx.c
+@@ -191,5 +191,6 @@ static void __exit i2s_rpmsg_exit(void)
+ module_init(i2s_rpmsg_init);
+ module_exit(i2s_rpmsg_exit);
+ 
++MODULE_DESCRIPTION("NW-WM1AM2 rpmsg-i2s (LPA) M7 audio channel");
+ MODULE_LICENSE("GPL v2");
+ MODULE_SOFTDEP("pre: snd-soc-fsl-rpmsg-i2s-icx");
+diff --git a/sound/soc/fsl/imx-pcm-rpmsg-icx.c b/sound/soc/fsl/imx-pcm-rpmsg-icx.c
+index c61d11f46..80ec1cd51 100755
+--- a/sound/soc/fsl/imx-pcm-rpmsg-icx.c
++++ b/sound/soc/fsl/imx-pcm-rpmsg-icx.c
+@@ -809,4 +809,5 @@ int imx_rpmsg_platform_register(struct device *dev)
+ }
+ EXPORT_SYMBOL_GPL(imx_rpmsg_platform_register);
+ 
++MODULE_DESCRIPTION("NW-WM1AM2 rpmsg-i2s (LPA) PCM platform");
+ MODULE_LICENSE("GPL");

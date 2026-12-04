@@ -1,0 +1,51 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Live 12-band spectrum feed for the player's spectrum page. A user service, socket-activated: it starts when the
+# page connects, enables MPD's "levels" pipe output (a passive copy of the stream) only while a client is
+# connected and the panel is on, and exits 15 s after the last client leaves. Built here from capstan-levels.c.
+# 0.8.0-1 (Capstan 0.8.0): first release from this repository, built from source (was 0.1.0-3 in capstan-deck, a committed
+#   static musl binary); now gcc with makepkg's flags, dynamically linked.
+#   Compared with 0.1.0-3, fewer wakeups, same feed. Playing: one wakeup per frame (~30/s at the player's 30 Hz, was ~110/s: one per
+#   tap datagram), the tap reads 4 KiB per wakeup (~43/s, was ~87/s), and the 4096-point spectrum is a 2048-point
+#   complex FFT of the real signal (same bins, within 0.002 of a direct DFT). Silent with the page open (paused):
+#   no 1 s timer (hold / screen changes arrive by inotify) and the MPD re-assert backs off 10 s -> 60 s (was every
+#   10 s); a new client re-asserts at once. Socket activation, the panel-off hold and the 15 s idle exit unchanged
+#   (the idle time now counts from the moment the last client leaves, also after a long quiet spell).
+# 0.8.0-2 (SH-58): the Scope waveform. A client that sends "wave N" (64..1024; bare "wave" = 512; "wave 0"/"off" ends
+#   it) gets "wave": [N values -1..1, 3 decimals] in its frames: the bands' mono (L+R)/2 tap (pre-volume), the latest
+#   21 ms averaged per bucket. Per client, ends with the connection; a bad size gets an {"error": ...} line. Nothing is
+#   computed while no client asked, and other clients' frames are byte-identical to 0.8.0-1. Read-only as before.
+pkgname=capstan-levels
+pkgver=0.8.0
+pkgrel=2
+pkgdesc="Capstan live spectrum feed for the player (MPD pipe tap, socket-activated, idle when unused)"
+arch=('aarch64')
+license=('MIT')
+depends=('glibc')
+makedepends=('gcc')
+optdepends=('capstan-mpd: the MPD that loads the levels output (include_optional /etc/capstan/mpd/levels.conf)')
+backup=('etc/capstan/mpd/levels.conf')
+source=('capstan-levels.c' 'capstan-levels.service' 'capstan-levels.socket' 'capstan-levels.tmpfiles'
+        'mpd-levels.conf' 'LICENSE')
+sha256sums=('e6d172422da24bc3f958f418b4bd8e5702de10f566807e193b3ec91da7871a9b'
+            '9d46c8e020d067c0b169cb5cb4265e30c629f08cdc72a73b2fe7b2a24e4a73c5'
+            'c6e0f60928df1d062c99bf9d1c115c5b385445b819d93a7854b1ad75c6957ac6'
+            '65dd90c5e2a44e50a1b988d7c164297d93b6db42bdae5ea5ec981509b7b86977'
+            '05b30967ab1b93a98d4026e8c7a7484391ccbe228e4864bcb2f4cbcda4d58dd0'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+build() {
+  # shellcheck disable=SC2086  # makepkg's flag strings are meant to split
+  ${CC:-gcc} $CPPFLAGS $CFLAGS -Wall -Wextra -Wno-format-truncation $LDFLAGS -o capstan-levels capstan-levels.c -lm
+}
+
+package() {
+  install -Dm755 capstan-levels "$pkgdir/usr/bin/capstan-levels"
+  install -Dm644 capstan-levels.socket "$pkgdir/usr/lib/systemd/user/capstan-levels.socket"
+  install -Dm644 capstan-levels.service "$pkgdir/usr/lib/systemd/user/capstan-levels.service"
+  install -d "$pkgdir/usr/lib/systemd/user/sockets.target.wants"
+  ln -s ../capstan-levels.socket "$pkgdir/usr/lib/systemd/user/sockets.target.wants/capstan-levels.socket"
+  install -Dm644 capstan-levels.tmpfiles "$pkgdir/usr/lib/tmpfiles.d/capstan-levels.conf"
+  install -Dm644 mpd-levels.conf "$pkgdir/etc/capstan/mpd/levels.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

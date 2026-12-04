@@ -1,0 +1,30 @@
+From d6cd1b2968d2305e67bd9dcb71015683c9edf4be Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 23:44:48 +0000
+Subject: [PATCH 40/60] arm64: dts: imx8mp-icx1298: touchscreen inverted X and
+ Y, as Sony 5.4
+
+Sony's 5.4 cyttsp5_mt node sets cy,flags = <0x30> (CY_MT_FLAG_INV_X |
+CY_MT_FLAG_INV_Y): the driver mirrors both axes of the controller's report
+(x = max_x - x, y = max_y - y). The upstream cyttsp5 node had neither, so on
+6.18 swipes up/down came out reversed; X is mirrored the same way.
+Add touchscreen-inverted-x/-y (touchscreen_report_pos, 0..719 x 0..1279).
+---
+ arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 28070d366..95ecadbab 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -680,6 +680,10 @@ touchscreen@24 {
+ 		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
+ 		reset-gpios = <&gpio1 10 GPIO_ACTIVE_LOW>;
+ 		vdd-supply = <&reg_3v3_vext>;
++		/* Sony 5.4 cyttsp5_mt: cy,flags = <0x30> (CY_MT_FLAG_INV_X | CY_MT_FLAG_INV_Y); the controller reports
++		 * from the bottom-right corner, so both axes are mirrored to put (0,0) at the top left of the panel. */
++		touchscreen-inverted-x;
++		touchscreen-inverted-y;
+ 	};
+ 
+ 	/* LM3630A: present on early boards only (Sony rev 5 disables it). */

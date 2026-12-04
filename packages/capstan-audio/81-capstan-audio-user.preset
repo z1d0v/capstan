@@ -1,0 +1,2 @@
+# capstan-audio user units, enabled for every Capstan user (`systemctl --global preset-all` at image build).
+enable capstan-dsp-restore.service

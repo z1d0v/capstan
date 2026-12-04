@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to Capstan are documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.8.0] - 2026-12-04
+
+Initial public release of Capstan for the Sony NW-WM1AM2 and NW-WM1ZM2.
+
+### Added
+- **Six built-in themes:** Modern (default, dark and bright modes), Midnight
+  Gold, Tokyo Night, Atlas Liner, Sage Bureau, and Washi — all frameless with
+  sentence-case typography, custom SIL OFL fonts, and original CC0 artwork.
+- **Per-theme boot splashes:** Every theme ships its own splash pack with
+  accent-matched progress bar and root-fs boot timing pacing, falling back to
+  Modern's dark Capstan splash (`fallback-modern.pack`).
+- **Live spectrum & waveform visualizers:** Socket-activated `capstan-levels`
+  service with per-theme visualizer styles, including real 512-point waveform
+  rendering for Scope, parked when paused or idle.
+- **System-wide touch gestures:** Unified top-edge swipe down to Quick Settings
+  across every Capstan app (`capstan_ui.shadepull`), bottom-edge swipe up to
+  Home, and swipe-down refresh on Wi-Fi and library views.
+- **Streaming integration:** Optional `capstan-stream` integration in Home and
+  Settings (TIDAL & Qobuz account status, in-app login, per-service quality,
+  and independent stream DSEE toggle) without reading credential files from
+  the shell.
+- **Linux 6.18 patch series (60 patches):** NXP `lf-6.18.37-2.1.0` support for
+  ICX1298 including CXD3778GF native DSD, PIO MD6000 FPGA loading, SDMA
+  runtime suspend, BQ25898 Direct DC control, Type-C detach hardening, and
+  Bluetooth NVM MAC programming.
+- **Audio & power refinements:** Direct DC battery bypass with 40%→60%
+  maintenance top-up guard, Quiet/Studio power profile, and `capstan-boot`
+  deferred-start UI readiness (`capstan-ui-ready`).
+
+### Changed
+- **Independent brand identity:** Removed all Sony/Walkman logos and marks from
+  boot splashes, device packages, themes, and the live UI (replaced with
+  Capstan's geometric capstan/pinch-roller emblem); renamed USB product strings
+  to `"Capstan Audio Player"` and the compatibility effects package to
+  `capstan-effects-am2`.
+- **Per-package versioning:** Individual packages advance only when modified,
+  tracked in `image/MANIFEST` and verified in CI.
+- **Consolidated UI tree:** First-party deck apps (`ui/`) live directly in the
+  main repository alongside system packages and CI.
+
+## [0.7.0] - 2026-11-30
+
+### Added
+- Internal eMMC rootfs support (`PARTLABEL=userdata`) with microSD rescue card
+  fallback and ~11 s boot to first UI frame.
+- Idle DAC standby and instant wake-on-playback via `capstan-audio` socket.
+- `capstan-radio-autooff` idle timers for Wi-Fi and Bluetooth, plus `iwd`
+  regulatory domain selection.
+- Hardware-accelerated pixman `sway` 1.12 session as the default compositor
+  (with Hyprland retained as an optional fallback).
+
+## [0.6.0] - 2026-11-28
+
+### Added
+- Core Arch Linux ARM OS milestone for the Sony NW-WM1AM2: bit-perfect
+  CXD3778GF 3.5 mm / 4.4 mm routing, safe startup volume cap, unplug-to-pause,
+  native DSD, modular `capstan-dsp` chain, BlueALSA A2DP audio, on-device
+  library indexer, reproducible `boot.img` / rootfs builders, and owner-side
+  `capstan-firmware-extract` tooling.

@@ -1,0 +1,12 @@
+# ~/.config/capstan-player/path.conf
+# stage=b is bit-perfect: MPD talks to ALSA hw: with hardware volume, DSP off.
+# stage=a is the processed / Pulse path.
+stage=b
+pcm=hw:0,0
+jack=4.4mm
+
+# Optional music card: a FAT/exFAT volume UUID, or a mount path. If unset,
+# $CAPSTAN_MUSIC_CARD is read, then a removable/exFAT/vfat volume under
+# /run/media/$USER or /media/$USER that contains Music, then leftover
+# Android /storage/<uuid> mounts. With no card, the internal library is used.
+# music_card=0000-C0DE

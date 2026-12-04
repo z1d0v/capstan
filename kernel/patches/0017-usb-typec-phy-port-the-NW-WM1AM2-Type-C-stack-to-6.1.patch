@@ -1,0 +1,904 @@
+From d3007c939d2a6558c8f03d3d50874653dcba703a Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:44:28 +0000
+Subject: [PATCH 17/60] usb: typec, phy: port the NW-WM1AM2 Type-C stack to
+ 6.18 (build only)
+
+- tcpm_icx: VDO() takes the SVDM version (0, as 5.4 sent), altmode
+  .enter gets the optional VDO (ignored, as on 5.4), power-supply
+  usb_types as a bitmask, local USB_PD_EXT_SDB_PPS_EVENTS
+- fusb307_icx: keeps the 5.4 TCPCI register macros in tcpci_icx.h
+  (6.18 reworked them into GENMASK fields), single-argument probe, void
+  remove, no legacy GPIO headers; fix log calls with missing arguments
+- cbtu02043-icx-switch: typec_switch_dev provider API, void remove
+- fusb251: single-argument probe, void remove, log argument fixes
+- phy-generic-icx: own copy of the extended 5.4 usb_phy_generic, DT
+  only (drops the unused legacy-GPIO platform-data path), void remove
+- Kconfig/Makefile entries as on 5.4 (TCPM_ICX depends on POWER_SUPPLY
+  and EXTCON instead of selecting them, to avoid Kconfig loops)
+
+State machines, timings and sysfs are unchanged. Not wired in the DT:
+5.4 also patched dwc3 (shes,nop-phy) and the i.MX8MQ USB3 PHY (extcon,
+vbus-power-source); those core changes are not ported yet.
+---
+ drivers/usb/phy/Kconfig                      |   9 ++
+ drivers/usb/phy/Makefile                     |   1 +
+ drivers/usb/phy/phy-generic-icx.c            |  77 +++++-----
+ drivers/usb/typec/Kconfig                    |   2 +
+ drivers/usb/typec/Makefile                   |   2 +
+ drivers/usb/typec/mux/Kconfig                |  11 ++
+ drivers/usb/typec/mux/Makefile               |   1 +
+ drivers/usb/typec/mux/cbtu02043-icx-switch.c |  10 +-
+ drivers/usb/typec/protector/Makefile         |   1 -
+ drivers/usb/typec/protector/fusb251.c        |  15 +-
+ drivers/usb/typec/tcpm/Kconfig               |  26 ++++
+ drivers/usb/typec/tcpm/Makefile              |   2 +
+ drivers/usb/typec/tcpm/fusb307_icx.c         |  27 ++--
+ drivers/usb/typec/tcpm/tcpci_icx.h           | 141 +++++++++++++++++++
+ drivers/usb/typec/tcpm/tcpm_icx.c            |  47 ++++---
+ 15 files changed, 285 insertions(+), 87 deletions(-)
+ create mode 100644 drivers/usb/typec/tcpm/tcpci_icx.h
+
+diff --git a/drivers/usb/phy/Kconfig b/drivers/usb/phy/Kconfig
+index d8d403452..7d71f0c01 100644
+--- a/drivers/usb/phy/Kconfig
++++ b/drivers/usb/phy/Kconfig
+@@ -46,6 +46,15 @@ config NOP_USB_XCEIV
+ 	  built-in with usb ip or which are autonomous and doesn't require any
+ 	  phy programming such as ISP1x04 etc.
+ 
++config NOP_USB_XCEIV_ICX
++	tristate "NOP USB transceiver with VBUS-current extcon, Sony ICX"
++	depends on USB_GADGET || !USB_GADGET # if USB_GADGET=m, NOP can't be built-in
++	select USB_PHY
++	select EXTCON
++	help
++	  Sony's nop USB PHY variant: reports the gadget's configured VBUS
++	  current through extcon to the BQ25898 charger driver.
++
+ config AM335X_CONTROL_USB
+ 	tristate
+ 
+diff --git a/drivers/usb/phy/Makefile b/drivers/usb/phy/Makefile
+index ceae46c53..d93f34dbd 100644
+--- a/drivers/usb/phy/Makefile
++++ b/drivers/usb/phy/Makefile
+@@ -10,6 +10,7 @@ obj-$(CONFIG_OF)			+= of.o
+ obj-$(CONFIG_AB8500_USB)		+= phy-ab8500-usb.o
+ obj-$(CONFIG_FSL_USB2_OTG)		+= phy-fsl-usb.o
+ obj-$(CONFIG_NOP_USB_XCEIV)		+= phy-generic.o
++obj-$(CONFIG_NOP_USB_XCEIV_ICX)		+= phy-generic-icx.o
+ obj-$(CONFIG_TAHVO_USB)			+= phy-tahvo.o
+ obj-$(CONFIG_AM335X_CONTROL_USB)	+= phy-am335x-control.o
+ obj-$(CONFIG_AM335X_PHY_USB)		+= phy-am335x.o
+diff --git a/drivers/usb/phy/phy-generic-icx.c b/drivers/usb/phy/phy-generic-icx.c
+index 640051bd5..973d0fb06 100644
+--- a/drivers/usb/phy/phy-generic-icx.c
++++ b/drivers/usb/phy/phy-generic-icx.c
+@@ -35,12 +35,34 @@
+ #include <linux/clk.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/of.h>
+-#include <linux/of_gpio.h>
+-#include <linux/gpio.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/delay.h>
+ #include <linux/workqueue.h>
++#include <linux/spinlock.h>
++#include <linux/extcon-provider.h>
++#include <linux/interrupt.h>
+ 
+-#include "phy-generic.h"
++/*
++ * 6.18: the 5.4 driver extended phy-generic.h's struct usb_phy_generic_icx
++ * under CONFIG_NOP_USB_XCEIV_ICX. Keep that layout here, privately.
++ */
++struct usb_phy_generic_icx {
++	struct usb_phy phy;
++	struct device *dev;
++	struct clk *clk;
++	struct regulator *vcc;
++	struct gpio_desc *gpiod_reset;
++	struct gpio_desc *gpiod_vbus;
++	struct regulator *vbus_draw;
++	bool vbus_draw_enabled;
++	unsigned long mA;
++	unsigned int vbus;
++#define	USB_PHY_GENERIC_FLAGS_NO_MORE_WORK	(0)
++	unsigned long		edev_flags; /* Lock EL */
++	spinlock_t		edev_lock;  /* Lock Symbol: EL */
++	struct extcon_dev	*edev_vbus;
++	struct work_struct	edev_work;
++};
+ 
+ #define VBUS_IRQ_FLAGS \
+ 	(IRQF_SHARED | IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | \
+@@ -53,7 +75,7 @@ static const unsigned int nop_icx_extcon_cables[] = {
+ 
+ static int nop_icx_set_suspend(struct usb_phy *x, int suspend)
+ {
+-	struct usb_phy_generic *nop = dev_get_drvdata(x->dev);
++	struct usb_phy_generic_icx *nop = dev_get_drvdata(x->dev);
+ 
+ 	if (!IS_ERR(nop->clk)) {
+ 		if (suspend)
+@@ -65,7 +87,7 @@ static int nop_icx_set_suspend(struct usb_phy *x, int suspend)
+ 	return 0;
+ }
+ 
+-static void nop_icx_reset(struct usb_phy_generic *nop)
++static void nop_icx_reset(struct usb_phy_generic_icx *nop)
+ {
+ 	if (IS_ERR_OR_NULL(nop->gpiod_reset))
+ 		return;
+@@ -76,7 +98,7 @@ static void nop_icx_reset(struct usb_phy_generic *nop)
+ }
+ 
+ /* interface to regulator framework */
+-static void nop_icx_set_vbus_draw_regulator(struct usb_phy_generic *nop,
++static void nop_icx_set_vbus_draw_regulator(struct usb_phy_generic_icx *nop,
+ 	unsigned mA)
+ {
+ 	struct regulator *vbus_draw = nop->vbus_draw;
+@@ -109,7 +131,7 @@ static void nop_icx_set_vbus_draw_regulator(struct usb_phy_generic *nop,
+ }
+ 
+ /* interface to extcon framework */
+-static void nop_icx_set_vbus_draw_extcon(struct usb_phy_generic *nop)
++static void nop_icx_set_vbus_draw_extcon(struct usb_phy_generic_icx *nop)
+ {
+ 	int	ret;
+ 	bool	state;
+@@ -164,13 +186,13 @@ static void nop_icx_set_vbus_draw_extcon(struct usb_phy_generic *nop)
+ }
+ 
+ static void nop_icx_phy_edev_work(struct work_struct *work)
+-{	struct usb_phy_generic *nop =
+-		 container_of(work, struct usb_phy_generic, edev_work);
++{	struct usb_phy_generic_icx *nop =
++		 container_of(work, struct usb_phy_generic_icx, edev_work);
+ 	nop_icx_set_vbus_draw_extcon(nop);
+ }
+ 
+ /* interface to regulator and extcon framework */
+-static void nop_icx_set_vbus_draw(struct usb_phy_generic *nop, unsigned mA)
++static void nop_icx_set_vbus_draw(struct usb_phy_generic_icx *nop, unsigned mA)
+ {	unsigned long	flags;
+ 
+ 	nop_icx_set_vbus_draw_regulator(nop, mA);
+@@ -182,7 +204,7 @@ static void nop_icx_set_vbus_draw(struct usb_phy_generic *nop, unsigned mA)
+ 
+ static irqreturn_t nop_icx_gpio_vbus_thread(int irq, void *data)
+ {
+-	struct usb_phy_generic *nop = data;
++	struct usb_phy_generic_icx *nop = data;
+ 	struct usb_otg *otg = nop->phy.otg;
+ 	int vbus, status;
+ 
+@@ -216,7 +238,7 @@ static irqreturn_t nop_icx_gpio_vbus_thread(int irq, void *data)
+ 
+ static int nop_icx_phy_init(struct usb_phy *phy)
+ {
+-	struct usb_phy_generic *nop = dev_get_drvdata(phy->dev);
++	struct usb_phy_generic_icx *nop = dev_get_drvdata(phy->dev);
+ 	int ret;
+ 
+ 	if (!IS_ERR(nop->vcc)) {
+@@ -240,7 +262,7 @@ static void nop_icx_phy_shutdown(struct usb_phy *phy)
+ 	int		ret;
+ 	unsigned long	flags;
+ 
+-	struct usb_phy_generic *nop = dev_get_drvdata(phy->dev);
++	struct usb_phy_generic_icx *nop = dev_get_drvdata(phy->dev);
+ 
+ 	if (!IS_ERR_OR_NULL(nop->gpiod_reset))
+ 		gpiod_set_value(nop->gpiod_reset, 1);
+@@ -264,7 +286,7 @@ static void nop_icx_phy_shutdown(struct usb_phy *phy)
+ }
+ 
+ static int nop_icx_phy_set_power(struct usb_phy *phy, unsigned mA)
+-{	struct usb_phy_generic *nop = dev_get_drvdata(phy->dev);
++{	struct usb_phy_generic_icx *nop = dev_get_drvdata(phy->dev);
+ 
+ 	nop_icx_set_vbus_draw(nop, mA);
+ 	return 0;
+@@ -307,8 +329,7 @@ static int nop_icx_set_host(struct usb_otg *otg, struct usb_bus *host)
+ static int defer_count = 0;
+ 
+ static int nop_icx_gen_create_phy(struct device *dev,
+-	struct usb_phy_generic *nop,
+-	struct usb_phy_generic_platform_data *pdata)
++	struct usb_phy_generic_icx *nop)
+ {
+ 	enum usb_phy_type type = USB_PHY_TYPE_USB2;
+ 	int err = 0;
+@@ -332,20 +353,8 @@ static int nop_icx_gen_create_phy(struct device *dev,
+ 							 GPIOD_ASIS);
+ 			err = PTR_ERR_OR_ZERO(nop->gpiod_vbus);
+ 		}
+-	} else if (pdata) {
+-		type = pdata->type;
+-		clk_rate = pdata->clk_rate;
+-		needs_vcc = pdata->needs_vcc;
+-		if (gpio_is_valid(pdata->gpio_reset)) {
+-			err = devm_gpio_request_one(dev, pdata->gpio_reset,
+-						    GPIOF_ACTIVE_LOW,
+-						    dev_name(dev));
+-			if (!err)
+-				nop->gpiod_reset =
+-					gpio_to_desc(pdata->gpio_reset);
+-		}
+-		nop->gpiod_vbus = pdata->gpiod_vbus;
+ 	}
++	/* 6.18: DT only (the 5.4 platform-data/legacy GPIO path had no users) */
+ 
+ 	if (err == -EPROBE_DEFER) {
+ 		/* defer probe, wait other device ready. */
+@@ -420,7 +429,7 @@ static int nop_icx_gen_create_phy(struct device *dev,
+ static int nop_icx_generic_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+-	struct usb_phy_generic	*nop;
++	struct usb_phy_generic_icx	*nop;
+ 	int	err;
+ 
+ 	nop = devm_kzalloc(dev, sizeof(*nop), GFP_KERNEL);
+@@ -459,7 +468,7 @@ static int nop_icx_generic_probe(struct platform_device *pdev)
+ 		return err;
+ 	}
+ 
+-	err = nop_icx_gen_create_phy(dev, nop, dev_get_platdata(&pdev->dev));
++	err = nop_icx_gen_create_phy(dev, nop);
+ 	if (err)
+ 		return err;
+ 	if (nop->gpiod_vbus) {
+@@ -496,9 +505,9 @@ static int nop_icx_generic_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
+-static int nop_icx_generic_remove(struct platform_device *pdev)
++static void nop_icx_generic_remove(struct platform_device *pdev)
+ {
+-	struct usb_phy_generic *nop = platform_get_drvdata(pdev);
++	struct usb_phy_generic_icx *nop = platform_get_drvdata(pdev);
+ 	unsigned long	flags;
+ 
+ 	usb_remove_phy(&nop->phy);
+@@ -506,8 +515,6 @@ static int nop_icx_generic_remove(struct platform_device *pdev)
+ 	set_bit(USB_PHY_GENERIC_FLAGS_NO_MORE_WORK, &(nop->edev_flags));
+ 	spin_unlock_irqrestore(&(nop->edev_lock), flags);
+ 	cancel_work_sync(&(nop->edev_work));
+-
+-	return 0;
+ }
+ 
+ static const struct of_device_id nop_icx_xceiv_dt_ids[] = {
+diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
+index 2f80c2792..65ea88579 100644
+--- a/drivers/usb/typec/Kconfig
++++ b/drivers/usb/typec/Kconfig
+@@ -48,6 +48,8 @@ if TYPEC
+ 
+ source "drivers/usb/typec/tcpm/Kconfig"
+ 
++source "drivers/usb/typec/protector/Kconfig"
++
+ source "drivers/usb/typec/ucsi/Kconfig"
+ 
+ source "drivers/usb/typec/tipd/Kconfig"
+diff --git a/drivers/usb/typec/Makefile b/drivers/usb/typec/Makefile
+index 7a368fea6..7604fee0b 100644
+--- a/drivers/usb/typec/Makefile
++++ b/drivers/usb/typec/Makefile
+@@ -4,6 +4,8 @@ typec-y				:= class.o mux.o bus.o pd.o retimer.o
+ typec-$(CONFIG_ACPI)		+= port-mapper.o
+ obj-$(CONFIG_TYPEC)		+= altmodes/
+ obj-$(CONFIG_TYPEC_TCPM)	+= tcpm/
++obj-$(CONFIG_TYPEC_TCPM_ICX)	+= tcpm/
++obj-$(CONFIG_TYPEC)		+= protector/
+ obj-$(CONFIG_TYPEC_UCSI)	+= ucsi/
+ obj-$(CONFIG_TYPEC_TPS6598X)	+= tipd/
+ obj-$(CONFIG_TYPEC_ANX7411)	+= anx7411.o
+diff --git a/drivers/usb/typec/mux/Kconfig b/drivers/usb/typec/mux/Kconfig
+index 3197eaf17..942708362 100644
+--- a/drivers/usb/typec/mux/Kconfig
++++ b/drivers/usb/typec/mux/Kconfig
+@@ -101,4 +101,15 @@ config TYPEC_SWITCH_GPIO
+ 	  Say Y or M if your system has a typec super speed channel
+ 	  switch via a simple GPIO control.
+ 
++config TYPEC_CBTU02043_ICX_SWITCH
++	tristate "CBTU02043 SuperSpeed TX/RX switch via GPIO, Sony ICX"
++	depends on GPIOLIB
++	help
++	  Sony's CBTU02043 orientation switch for the Walkman ICX boards,
++	  driven by the ICX TCPM fork.
++
++config TYPEC_CBTU02043_ICX_SWITCH_DEBUG
++	bool "Debug the CBTU02043 ICX switch"
++	depends on TYPEC_CBTU02043_ICX_SWITCH
++
+ endmenu
+diff --git a/drivers/usb/typec/mux/Makefile b/drivers/usb/typec/mux/Makefile
+index c08e56bb9..0fab4efdf 100644
+--- a/drivers/usb/typec/mux/Makefile
++++ b/drivers/usb/typec/mux/Makefile
+@@ -11,3 +11,4 @@ obj-$(CONFIG_TYPEC_MUX_PTN36502)	+= ptn36502.o
+ obj-$(CONFIG_TYPEC_MUX_TUSB1046)	+= tusb1046.o
+ obj-$(CONFIG_TYPEC_MUX_WCD939X_USBSS)	+= wcd939x-usbss.o
+ obj-$(CONFIG_TYPEC_SWITCH_GPIO)		+= gpio-switch.o
++obj-$(CONFIG_TYPEC_CBTU02043_ICX_SWITCH)	+= cbtu02043-icx-switch.o
+diff --git a/drivers/usb/typec/mux/cbtu02043-icx-switch.c b/drivers/usb/typec/mux/cbtu02043-icx-switch.c
+index 7b387d4f8..1ef053885 100644
+--- a/drivers/usb/typec/mux/cbtu02043-icx-switch.c
++++ b/drivers/usb/typec/mux/cbtu02043-icx-switch.c
+@@ -11,12 +11,12 @@
+ #include <linux/types.h>
+ #include <linux/delay.h>
+ #include <linux/module.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/mutex.h>
+ #include <linux/kernel.h>
+ #include <linux/err.h>
+ #include <linux/platform_device.h>
+ #include <linux/of.h>
+-#include <linux/of_gpio.h>
+ #include <linux/usb/typec_mux.h>
+ 
+ /* Turn GPIO output into ACTIVE */
+@@ -55,14 +55,14 @@ do { \
+ struct cbtu02043_icx {
+ 	struct device			*dev;
+ 	struct typec_switch_desc	sw_desc;
+-	struct typec_switch		*sw;
++	struct typec_switch_dev		*sw;
+ 	struct mutex			lock;
+ 	struct gpio_desc		*ss_sel;
+ 	s32				hiz_fix;
+ 	struct gpio_desc		*ss_hiz;
+ };
+ 
+-static int cbtu02043_icx_set(struct typec_switch *sw,
++static int cbtu02043_icx_set(struct typec_switch_dev *sw,
+ 			   enum typec_orientation orientation)
+ {
+ 	struct cbtu02043_icx *csw = typec_switch_get_drvdata(sw);
+@@ -235,14 +235,12 @@ static int typec_cbtu02043_icx_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
+-static int typec_cbtu02043_icx_remove(struct platform_device *pdev)
++static void typec_cbtu02043_icx_remove(struct platform_device *pdev)
+ {
+ 	struct cbtu02043_icx *csw = platform_get_drvdata(pdev);
+ 
+ 	dev_info(csw->dev, "%s: Unregister.\n", __func__);
+ 	typec_switch_unregister(csw->sw);
+-
+-	return 0;
+ }
+ 
+ static const struct of_device_id of_typec_cbtu02043_icx_match[] = {
+diff --git a/drivers/usb/typec/protector/Makefile b/drivers/usb/typec/protector/Makefile
+index d730cfecf..9cde87328 100644
+--- a/drivers/usb/typec/protector/Makefile
++++ b/drivers/usb/typec/protector/Makefile
+@@ -1,4 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_TYPEC_FUSB251)	+= fusb251.o
+ 
+-CFLAGS_fusb251.o := -Wincompatible-pointer-types
+diff --git a/drivers/usb/typec/protector/fusb251.c b/drivers/usb/typec/protector/fusb251.c
+index 319468786..4e962ca14 100644
+--- a/drivers/usb/typec/protector/fusb251.c
++++ b/drivers/usb/typec/protector/fusb251.c
+@@ -1539,7 +1539,7 @@ static ssize_t manual_switch_show(
+ 	);
+ 	if (ret != 0) {
+ 		result = ret;
+-		dev_err(chip->dev, "Can not read CONTROL. ret=%d\n");
++		dev_err(chip->dev, "Can not read CONTROL. ret=%d\n", ret);
+ 		goto out;
+ 	}
+ 
+@@ -1666,7 +1666,7 @@ static ssize_t cc_switch_show(
+ 	);
+ 	if (ret != 0) {
+ 		result = ret;
+-		dev_err(chip->dev, "Can not read CONTROL. ret=%d\n");
++		dev_err(chip->dev, "Can not read CONTROL. ret=%d\n", ret);
+ 		goto out;
+ 	}
+ 
+@@ -1681,7 +1681,7 @@ static ssize_t cc_switch_show(
+ 		&switch_reg
+ 	);
+ 	if (ret != 0) {
+-		dev_err(chip->dev, "Can not read SWITCH_CONTROL. ret=%d\n");
++		dev_err(chip->dev, "Can not read SWITCH_CONTROL. ret=%d\n", ret);
+ 		result = ret;
+ 		goto out;
+ 	}
+@@ -1790,7 +1790,7 @@ static ssize_t cc_switch_store(struct device *dev,
+ 		}
+ 		if ((control_reg & FUSB251_REG_CONTROL_MAN_SW) == 0) {
+ 			result = -EINVAL;
+-			dev_err(chip->dev, "Auto control mode. result=%ld\n",
++			dev_err(chip->dev, "Auto control mode. size=%lu result=%ld\n",
+ 				(unsigned long)size, (long)result
+ 			);
+ 			goto out;
+@@ -1952,15 +1952,13 @@ static int __maybe_unused fusb251_poweroff(struct device *dev)
+ 	return fusb251_suspend_poweroff(chip, true);
+ }
+ 
+-static int fusb251_remove(struct i2c_client *client)
++static void fusb251_remove(struct i2c_client *client)
+ {
+ 	struct fusb251_chip *chip = i2c_get_clientdata(client);
+ 
+ 	sysfs_remove_group(&(chip->dev->kobj), &fusb251_attr_group);
+ 
+ 	fusb251_suspend_poweroff(chip, true);
+-
+-	return 0;
+ }
+ 
+ 
+@@ -2157,8 +2155,7 @@ static int fusb251_probe_of(struct fusb251_chip *chip)
+ 	return ret;
+ }
+ 
+-static int fusb251_probe(struct i2c_client *client,
+-		       const struct i2c_device_id *i2c_id)
++static int fusb251_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &(client->dev);
+ 	struct fusb251_chip *chip;
+diff --git a/drivers/usb/typec/tcpm/Kconfig b/drivers/usb/typec/tcpm/Kconfig
+index 8cdd84ca5..8923d89ca 100644
+--- a/drivers/usb/typec/tcpm/Kconfig
++++ b/drivers/usb/typec/tcpm/Kconfig
+@@ -9,6 +9,32 @@ config TYPEC_TCPM
+ 	  The Type-C Port Controller Manager provides a USB PD and USB Type-C
+ 	  state machine for use with Type-C Port Controllers.
+ 
++config TYPEC_TCPM_ICX
++	tristate "USB Type-C Port Controller Manager, Sony NW-WM1AM2 (ICX) fork"
++	depends on USB
++	depends on EXTCON
++	select USB_ROLE_SWITCH
++	depends on POWER_SUPPLY
++	help
++	  Sony's TCPM fork for the Walkman ICX boards (port of the 5.4
++	  driver). Independent from the upstream TCPM (own tcpc_icx_dev
++	  interface and tcpm_icx_* exports).
++
++if TYPEC_TCPM_ICX
++config TYPEC_FUSB307_ICX
++	tristate "onsemi FUSB307 Type-C controller, Sony ICX variant"
++	depends on I2C
++	depends on EXTCON
++	help
++	  FUSB307 TCPC driver for the Sony ICX TCPM fork.
++
++config TYPEC_FUSB307_ICX_DEBUG
++	bool "Debug the FUSB307 ICX driver"
++	depends on TYPEC_FUSB307_ICX
++	help
++	  Verbose FUSB307 logging (timing sensitive, as on 5.4).
++endif # TYPEC_TCPM_ICX
++
+ if TYPEC_TCPM
+ 
+ config TYPEC_TCPCI
+diff --git a/drivers/usb/typec/tcpm/Makefile b/drivers/usb/typec/tcpm/Makefile
+index 7a8cad0c0..5de054d1f 100644
+--- a/drivers/usb/typec/tcpm/Makefile
++++ b/drivers/usb/typec/tcpm/Makefile
+@@ -10,3 +10,5 @@ obj-$(CONFIG_TYPEC_TCPCI_MT6370)	+= tcpci_mt6370.o
+ obj-$(CONFIG_TYPEC_TCPCI_MAXIM)		+= tcpci_maxim.o
+ tcpci_maxim-y				+= tcpci_maxim_core.o maxim_contaminant.o
+ obj-$(CONFIG_TYPEC_QCOM_PMIC)		+= qcom/
++obj-$(CONFIG_TYPEC_TCPM_ICX)		+= tcpm_icx.o
++obj-$(CONFIG_TYPEC_FUSB307_ICX)		+= fusb307_icx.o
+diff --git a/drivers/usb/typec/tcpm/fusb307_icx.c b/drivers/usb/typec/tcpm/fusb307_icx.c
+index b852af031..3da5f9ca7 100644
+--- a/drivers/usb/typec/tcpm/fusb307_icx.c
++++ b/drivers/usb/typec/tcpm/fusb307_icx.c
+@@ -26,12 +26,10 @@
+ #include <linux/err.h>
+ #include <linux/extcon.h>
+ #include <linux/extcon-provider.h>
+-#include <linux/gpio.h>
+ #include <linux/i2c.h>
+ #include <linux/regmap.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+-#include <linux/of_gpio.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/proc_fs.h>
+ #include <linux/regulator/consumer.h>
+@@ -51,7 +49,7 @@
+ /* USB Type-C, configure sink current. */
+ #include <linux/power/bq25898_icx_charger.h>
+ 
+-#include "tcpci.h"
++#include "tcpci_icx.h"	/* 5.4 TCPCI register macros */
+ #include "fusb307_icx_reg.h"
+ #define	TCPC_ALERT_VENDOR_DEFINED	BIT(15)
+ 
+@@ -2424,7 +2422,7 @@ static int fusb307_pd_transmit(struct tcpc_icx_dev *tcpc,
+ 	if (cnt > (FUSB307_TX_BUF_LEN - FUSB307_TX_BUF_TXDATA)) {
+ 		/* Buffer overrun. */
+ 		dev_err(chip->dev,
+-			"tx_buf buffer overrun. cnt=0x%x\n",
++			"%s: tx_buf buffer overrun. cnt=0x%x\n",
+ 			__func__, cnt
+ 		);
+ 		cnt = FUSB307_TX_BUF_LEN - FUSB307_TX_BUF_TXDATA;
+@@ -3046,7 +3044,7 @@ static irqreturn_t fusb307_irq(struct fusb307_chip *chip)
+ 		ret = fusb307_vbus_force_discharge(chip, false);
+ 		if (ret != 0) {
+ 			dev_err(chip->dev,
+-				"%s.vlo: force_discharge() failed. status=0x%.4, ret=%d\n",
++				"%s.vlo: force_discharge() failed. status=0x%.4x, ret=%d\n",
+ 				__func__, status, ret
+ 			);
+ 			/* anyway, continue. */
+@@ -3055,7 +3053,7 @@ static irqreturn_t fusb307_irq(struct fusb307_chip *chip)
+ 		ret = fusb307_vbus_alarm_lo_interrupt(chip, false);
+ 		if (ret != 0) {
+ 			dev_err(chip->dev,
+-				"%s.vlo: alarm_lo_interrupt() failed. status=0x%.4, ret=%d\n",
++				"%s.vlo: alarm_lo_interrupt() failed. status=0x%.4x, ret=%d\n",
+ 				__func__, status, ret
+ 			);
+ 			/* anyway, continue. */
+@@ -3078,7 +3076,7 @@ static irqreturn_t fusb307_irq(struct fusb307_chip *chip)
+ 			(__force u8 *)&rx_all, sizeof(rx_all));
+ 		if (ret != 0) {
+ 			dev_err(chip->dev,
+-				"%s.rxs: Can not read RXBYTECNT..RXDATAs. status=0x%.4 ret=%d\n",
++				"%s.rxs: Can not read RXBYTECNT..RXDATAs. status=0x%.4x ret=%d\n",
+ 				__func__,
+ 				status,
+ 				ret
+@@ -3135,7 +3133,7 @@ static irqreturn_t fusb307_irq(struct fusb307_chip *chip)
+ 			TCPC_ALERT, TCPC_ALERT_RX_STATUS);
+ 		if (ret != 0) {
+ 			dev_err(chip->dev,
+-				"%s.rxs: Can not write RX_STATUS. status=0x%.4, ret=%d\n",
++				"%s.rxs: Can not write RX_STATUS. status=0x%.4x, ret=%d\n",
+ 				__func__, status, ret
+ 			);
+ 			/* anyway, continue. */
+@@ -3148,7 +3146,7 @@ static irqreturn_t fusb307_irq(struct fusb307_chip *chip)
+ 		ret = fusb307_i2c_read(chip, TCPC_FAULT_STATUS, &reg);
+ 		if (ret != 0) {
+ 			dev_err(chip->dev,
+-				"%s.al: Can not read FAULT_STATUS. status=0x%.4, ret=%d\n",
++				"%s.al: Can not read FAULT_STATUS. status=0x%.4x, ret=%d\n",
+ 				__func__, status, ret
+ 			);
+ 			/* anyway, continue. */
+@@ -3162,7 +3160,7 @@ static irqreturn_t fusb307_irq(struct fusb307_chip *chip)
+ 		);
+ 		if (ret != 0) {
+ 			dev_err(chip->dev,
+-				"%s.al: Can not write FAULT_STATUS. status=0x%.4, reg=0x%.2x, ret=%d\n",
++				"%s.al: Can not write FAULT_STATUS. status=0x%.4x, reg=0x%.2x, ret=%d\n",
+ 				__func__, status, reg, ret
+ 			);
+ 			/* anyway, continue. */
+@@ -3502,7 +3500,7 @@ void fusb307_unregister_port(struct fusb307_chip *chip)
+ {
+ 	if (!IS_ERR_OR_NULL(chip->port)) {
+ 		DEV_INFO_TCPM_CALL(chip->dev,
+-			"%s: Call unregister_port().\n"
++			"%s: Call unregister_port().\n", __func__
+ 		);
+ 		tcpm_icx_unregister_port(chip->port);
+ 		chip->port = NULL;
+@@ -4110,8 +4108,7 @@ static int fusb307_probe_of(struct fusb307_chip *chip)
+ 	return ret;
+ }
+ 
+-static int fusb307_probe(struct i2c_client *client,
+-		       const struct i2c_device_id *i2c_id)
++static int fusb307_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &(client->dev);
+ 	struct fusb307_chip *chip;
+@@ -4263,7 +4260,7 @@ static int fusb307_probe(struct i2c_client *client,
+ 	return ret;
+ }
+ 
+-static int fusb307_remove(struct i2c_client *client)
++static void fusb307_remove(struct i2c_client *client)
+ {
+ 	struct fusb307_chip *chip = i2c_get_clientdata(client);
+ 	bool	sem_this_down = false;
+@@ -4311,8 +4308,6 @@ static int fusb307_remove(struct i2c_client *client)
+ 	irq_clear_status_flags(client->irq, IRQ_DISABLE_UNLAZY);
+ 
+ 	fusb307_keep_alive_cancel(chip);
+-
+-	return 0;
+ }
+ 
+ /* Suspend FUSB307 driver.
+diff --git a/drivers/usb/typec/tcpm/tcpci_icx.h b/drivers/usb/typec/tcpm/tcpci_icx.h
+new file mode 100644
+index 000000000..4f90a89ae
+--- /dev/null
++++ b/drivers/usb/typec/tcpm/tcpci_icx.h
+@@ -0,0 +1,141 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Copyright 2015-2017 Google, Inc
++ *
++ * USB Type-C Port Controller Interface.
++ */
++
++#ifndef __LINUX_USB_TCPCI_ICX_H
++#define __LINUX_USB_TCPCI_ICX_H
++
++#define TCPC_VENDOR_ID			0x0
++#define TCPC_PRODUCT_ID			0x2
++#define TCPC_BCD_DEV			0x4
++#define TCPC_TC_REV			0x6
++#define TCPC_PD_REV			0x8
++#define TCPC_PD_INT_REV			0xa
++
++#define TCPC_ALERT			0x10
++#define TCPC_ALERT_VBUS_DISCNCT		BIT(11)
++#define TCPC_ALERT_RX_BUF_OVF		BIT(10)
++#define TCPC_ALERT_FAULT		BIT(9)
++#define TCPC_ALERT_V_ALARM_LO		BIT(8)
++#define TCPC_ALERT_V_ALARM_HI		BIT(7)
++#define TCPC_ALERT_TX_SUCCESS		BIT(6)
++#define TCPC_ALERT_TX_DISCARDED		BIT(5)
++#define TCPC_ALERT_TX_FAILED		BIT(4)
++#define TCPC_ALERT_RX_HARD_RST		BIT(3)
++#define TCPC_ALERT_RX_STATUS		BIT(2)
++#define TCPC_ALERT_POWER_STATUS		BIT(1)
++#define TCPC_ALERT_CC_STATUS		BIT(0)
++
++#define TCPC_ALERT_MASK			0x12
++#define TCPC_POWER_STATUS_MASK		0x14
++#define TCPC_FAULT_STATUS_MASK		0x15
++#define TCPC_FAULT_STATUS_CLEAR		BIT(7)
++#define TCPC_CONFIG_STD_OUTPUT		0x18
++
++#define TCPC_TCPC_CTRL			0x19
++#define TCPC_TCPC_CTRL_ORIENTATION	BIT(0)
++
++#define TCPC_ROLE_CTRL			0x1a
++#define TCPC_ROLE_CTRL_DRP		BIT(6)
++#define TCPC_ROLE_CTRL_RP_VAL_SHIFT	4
++#define TCPC_ROLE_CTRL_RP_VAL_MASK	0x3
++#define TCPC_ROLE_CTRL_RP_VAL_DEF	0x0
++#define TCPC_ROLE_CTRL_RP_VAL_1_5	0x1
++#define TCPC_ROLE_CTRL_RP_VAL_3_0	0x2
++#define TCPC_ROLE_CTRL_CC2_SHIFT	2
++#define TCPC_ROLE_CTRL_CC2_MASK		0x3
++#define TCPC_ROLE_CTRL_CC1_SHIFT	0
++#define TCPC_ROLE_CTRL_CC1_MASK		0x3
++#define TCPC_ROLE_CTRL_CC_RA		0x0
++#define TCPC_ROLE_CTRL_CC_RP		0x1
++#define TCPC_ROLE_CTRL_CC_RD		0x2
++#define TCPC_ROLE_CTRL_CC_OPEN		0x3
++
++#define TCPC_FAULT_CTRL			0x1b
++
++#define TCPC_POWER_CTRL			0x1c
++#define TCPC_POWER_CTRL_VCONN_ENABLE	BIT(0)
++#define TCPC_POWER_CTRL_FORCEDISCH	BIT(2)
++
++#define TCPC_CC_STATUS			0x1d
++#define TCPC_CC_STATUS_TOGGLING		BIT(5)
++#define TCPC_CC_STATUS_TERM		BIT(4)
++#define TCPC_CC_STATUS_CC2_SHIFT	2
++#define TCPC_CC_STATUS_CC2_MASK		0x3
++#define TCPC_CC_STATUS_CC1_SHIFT	0
++#define TCPC_CC_STATUS_CC1_MASK		0x3
++
++#define TCPC_POWER_STATUS		0x1e
++#define TCPC_POWER_STATUS_UNINIT	BIT(6)
++#define TCPC_POWER_STATUS_VBUS_DET	BIT(3)
++#define TCPC_POWER_STATUS_VBUS_PRES	BIT(2)
++
++#define TCPC_FAULT_STATUS		0x1f
++
++#define TCPC_COMMAND			0x23
++#define TCPC_CMD_WAKE_I2C		0x11
++#define TCPC_CMD_DISABLE_VBUS_DETECT	0x22
++#define TCPC_CMD_ENABLE_VBUS_DETECT	0x33
++#define TCPC_CMD_DISABLE_SINK_VBUS	0x44
++#define TCPC_CMD_SINK_VBUS		0x55
++#define TCPC_CMD_DISABLE_SRC_VBUS	0x66
++#define TCPC_CMD_SRC_VBUS_DEFAULT	0x77
++#define TCPC_CMD_SRC_VBUS_HIGH		0x88
++#define TCPC_CMD_LOOK4CONNECTION	0x99
++#define TCPC_CMD_RXONEMORE		0xAA
++#define TCPC_CMD_I2C_IDLE		0xFF
++
++#define TCPC_DEV_CAP_1			0x24
++#define TCPC_DEV_CAP_2			0x26
++#define TCPC_STD_INPUT_CAP		0x28
++#define TCPC_STD_OUTPUT_CAP		0x29
++
++#define TCPC_MSG_HDR_INFO		0x2e
++#define TCPC_MSG_HDR_INFO_DATA_ROLE	BIT(3)
++#define TCPC_MSG_HDR_INFO_PWR_ROLE	BIT(0)
++#define TCPC_MSG_HDR_INFO_REV_SHIFT	1
++#define TCPC_MSG_HDR_INFO_REV_MASK	0x3
++
++#define TCPC_RX_DETECT			0x2f
++#define TCPC_RX_DETECT_HARD_RESET	BIT(5)
++#define TCPC_RX_DETECT_SOP		BIT(0)
++
++#define TCPC_RX_BYTE_CNT		0x30
++#define TCPC_RX_BUF_FRAME_TYPE		0x31
++#define TCPC_RX_HDR			0x32
++#define TCPC_RX_DATA			0x34 /* through 0x4f */
++
++#define TCPC_TRANSMIT			0x50
++#define TCPC_TRANSMIT_RETRY_SHIFT	4
++#define TCPC_TRANSMIT_RETRY_MASK	0x3
++#define TCPC_TRANSMIT_TYPE_SHIFT	0
++#define TCPC_TRANSMIT_TYPE_MASK		0x7
++
++#define TCPC_TX_BYTE_CNT		0x51
++#define TCPC_TX_HDR			0x52
++#define TCPC_TX_DATA			0x54 /* through 0x6f */
++
++#define TCPC_VBUS_VOLTAGE			0x70
++#define TCPC_VBUS_SINK_DISCONNECT_THRESH	0x72
++#define TCPC_VBUS_STOP_DISCHARGE_THRESH		0x74
++#define TCPC_VBUS_VOLTAGE_ALARM_HI_CFG		0x76
++#define TCPC_VBUS_VOLTAGE_ALARM_LO_CFG		0x78
++
++struct tcpci;
++struct tcpci_data {
++	struct regmap *regmap;
++	int (*init)(struct tcpci *tcpci, struct tcpci_data *data);
++	int (*set_vconn)(struct tcpci *tcpci, struct tcpci_data *data,
++			 bool enable);
++	int (*start_drp_toggling)(struct tcpci *tcpci, struct tcpci_data *data,
++				  enum typec_cc_status cc);
++};
++
++struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data);
++void tcpci_unregister_port(struct tcpci *tcpci);
++irqreturn_t tcpci_irq(struct tcpci *tcpci);
++
++#endif /* __LINUX_USB_TCPCI_ICX_H */
+diff --git a/drivers/usb/typec/tcpm/tcpm_icx.c b/drivers/usb/typec/tcpm/tcpm_icx.c
+index 6b266ac54..2e8af5bea 100644
+--- a/drivers/usb/typec/tcpm/tcpm_icx.c
++++ b/drivers/usb/typec/tcpm/tcpm_icx.c
+@@ -36,6 +36,14 @@
+ #include <linux/extcon.h>
+ #include <linux/extcon-provider.h>
+ 
++/* 6.18: VDO() grew a structured-VDM version argument; 5.4 always sent 0 */
++#define VDO_ICX(vid, type, custom)	VDO(vid, type, 0, custom)
++#ifndef USB_PD_EXT_SDB_PPS_EVENTS
++#define USB_PD_EXT_SDB_PPS_EVENTS	(USB_PD_EXT_SDB_EVENT_OCP |	\
++					 USB_PD_EXT_SDB_EVENT_OTP |	\
++					 USB_PD_EXT_SDB_EVENT_OVP)
++#endif
++
+ #define	TYPEC_ORIENTATION_INVALID ( \
+ 	max( \
+ 	  max(TYPEC_ORIENTATION_NONE, TYPEC_ORIENTATION_NORMAL), \
+@@ -1976,17 +1984,17 @@ static int tcpm_icx_pd_svdm(struct tcpm_icx_port *port,
+ 		case CMD_DISCOVER_IDENT:
+ 			/* 6.4.4.3.1 */
+ 			svdm_icx_consume_identity(port, payload, cnt);
+-			response[0] = VDO(USB_SID_PD, 1, CMD_DISCOVER_SVID);
++			response[0] = VDO_ICX(USB_SID_PD, 1, CMD_DISCOVER_SVID);
+ 			rlen = 1;
+ 			break;
+ 		case CMD_DISCOVER_SVID:
+ 			/* 6.4.4.3.2 */
+ 			if (svdm_icx_consume_svids(port, payload, cnt)) {
+-				response[0] = VDO(USB_SID_PD, 1,
++				response[0] = VDO_ICX(USB_SID_PD, 1,
+ 						  CMD_DISCOVER_SVID);
+ 				rlen = 1;
+ 			} else if (modep->nsvids && supports_modal(port)) {
+-				response[0] = VDO(modep->svids[0], 1,
++				response[0] = VDO_ICX(modep->svids[0], 1,
+ 						  CMD_DISCOVER_MODES);
+ 				rlen = 1;
+ 			}
+@@ -1997,7 +2005,7 @@ static int tcpm_icx_pd_svdm(struct tcpm_icx_port *port,
+ 			modep->svid_index++;
+ 			if (modep->svid_index < modep->nsvids) {
+ 				u16 svid = modep->svids[modep->svid_index];
+-				response[0] = VDO(svid, 1, CMD_DISCOVER_MODES);
++				response[0] = VDO_ICX(svid, 1, CMD_DISCOVER_MODES);
+ 				rlen = 1;
+ 			} else {
+ 				tcpm_icx_register_partner_altmodes(port);
+@@ -2008,7 +2016,7 @@ static int tcpm_icx_pd_svdm(struct tcpm_icx_port *port,
+ 				typec_altmode_update_active(pdev, true);
+ 
+ 				if (typec_altmode_vdm(adev, p[0], &p[1], cnt)) {
+-					response[0] = VDO(adev->svid, 1,
++					response[0] = VDO_ICX(adev->svid, 1,
+ 							  CMD_EXIT_MODE);
+ 					response[0] |= VDO_OPOS(adev->mode);
+ 					return 1;
+@@ -2091,7 +2099,7 @@ static void tcpm_icx_send_vdm(struct tcpm_icx_port *port, u32 vid, int cmd,
+ 		count = VDO_MAX_SIZE - 1;
+ 
+ 	/* set VDM header with VID & CMD */
+-	header = VDO(vid, ((vid & USB_SID_PD) == USB_SID_PD) ?
++	header = VDO_ICX(vid, ((vid & USB_SID_PD) == USB_SID_PD) ?
+ 			1 : (PD_VDO_CMD(cmd) <= CMD_ATTENTION), cmd);
+ 	tcpm_icx_queue_vdm(port, header, data, count);
+ 
+@@ -2333,13 +2341,14 @@ static int tcpm_icx_validate_caps(struct tcpm_icx_port *port,
+ 	return 0;
+ }
+ 
+-static int tcpm_icx_altmode_enter(struct typec_altmode *altmode)
++/* 6.18 passes an optional Enter Mode VDO; the 5.4 fork never sent one */
++static int tcpm_icx_altmode_enter(struct typec_altmode *altmode, u32 *vdo)
+ {
+ 	struct tcpm_icx_port *port = typec_altmode_get_drvdata(altmode);
+ 	u32 header;
+ 
+ 	mutex_lock(&port->lock);
+-	header = VDO(altmode->svid, 1, CMD_ENTER_MODE);
++	header = VDO_ICX(altmode->svid, 1, CMD_ENTER_MODE);
+ 	header |= VDO_OPOS(altmode->mode);
+ 
+ 	tcpm_icx_queue_vdm(port, header, NULL, 0);
+@@ -2355,7 +2364,7 @@ static int tcpm_icx_altmode_exit(struct typec_altmode *altmode)
+ 	u32 header;
+ 
+ 	mutex_lock(&port->lock);
+-	header = VDO(altmode->svid, 1, CMD_EXIT_MODE);
++	header = VDO_ICX(altmode->svid, 1, CMD_EXIT_MODE);
+ 	header |= VDO_OPOS(altmode->mode);
+ 
+ 	tcpm_icx_queue_vdm(port, header, NULL, 0);
+@@ -6903,15 +6912,14 @@ static int tcpm_icx_psy_prop_writeable(struct power_supply *psy,
+ 	}
+ }
+ 
+-static enum power_supply_usb_type tcpm_icx_psy_usb_types[] = {
+-	POWER_SUPPLY_USB_TYPE_SDP,
+-	POWER_SUPPLY_USB_TYPE_DCP,
+-	POWER_SUPPLY_USB_TYPE_CDP,
+-	POWER_SUPPLY_USB_TYPE_ACA,
+-	POWER_SUPPLY_USB_TYPE_C,
+-	POWER_SUPPLY_USB_TYPE_PD,
+-	POWER_SUPPLY_USB_TYPE_PD_PPS,
+-};
++/* 6.18: a bitmask instead of an array */
++#define TCPM_ICX_PSY_USB_TYPES	(BIT(POWER_SUPPLY_USB_TYPE_SDP) |	\
++				 BIT(POWER_SUPPLY_USB_TYPE_DCP) |	\
++				 BIT(POWER_SUPPLY_USB_TYPE_CDP) |	\
++				 BIT(POWER_SUPPLY_USB_TYPE_ACA) |	\
++				 BIT(POWER_SUPPLY_USB_TYPE_C) |	\
++				 BIT(POWER_SUPPLY_USB_TYPE_PD) |	\
++				 BIT(POWER_SUPPLY_USB_TYPE_PD_PPS))
+ 
+ static const char *tcpm_psy_name_prefix = "tcpm-source-psy-";
+ 
+@@ -6933,8 +6941,7 @@ static int devm_tcpm_icx_psy_register(struct tcpm_icx_port *port)
+ 		 port_dev_name);
+ 	port->psy_desc.name = psy_name;
+ 	port->psy_desc.type = POWER_SUPPLY_TYPE_USB,
+-	port->psy_desc.usb_types = tcpm_icx_psy_usb_types;
+-	port->psy_desc.num_usb_types = ARRAY_SIZE(tcpm_icx_psy_usb_types);
++	port->psy_desc.usb_types = TCPM_ICX_PSY_USB_TYPES;
+ 	port->psy_desc.properties = tcpm_icx_psy_props,
+ 	port->psy_desc.num_properties = ARRAY_SIZE(tcpm_icx_psy_props),
+ 	port->psy_desc.get_property = tcpm_icx_psy_get_prop,

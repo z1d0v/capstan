@@ -1,0 +1,166 @@
+From e0499e81eb2235cbe750654dc071ee263592aa7b Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 23:28:48 +0000
+Subject: [PATCH 38/60] drm/bridge: samsung-dsim: video watchdog after enable
+ (i.MX8MP, safety net)
+
+400 ms (video_check_delay_ms) after atomic_enable, sample DSIM_STATUS for
+32 ms; if the HS clock is streaming in less than half the samples, toggle
+MDRESOL.MAIN_STAND_BY off/on and re-check, up to 5 tries. Counters
+video_checks / video_stalls / video_restarts_ok (read-only) and the
+video_check switch (0644, default Y). atomic_disable cancels the work before
+the host is powered down, so no register access with the domain off.
+Not used on Exynos.
+
+With the ST7703 prepare_prev_first fix it has not fired (24 checks, 0
+stalls); kept as a net for the stall seen on bundle-618-13.
+---
+ drivers/gpu/drm/bridge/samsung-dsim.c | 86 ++++++++++++++++++++++++++-
+ include/drm/bridge/samsung-dsim.h     |  4 ++
+ 2 files changed, 89 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index bd8258348..ec73361fd 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -18,10 +18,13 @@
+ #include <linux/export.h>
+ #include <linux/irq.h>
+ #include <linux/media-bus-format.h>
++#include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/units.h>
++#include <linux/workqueue.h>
+ 
+ #include <video/mipi_display.h>
+ 
+@@ -1640,6 +1643,80 @@ static int samsung_dsim_init(struct samsung_dsim *dsi)
+ 	return 0;
+ }
+ 
++/*
++ * Capstan (NW-WM1AM2, i.MX8MP + ST7703, non-burst video): after a DPMS off/on (media mix and DSI PHY power
++ * domains cycled) the DSIM sometimes never starts sending video: MAIN_STAND_BY is set, LCDIF scans at 60 Hz,
++ * but every lane stays in LP-11 stop state and the panel shows nothing (about 2 in 3 cycles on 6.18-13).
++ * A healthy stream has the HS clock lane ready (DSIM_TX_READY_HS_CLK) in ~99 % of samples. This check runs
++ * after the panel's enable sequence; if the stream did not start it puts the main display back to standby
++ * and out again (one frame apart), which restarts the video engine, and re-checks a few times.
++ */
++static bool video_check = true;
++module_param(video_check, bool, 0644);
++MODULE_PARM_DESC(video_check, "Check that video started after enable and restart it if not (Capstan, default Y)");
++static unsigned int video_check_delay_ms = 400;
++module_param(video_check_delay_ms, uint, 0644);
++static unsigned int video_stalls;
++module_param(video_stalls, uint, 0444);
++MODULE_PARM_DESC(video_stalls, "Enables after which video had not started (Capstan)");
++static unsigned int video_restarts_ok;
++module_param(video_restarts_ok, uint, 0444);
++MODULE_PARM_DESC(video_restarts_ok, "Stalled enables that a standby toggle recovered (Capstan)");
++static unsigned int video_checks;
++module_param(video_checks, uint, 0444);
++
++#define SAMSUNG_DSIM_VCHECK_TRIES	5
++
++/* percentage of status samples with the HS clock lane ready, over ~2 frames */
++static unsigned int samsung_dsim_hs_percent(struct samsung_dsim *dsi)
++{
++	unsigned int i, hs = 0, n = 400;
++
++	for (i = 0; i < n; i++) {
++		if (samsung_dsim_read(dsi, DSIM_STATUS_REG) & DSIM_TX_READY_HS_CLK)
++			hs++;
++		udelay(80);
++	}
++	return hs * 100 / n;
++}
++
++static void samsung_dsim_video_check_work(struct work_struct *work)
++{
++	struct samsung_dsim *dsi = container_of(to_delayed_work(work), struct samsung_dsim, video_check);
++	unsigned int pct;
++	u32 reg;
++
++	if (!(dsi->state & DSIM_STATE_VIDOUT_AVAILABLE) || !pm_runtime_active(dsi->dev))
++		return;
++
++	pct = samsung_dsim_hs_percent(dsi);
++	if (dsi->video_check_try == 0)
++		video_checks++;
++	if (pct >= 50) {
++		if (dsi->video_check_try) {
++			video_restarts_ok++;
++			dev_info(dsi->dev, "video running after %u restart(s) (HS %u%%)\n", dsi->video_check_try, pct);
++		} else {
++			dev_dbg(dsi->dev, "video running (HS %u%%)\n", pct);
++		}
++		return;
++	}
++	if (dsi->video_check_try == 0)
++		video_stalls++;
++	if (dsi->video_check_try >= SAMSUNG_DSIM_VCHECK_TRIES) {
++		dev_warn(dsi->dev, "video did not start (HS %u%%) after %u restarts\n", pct, dsi->video_check_try);
++		return;
++	}
++	dsi->video_check_try++;
++	dev_info(dsi->dev, "video not started after enable (HS %u%%, status %08x), restarting (try %u)\n",
++		 pct, samsung_dsim_read(dsi, DSIM_STATUS_REG), dsi->video_check_try);
++	reg = samsung_dsim_read(dsi, DSIM_MDRESOL_REG);
++	samsung_dsim_write(dsi, DSIM_MDRESOL_REG, reg & ~DSIM_MAIN_STAND_BY);
++	msleep(20);
++	samsung_dsim_write(dsi, DSIM_MDRESOL_REG, reg | DSIM_MAIN_STAND_BY);
++	schedule_delayed_work(&dsi->video_check, msecs_to_jiffies(60));
++}
++
+ static void samsung_dsim_atomic_pre_enable(struct drm_bridge *bridge,
+ 					   struct drm_atomic_state *state)
+ {
+@@ -1677,6 +1754,11 @@ static void samsung_dsim_atomic_enable(struct drm_bridge *bridge,
+ 	samsung_dsim_set_display_enable(dsi, true);
+ 
+ 	dsi->state |= DSIM_STATE_VIDOUT_AVAILABLE;
++
++	/* after the downstream panel's enable (init sequence, 120 ms sleep-out, display on) */
++	dsi->video_check_try = 0;
++	if (video_check && !samsung_dsim_hw_is_exynos(dsi->plat_data->hw_type))
++		schedule_delayed_work(&dsi->video_check, msecs_to_jiffies(video_check_delay_ms));
+ }
+ 
+ static void samsung_dsim_atomic_disable(struct drm_bridge *bridge,
+@@ -1687,8 +1769,9 @@ static void samsung_dsim_atomic_disable(struct drm_bridge *bridge,
+ 	if (!(dsi->state & DSIM_STATE_ENABLED))
+ 		return;
+ 
+-	samsung_dsim_set_display_enable(dsi, false);
+ 	dsi->state &= ~DSIM_STATE_VIDOUT_AVAILABLE;
++	cancel_delayed_work_sync(&dsi->video_check);
++	samsung_dsim_set_display_enable(dsi, false);
+ }
+ 
+ static void samsung_dsim_atomic_post_disable(struct drm_bridge *bridge,
+@@ -2132,6 +2215,7 @@ int samsung_dsim_probe(struct platform_device *pdev)
+ 		return PTR_ERR(dsi);
+ 
+ 	init_completion(&dsi->completed);
++	INIT_DELAYED_WORK(&dsi->video_check, samsung_dsim_video_check_work);
+ 	spin_lock_init(&dsi->transfer_lock);
+ 	INIT_LIST_HEAD(&dsi->transfer_list);
+ 
+diff --git a/include/drm/bridge/samsung-dsim.h b/include/drm/bridge/samsung-dsim.h
+index 31d7ed589..0741b1bda 100644
+--- a/include/drm/bridge/samsung-dsim.h
++++ b/include/drm/bridge/samsung-dsim.h
+@@ -132,6 +132,10 @@ struct samsung_dsim {
+ 	const struct samsung_dsim_plat_data *plat_data;
+ 
+ 	void *priv;
++
++	/* Capstan: video-start check after enable (see samsung_dsim_video_check_work) */
++	struct delayed_work video_check;
++	unsigned int video_check_try;
+ };
+ 
+ extern int samsung_dsim_probe(struct platform_device *pdev);

@@ -1,0 +1,55 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# Based on Arch Linux aquamarine 0.16.0-1 (gitlab.archlinux.org/archlinux/packaging/packages/aquamarine,
+# Maintainer: Caleb Maclennan <caleb@alerque.com>), plus one patch:
+# on a KMS-only primary GPU with no EGL device (imx-drm on the Walkman), stop retrying the renderer on every commit.
+# Drop-in for the stock package; images keep 'aquamarine' in IgnorePkg until upstream has the fix.
+pkgname=capstan-aquamarine
+_pkgname=aquamarine
+pkgver=0.16.0
+pkgrel=1
+pkgdesc='A very light linux rendering backend library (Capstan: no renderer retry on KMS-only GPUs)'
+arch=(x86_64 aarch64)
+url="https://github.com/hyprwm/$_pkgname"
+license=(BSD-3-Clause)
+depends=(libgcc
+         libstdc++
+         glibc # libc.so libm.so
+         hyprutils libhyprutils.so
+         libdisplay-info libdisplay-info.so
+         libdrm # libdrm.so
+         libglvnd libEGL.so
+         libinput # libinput.so
+         mesa # libgbm.so
+         opengl-driver
+         pixman
+         seatd libseat.so
+         systemd-libs libudev.so
+         wayland libwayland-client.so
+         wayland-protocols)
+makedepends=(cmake
+             hyprwayland-scanner)
+provides=("$_pkgname=$pkgver" "lib$_pkgname.so")
+conflicts=("$_pkgname")
+_archive="$_pkgname-$pkgver"
+source=("$url/archive/v$pkgver/$_archive.tar.gz"
+        0001-drm-stop-retrying-the-renderer-on-a-primary-gpu-without-an-egl-device.patch)
+sha256sums=('42339c3096c9de6582c0d71bc86b7e63334a3faf6a2b917d385ad093caf66c3c'
+            '75ff358c09d2aa836b5f88e5285620f517428abdb817bfe54c704a6a7d4dfd1b')
+
+prepare() {
+	patch -d "$_archive" -Np1 -i "$srcdir/0001-drm-stop-retrying-the-renderer-on-a-primary-gpu-without-an-egl-device.patch"
+}
+
+build() {
+	cd "$_archive"
+	cmake -B build \
+		-D CMAKE_INSTALL_PREFIX=/usr \
+		-D CMAKE_BUILD_TYPE=Release
+	cmake --build build
+}
+
+package() {
+	cd "$_archive"
+	DESTDIR="$pkgdir" cmake --install build
+	install -Dm0644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+}

@@ -1,0 +1,1361 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""capstan-library-sync: keep the player's library index and its notes current, on the player itself.
+
+"Sync" on Capstan means the player looks after its own music. Nothing is downloaded and nothing has to run on
+a computer:
+
+  * Index. The music folders (the player's library roots: ~/.config/capstan-player/library.conf, default
+    ~/Music/Library, on the SD card or internal storage) are watched with inotify, directories only. When music is
+    added, removed or renamed (by any means: a copy over USB or the network, a card reader at boot) and the folders
+    have been quiet for quiet_s, the player is asked to rescan (org.capstan.Player.Rescan: MPD `update` plus the
+    player's incremental index scan, which probes only new or changed files). A mount table change (a card
+    inserted or removed) re-reads the roots. At start a cheap fingerprint (every music directory's mtime) is
+    compared with the last one, so a card filled in a card reader is indexed after boot, and an unchanged
+    library is not rescanned.
+  * Notes. When Wi-Fi has a default route, artist bios and album notes are generated for artists and albums that
+    have none: facts from MusicBrainz, Wikidata, Wikipedia, Discogs, file tags and the label / Bandcamp /
+    official / review pages MusicBrainz links to, written as short sourced sentences (the extractive writer)
+    and fact-checked against the sources, and saved where the player reads them
+    (~/.local/share/capstan-player/{bios,albums}). Hand-written entries are never touched. Newly added albums go
+    first. Notes work runs only while the player is charging: never on battery, so it never wakes the player
+    or keeps it awake on battery. A pass runs at most once per notes_min_interval_min (60), or
+    notes_new_after_min (5) after the last one when the library changed, never while music plays on the
+    low-power output, with a lookup cap and a time cap; unplugging stops it, and the rest waits for the next
+    pass. Plugging in is seen from the kernel's power_supply uevents, so nothing polls on battery.
+    A pass runs as the capstan-library-notes.service user unit: started by this daemon when charging and Wi-Fi
+    come together (or the library changed while both hold), and by capstan-library-notes.timer as a backstop;
+    the unit checks the conditions and the rate limit itself. While it fetches it holds Wi-Fi "in use" for
+    capstan-radio-autooff (a hold file naming its pid); between passes Wi-Fi is free to turn itself off, and
+    nothing here ever turns Wi-Fi on.
+
+  capstan-library-sync watch                 the daemon (capstan-library-sync.service, a user unit)
+  capstan-library-sync rescan [--force]      fingerprint check now, and ask the player to rescan if it changed
+  capstan-library-sync notes [--dry-run] [--max-items N] [--check] [--due]   one notes pass now (--check: only
+                                             if charging on Wi-Fi; --due: and only if the rate limit allows it)
+  capstan-library-sync status [--json]       config, roots, watches, last index and notes pass, conditions
+
+Config: /etc/capstan/library-sync.conf, then ~/.config/capstan-player/library-sync.conf (per-user overrides).
+State: ~/.local/state/capstan-library-sync/state.json. HTTP cache: ~/.cache/capstan-notes.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.util
+import errno
+import hashlib
+import json
+import os
+import select
+import shutil
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VERSION = "0.6.0"
+LIBDIR = os.environ.get("CAPSTAN_LIBSYNC_LIBDIR", "/usr/lib/capstan-library-sync")
+if os.path.isdir(LIBDIR) and LIBDIR not in sys.path:
+    sys.path.insert(0, LIBDIR)  # the bundled notes generator (capstan_library_tools, stdlib only)
+
+HOME = Path.home()
+SYS_CONF = os.environ.get("CAPSTAN_LIBSYNC_CONF", "/etc/capstan/library-sync.conf")
+USER_CONF = os.environ.get("CAPSTAN_LIBSYNC_USER_CONF", str(HOME / ".config/capstan-player/library-sync.conf"))
+STATE_DIR = Path(os.environ.get("CAPSTAN_LIBSYNC_STATE_DIR")
+                 or Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "capstan-library-sync")
+SYS = os.environ.get("CAPSTAN_LIBSYNC_SYSROOT", "")  # tests point /sys and /proc reads at a fake tree
+PLAYER_BUS = "org.mpris.MediaPlayer2.capstan"
+PLAYER_PATH = "/org/mpris/MediaPlayer2"
+PLAYER_IFACE = "org.capstan.Player"
+
+DEFAULTS = {
+    "enabled": True,
+    # index
+    "index": True,
+    "roots": [],                 # empty: the player's roots (library.conf, default ~/Music/Library)
+    "quiet_s": 20.0,             # rescan once the music folders have been quiet this long
+    "start_delay_s": 45.0,       # at start, wait for the player UI before the first check
+    "retry_s": 60.0,             # player busy or not up yet
+    "defer_while_lowpower": True,
+    "defer_retry_s": 300.0,      # re-check this often while music plays on the low-power output
+    "max_watches": 16384,
+    # notes
+    "notes": True,
+    "notes_min_interval_min": 60.0,
+    "notes_new_after_min": 5.0,
+    "notes_max_items": 60,
+    "notes_max_minutes": 20.0,
+    "notes_recheck_s": 600.0,    # charging on Wi-Fi but low-power playback: look again this often
+    "notes_dir": "~/.local/share/capstan-player",
+    # notes_sources empty: all (musicbrainz wikidata wikipedia discogs bandcamp label official reviews tags)
+    "notes_sources": "",
+    "notes_review_sites": "",
+    "notes_language": "en",
+    "notes_retry_days": 7,
+    "discogs_token_file": "",
+    "notes_extra_roots": [],     # more music folders to take albums from (read-only), e.g. internal storage
+    "notes_music_card": True,    # also the player's music card (path.conf music_card= or auto-detected)
+    "notes_wifi_hold": True,     # hold Wi-Fi "in use" for capstan-radio-autooff while a pass fetches
+    "notes_unit": "capstan-library-notes.service",  # the daemon starts passes through this user unit
+    # links and players
+    "wifi_interface": "wlan0",
+    "mpd_host": "127.0.0.1",
+    "mpd_port": 6600,
+    "library_db": "~/.local/share/capstan-player/library.db",
+    # ReplayGain sidecar scanner (read by capstan-rg-scan; this daemon does not start it)
+    "rg": True,
+    "rg_max_minutes": 20.0,
+    "rg_unit": "capstan-library-rg.service",
+}
+HOLD_DIR = os.environ.get("CAPSTAN_AUTOOFF_HOLD_DIR", "/run/capstan/radio-hold")
+HOLD_NAME = "wifi.capstan-library-notes"
+LP_OUTPUT = "lowpower"
+ON_BATTERY = "on battery (notes run only while charging)"
+EX_TEMPFAIL = 75
+
+
+def log(msg: str) -> None:
+    print(f"capstan-library-sync: {msg}", flush=True)
+
+
+# ---------------------------------------------------------------- config
+
+def _bool(v: str) -> bool:
+    v = v.strip().lower()
+    if v in ("1", "yes", "true", "on"):
+        return True
+    if v in ("0", "no", "false", "off"):
+        return False
+    raise ValueError(v)
+
+
+def _apply(conf: dict, path: str) -> None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith(("#", "[")):
+            continue
+        key, sep, val = line.partition("=")
+        key = key.strip().lower().replace("-", "_")
+        val = val.split(" #", 1)[0].strip()
+        if not sep or key not in DEFAULTS:
+            log(f"{path}:{n}: ignored: {raw.strip()}")
+            continue
+        d = DEFAULTS[key]
+        try:
+            if isinstance(d, bool):
+                conf[key] = _bool(val)
+            elif isinstance(d, int):
+                conf[key] = max(0, int(val))
+            elif isinstance(d, float):
+                conf[key] = max(0.0, float(val))
+            elif isinstance(d, list):
+                conf[key] = [os.path.expanduser(x) for x in val.split(":") if x.strip()]
+            else:
+                conf[key] = val
+        except ValueError:
+            log(f"{path}:{n}: bad value, default kept: {raw.strip()}")
+
+
+def load_conf(paths: list[str] | None = None) -> dict:
+    """key = value lines, # comments; the system file, then the user's. Unknown keys and bad values are logged."""
+    conf = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULTS.items()}
+    for p in paths if paths is not None else [SYS_CONF, USER_CONF]:
+        _apply(conf, p)
+    return conf
+
+
+def expand(p: str) -> Path:
+    return Path(os.path.expanduser(p))
+
+
+# ---------------------------------------------------------------- roots and the fingerprint
+
+def library_roots(conf: dict) -> list[str]:
+    """The roots the player indexes (so a rescan covers exactly what is watched)."""
+    roots = conf.get("roots") or []
+    if not roots:
+        try:
+            from capstan_library.paths import default_roots  # the player's own resolution
+            roots = default_roots()
+        except Exception:  # noqa: BLE001 - player not installed or its config broken: the documented default
+            roots = [str(HOME / "Music/Library")]
+    out = []
+    for r in roots:
+        r = os.path.abspath(os.path.expanduser(r))
+        if os.path.isdir(r) and r not in out:
+            out.append(r)
+    return out
+
+
+def notes_roots(conf: dict) -> list[str]:
+    """Where notes look for albums: the player's roots, then its music card (the card's Music/Library or Music
+    folder) and notes_extra_roots that are not already inside one of them. Read-only."""
+    roots = list(library_roots(conf))
+    extra = [str(x) for x in conf.get("notes_extra_roots") or []]
+    if conf.get("notes_music_card"):
+        try:
+            from capstan_library.paths import music_card_path
+            card = music_card_path()
+        except Exception:  # noqa: BLE001 - player not installed: no card detection
+            card = None
+        if card:
+            for sub in ("Music/Library", "Music"):
+                if (Path(card) / sub).is_dir():
+                    extra.append(str(Path(card) / sub))
+                    break
+    for r in extra:
+        r = os.path.abspath(os.path.expanduser(r))
+        if os.path.isdir(r) and not any(r == x or r.startswith(x.rstrip("/") + "/") for x in roots):
+            roots.append(r)
+    return roots
+
+
+def walk_dirs(roots: list[str]):
+    """Every directory under the roots (no symlinked directories, no dot-directories). Yields (path, stat)."""
+    stack = list(reversed(roots))
+    while stack:
+        d = stack.pop()
+        try:
+            st = os.stat(d)
+        except OSError:
+            continue
+        yield d, st
+        subs = []
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                try:
+                    if e.name.startswith(".") or not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                subs.append(e.path)
+        stack.extend(sorted(subs, reverse=True))
+
+
+def fingerprint(roots: list[str]) -> tuple[str, int]:
+    """A hash of every music directory's path and mtime. Adding, removing or renaming a file or folder changes
+    its directory's mtime (rsync, cp, MTP, Samba and Finder all write new names), so this changes too."""
+    h = hashlib.sha1()
+    n = 0
+    for r in roots:
+        h.update(b"R" + r.encode("utf-8", "surrogateescape") + b"\0")
+    for d, st in walk_dirs(roots):
+        h.update(d.encode("utf-8", "surrogateescape") + b"\0" + str(st.st_mtime_ns).encode() + b"\n")
+        n += 1
+    return h.hexdigest(), n
+
+
+# ---------------------------------------------------------------- inotify (ctypes, no dependencies)
+
+IN_MODIFY = 0x2
+IN_ATTRIB = 0x4
+IN_CLOSE_WRITE = 0x8
+IN_MOVED_FROM = 0x40
+IN_MOVED_TO = 0x80
+IN_CREATE = 0x100
+IN_DELETE = 0x200
+IN_DELETE_SELF = 0x400
+IN_MOVE_SELF = 0x800
+IN_UNMOUNT = 0x2000
+IN_Q_OVERFLOW = 0x4000
+IN_IGNORED = 0x8000
+IN_ONLYDIR = 0x1000000
+IN_ISDIR = 0x40000000
+IN_NONBLOCK = 0o4000
+IN_CLOEXEC = 0o2000000
+# Names coming and going, and files finished writing. Not IN_MODIFY: a copy in progress would wake us per block.
+WATCH_MASK = (IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF
+              | IN_MOVE_SELF | IN_ONLYDIR)
+_EV = struct.Struct("iIII")
+
+
+class Inotify:
+    """Directory watches over the music roots. Events only mark the library dirty; new directories get watches."""
+
+    def __init__(self, max_watches: int = 16384):
+        name = ctypes.util.find_library("c") or "libc.so.6"
+        self.libc = ctypes.CDLL(name, use_errno=True)
+        self.fd = self.libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        self.max_watches = max_watches
+        self.wds: dict[int, str] = {}
+        self.full = False   # out of watches: the fingerprint check covers what is not watched
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def add(self, path: str) -> bool:
+        if len(self.wds) >= self.max_watches:
+            if not self.full:
+                log(f"watch limit ({self.max_watches}) reached; unwatched folders are covered by the start check")
+            self.full = True
+            return False
+        wd = self.libc.inotify_add_watch(self.fd, os.fsencode(path), WATCH_MASK)
+        if wd < 0:
+            e = ctypes.get_errno()
+            if e == errno.ENOSPC:
+                if not self.full:
+                    log("kernel inotify watch limit reached (fs.inotify.max_user_watches)")
+                self.full = True
+            return False
+        self.wds[wd] = path
+        return True
+
+    def add_tree(self, roots: list[str]) -> int:
+        n = 0
+        for d, _ in walk_dirs(roots):
+            if not self.add(d):
+                if self.full:
+                    break
+                continue
+            n += 1
+        return n
+
+    def reset(self, roots: list[str]) -> int:
+        for wd in list(self.wds):
+            self.libc.inotify_rm_watch(self.fd, wd)
+        self.wds.clear()
+        self.full = False
+        return self.add_tree(roots)
+
+    def read(self) -> tuple[int, bool]:
+        """Drain the queue. Returns (number of relevant events, overflowed)."""
+        count, overflow = 0, False
+        while True:
+            try:
+                buf = os.read(self.fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                raise
+            if not buf:
+                break
+            off = 0
+            while off + _EV.size <= len(buf):
+                wd, mask, _cookie, ln = _EV.unpack_from(buf, off)
+                name = buf[off + _EV.size: off + _EV.size + ln].split(b"\0", 1)[0]
+                off += _EV.size + ln
+                if mask & IN_Q_OVERFLOW:
+                    overflow = True
+                    continue
+                if mask & IN_IGNORED:
+                    self.wds.pop(wd, None)
+                    continue
+                parent = self.wds.get(wd)
+                if parent is None:
+                    continue
+                fname = os.fsdecode(name)
+                if fname.startswith("."):
+                    continue  # rsync/Finder temporaries (.name.XXXX, .DS_Store): the rename that follows counts
+                count += 1
+                if mask & IN_ISDIR and mask & (IN_CREATE | IN_MOVED_TO):
+                    self.add_tree([os.path.join(parent, fname)])
+        return count, overflow
+
+
+# ---------------------------------------------------------------- links, power, MPD, the player
+
+def _read(path: str, default: str = "") -> str:
+    try:
+        with open(SYS + path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def wifi_connected(iface: str) -> bool:
+    """Wi-Fi has a default route (iwd joined and networkd got an address and a gateway)."""
+    if _read(f"/sys/class/net/{iface}/carrier") != "1":
+        return False
+    for line in _read("/proc/net/route").splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 4 and f[0] == iface and f[1] == "00000000" and int(f[3], 16) & 0x2:
+            return True
+    return False
+
+
+def power_state() -> dict:
+    """{'plugged', 'charging', 'battery_pct'} from /sys/class/power_supply (any charger node, the battery node)."""
+    base = "/sys/class/power_supply"
+    out = {"plugged": False, "charging": False, "battery_pct": None}
+    try:
+        names = sorted(os.listdir(SYS + base))
+    except OSError:
+        return out
+    for name in names:
+        p = f"{base}/{name}"
+        typ = _read(p + "/type").lower()
+        if typ == "battery":
+            cap = _read(p + "/capacity")
+            if cap.isdigit() and out["battery_pct"] is None:
+                out["battery_pct"] = max(0, min(100, int(cap)))
+            if _read(p + "/status") in ("Charging", "Full"):
+                out["charging"] = True
+        elif _read(p + "/online") in ("1", "on", "yes", "true"):
+            out["plugged"] = True
+    return out
+
+
+def mpd_query(host: str, port: int, timeout: float = 2.0) -> dict:
+    """{'state': play|pause|stop|'', 'outputs': [enabled output names]}. Two short commands, then close."""
+    out = {"state": "", "outputs": []}
+    sock_path = os.environ.get("CAPSTAN_MPD_SOCKET", "")
+    try:
+        if sock_path:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            s.connect(sock_path)
+        else:
+            s = socket.create_connection((host, port), timeout=timeout)
+    except OSError:
+        return out
+    try:
+        f = s.makefile("rwb")
+        if not f.readline().startswith(b"OK MPD"):
+            return out
+        f.write(b"command_list_begin\nstatus\noutputs\ncommand_list_end\nclose\n")
+        f.flush()
+        name, enabled_names = None, []
+        for raw in f:
+            line = raw.decode("utf-8", "replace").rstrip("\n")
+            if line == "OK" or line.startswith("ACK"):
+                break
+            key, _, val = line.partition(": ")
+            if key == "state":
+                out["state"] = val
+            elif key == "outputname":
+                name = val
+            elif key == "outputenabled" and val == "1" and name:
+                enabled_names.append(name)
+        out["outputs"] = enabled_names
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return out
+
+
+def lowpower_playing(m: dict) -> bool:
+    return m.get("state") == "play" and LP_OUTPUT in (m.get("outputs") or [])
+
+
+def busctl(args: list[str], run=subprocess.run) -> tuple[int, str]:
+    exe = shutil.which("busctl") or "/usr/bin/busctl"
+    try:
+        r = run([exe, "--user", "--timeout=10", *args], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, str(e)
+    return r.returncode, (r.stdout or r.stderr or "").strip()
+
+
+def _busctl_str(out: str) -> str:
+    # busctl prints   s "started"
+    out = out.strip()
+    if out.startswith("s "):
+        out = out[2:].strip()
+        if out.startswith('"') and out.endswith('"'):
+            try:
+                return json.loads(out)
+            except ValueError:
+                return out[1:-1]
+    return out
+
+
+def player_rescan(run=subprocess.run) -> str:
+    """'started', 'busy', or 'error: ...' (player not running)."""
+    code, out = busctl(["call", PLAYER_BUS, PLAYER_PATH, PLAYER_IFACE, "Rescan"], run=run)
+    if code != 0:
+        return f"error: {out[:200]}"
+    return _busctl_str(out)
+
+
+def player_scanning(run=subprocess.run) -> bool | None:
+    code, out = busctl(["call", PLAYER_BUS, PLAYER_PATH, PLAYER_IFACE, "GetScanState"], run=run)
+    if code != 0:
+        return None
+    try:
+        return bool(json.loads(_busctl_str(out)).get("running"))
+    except (ValueError, AttributeError):
+        return None
+
+
+# ---------------------------------------------------------------- state
+
+class WifiHold:
+    """Marks Wi-Fi as in use for capstan-radio-autooff while a notes pass fetches: a hold file in its directory
+    naming this process, so a crash releases it too (the daemon there checks the pid). Taken at the first lookup,
+    dropped when the pass ends. Only when radio-autooff is installed (its hold directory exists). It never turns
+    Wi-Fi on: a pass only starts when Wi-Fi is already up."""
+
+    def __init__(self, enabled: bool = True, directory: str | None = None, pid: int | None = None):
+        self.enabled, self.dir, self.pid = enabled, directory or HOLD_DIR, pid or os.getpid()
+        self.path: str | None = None
+
+    def take(self) -> bool:
+        if self.path or not self.enabled or not os.path.isdir(self.dir):
+            return bool(self.path)
+        path = os.path.join(self.dir, HOLD_NAME)
+        tmp = f"{path}.tmp{self.pid}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(f"{self.pid}\n")
+            os.replace(tmp, path)
+            try:
+                os.chmod(path, 0o666)
+            except OSError:
+                pass
+        except OSError as e:
+            log(f"Wi-Fi hold not taken ({e})")
+            return False
+        self.path = path
+        return True
+
+    def release(self) -> None:
+        if not self.path:
+            return
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                mine = f.read().split()[:1] == [str(self.pid)]
+            if mine:
+                os.unlink(self.path)  # our own hold file only (another pass may have taken it since)
+        except OSError:
+            pass
+        self.path = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+class State:
+    def __init__(self, directory: Path = STATE_DIR):
+        self.path = Path(directory) / "state.json"
+        try:
+            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(self.data, dict):
+                self.data = {}
+        except (OSError, ValueError):
+            self.data = {}
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def update(self, **kw) -> None:
+        self.data.update(kw)
+        self.save()
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.data, indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log(f"state not saved: {e}")
+
+
+# ---------------------------------------------------------------- ReplayGain queue (new albums after import)
+# NAS / Auto-Import / USB copy land in the library; after a rescan we queue those album dirs for
+# capstan-rg-scan. If the player is charging the daemon starts capstan-library-rg.service shortly after
+# (same Nice=19 / idle I/O unit). If not, the queue waits for the next plug-in. rg = no skips this.
+
+_RG_AUDIO_EXTS = frozenset((
+    ".flac", ".wav", ".mp3", ".ogg", ".oga", ".opus",
+    ".m4a", ".alac", ".aif", ".aiff", ".wv", ".ape",
+))
+
+
+def rg_queue_path(state: State | None = None) -> Path:
+    return (state.path.parent if state is not None else STATE_DIR) / "rg-queue.json"
+
+
+def load_rg_queue(path: Path) -> list[str]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = doc.get("albums") if isinstance(doc, dict) else doc
+    if not isinstance(raw, list):
+        return []
+    out, seen = [], set()
+    for item in raw:
+        p = str(item)
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def save_rg_queue(path: Path, albums: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps({"version": 1, "albums": albums}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def enqueue_rg_albums(path: Path, albums: list[str]) -> list[str]:
+    q = load_rg_queue(path)
+    seen = set(q)
+    for a in albums:
+        if a and a not in seen:
+            q.append(a)
+            seen.add(a)
+    save_rg_queue(path, q)
+    return q
+
+
+def dequeue_rg_albums(path: Path, albums: list[str]) -> list[str]:
+    drop = set(albums)
+    q = [a for a in load_rg_queue(path) if a not in drop]
+    if path.is_file() or q:
+        try:
+            save_rg_queue(path, q)
+        except OSError as e:
+            log(f"rg queue not saved: {e}")
+    return q
+
+
+def album_dirs_with_audio(roots: list[str]) -> list[Path]:
+    out: list[Path] = []
+    for root in roots:
+        r = Path(root)
+        if not r.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(r):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            files = [f for f in filenames if not f.startswith(".") and Path(f).suffix.lower() in _RG_AUDIO_EXTS]
+            if files:
+                out.append(Path(dirpath))
+    return out
+
+
+def albums_newer_than(roots: list[str], since_ts: int) -> list[Path]:
+    """Album folders with an audio file created, moved in or changed at or after since_ts (unix seconds).
+
+    Reads the audio files' own mtime and ctime, never the folder's mtime: capstan-rg-scan's `.capstan-replaygain`
+    (and Finder's .DS_Store, a cover.jpg) move the folder mtime without the music changing, and an album that had
+    just been scanned was queued again after the next rescan or daemon restart. ctime cannot be preserved by a
+    copy (rsync -a, cp -p, Finder keep mtime), so an imported album with old mtimes still counts as new.
+    """
+    out: list[Path] = []
+    for album in album_dirs_with_audio(roots):
+        try:
+            for f in album.iterdir():
+                if f.name.startswith(".") or f.suffix.lower() not in _RG_AUDIO_EXTS:
+                    continue
+                st = f.stat()
+                if max(st.st_mtime, st.st_ctime) >= since_ts:
+                    out.append(album)
+                    break
+        except OSError:
+            continue
+    return out
+
+
+# ---------------------------------------------------------------- notes conditions and rate limit
+
+def notes_blocked(conf: dict, *, wifi=None, power=None, mpd=None) -> str:
+    """'' when a notes pass may run now, else the reason it may not."""
+    if not conf["enabled"] or not conf["notes"]:
+        return "notes off in library-sync.conf"
+    wifi = wifi_connected(conf["wifi_interface"]) if wifi is None else wifi
+    if not wifi:
+        return "no Wi-Fi"
+    power = power_state() if power is None else power
+    if not (power["plugged"] or power["charging"]):
+        return ON_BATTERY
+    mpd = mpd_query(conf["mpd_host"], conf["mpd_port"]) if mpd is None else mpd
+    if lowpower_playing(mpd):
+        return "playing on the low-power output"
+    return ""
+
+
+IDLE_INTERVAL_S = 24 * 3600
+
+
+def notes_wait(now: float, state: State, conf: dict, library_fp: str | None) -> float:
+    """Seconds before the next notes pass may start (0 = now). At most one per notes_min_interval_min; a library
+    that changed since the last pass shortens that to notes_new_after_min; a last pass that left nothing to do,
+    on an unchanged library, waits a day (for entries whose retry date comes up). A clock behind the last pass
+    (it went back, or was just corrected) never waits."""
+    last = state.get("notes_last_pass")
+    if not isinstance(last, (int, float)) or now < last:
+        return 0.0
+    interval = conf["notes_min_interval_min"] * 60
+    changed = bool(library_fp) and state.get("notes_last_fp") != library_fp
+    res = state.get("notes_last_result") or {}
+    if changed:
+        interval = min(interval, conf["notes_new_after_min"] * 60)
+    elif isinstance(res, dict) and res.get("pending") == 0 and not res.get("stopped") and "skipped" not in res:
+        interval = max(interval, IDLE_INTERVAL_S)
+    return max(0.0, last + interval - now)
+
+
+# ---------------------------------------------------------------- the notes pass
+
+def albums_from_index(db_path: Path, roots: list[str]):
+    """(AlbumFolder list, newest first, {folder: added_at}) from the player's index, read-only. None when the index
+    is missing or unreadable (the caller then reads tags from the folders)."""
+    from capstan_library_tools.music import AlbumFolder, Track
+
+    if not db_path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT t.path, t.title, t.artist, t.album, t.albumartist, COALESCE(a.added_at, 0) AS added "
+            "FROM tracks t LEFT JOIN albums a ON a.id = t.album_id ORDER BY t.path").fetchall()
+        conn.close()
+    except sqlite3.Error as e:
+        log(f"library index not readable ({e}); reading tags from the folders")
+        return None
+    folders: dict[str, list] = {}
+    added: dict[str, int] = {}
+    for r in rows:
+        path = r["path"]
+        if roots and not any(path == x or path.startswith(x.rstrip("/") + "/") for x in roots):
+            continue
+        folder = os.path.dirname(path)
+        tags = {k: (r[k] or "") for k in ("title", "artist", "album", "albumartist")}
+        folders.setdefault(folder, []).append(Track(path=Path(path), tags={k: v for k, v in tags.items() if v}))
+        added[folder] = max(added.get(folder, 0), int(r["added"] or 0))
+    albums = [AlbumFolder(path=Path(f), relative=Path(os.path.basename(f)), tracks=t) for f, t in folders.items()]
+    albums.sort(key=lambda a: (-added.get(str(a.path), 0), str(a.path).casefold()))
+    return albums, added
+
+
+def albums_from_folders(roots: list[str]):
+    from capstan_library_tools.music import scan_library
+
+    albums = []
+    for r in roots:
+        try:
+            albums += scan_library(r)
+        except FileNotFoundError:
+            continue
+    return albums, {}
+
+
+def tool_settings(conf: dict):
+    from capstan_library_tools import USER_AGENT
+    from capstan_library_tools.config import Settings
+
+    s = Settings(
+        data_dir=str(expand(conf["notes_dir"])),
+        user_agent=f"CapstanLibrarySync/{VERSION} {USER_AGENT.split(' ', 1)[-1]}",
+        notes_sources=conf["notes_sources"].replace(" ", ","), notes_review_sites=conf["notes_review_sites"],
+        notes_language=conf["notes_language"] or "en", notes_retry_days=str(conf["notes_retry_days"]),
+        discogs_token_file=conf["discogs_token_file"],
+    )
+    return s
+
+
+def notes_pass(conf: dict, *, dry_run: bool = False, max_items: int | None = None, check: bool = False,
+               due: bool = False, state: State | None = None, mb=None, fetch=None, interval: float = 1.0,
+               now=time.time, mono=time.monotonic, hold: WifiHold | None = None) -> tuple[int, dict]:
+    """One pass: newly added albums first, then the backlog, within the lookup and time caps. Returns
+    (exit code, summary). With check=True the conditions are tested first and between lookups; with due=True the
+    rate limit too (the unit and the timer run it that way)."""
+    hold = hold if hold is not None else WifiHold(conf["notes_wifi_hold"] and not dry_run)
+    try:
+        return _notes_pass(conf, dry_run=dry_run, max_items=max_items, check=check, due=due, state=state, mb=mb,
+                           fetch=fetch, interval=interval, now=now, mono=mono, hold=hold)
+    finally:
+        hold.release()
+
+
+def _notes_pass(conf, *, dry_run, max_items, check, due, state, mb, fetch, interval, now, mono, hold):
+    state = state or State()
+    t0, started = mono(), now()
+    power = power_state()
+    if max_items is None:
+        max_items = conf["notes_max_items"]
+    deadline = t0 + conf["notes_max_minutes"] * 60 if conf["notes_max_minutes"] > 0 else None
+    if check:
+        why = notes_blocked(conf, power=power)
+        if why:
+            return EX_TEMPFAIL, {"skipped": why}
+    library_fp = state.get("fingerprint")
+    if due:
+        wait = notes_wait(started, state, conf, library_fp)
+        if wait > 0:
+            return EX_TEMPFAIL, {"skipped": f"not due for {wait / 60:.0f} min", "not_due": True}
+
+    from capstan_library_tools.notes import build_from_settings, format_report, run  # after the cheap checks
+
+    def keep_going() -> bool:
+        if deadline is not None and mono() > deadline:
+            return False
+        if check and notes_blocked(conf):
+            return False
+        hold.take()  # a lookup follows: Wi-Fi is in use from here until the pass ends
+        return True
+
+    roots = notes_roots(conf)
+    nd = os.path.abspath(expand(conf["notes_dir"]))
+    for r in roots:
+        if nd == r or nd.startswith(r.rstrip("/") + "/"):
+            raise SystemExit(f"capstan-library-sync: notes_dir {nd} is inside the music folder {r}; refusing")
+    got = albums_from_index(expand(conf["library_db"]), roots)
+    source = "player index"
+    if got is None:
+        got, source = albums_from_folders(roots), "folder tags"
+    albums, added = got
+    if source == "player index":
+        # Roots the player does not index (a music card or internal storage outside its library.conf): their tags.
+        inside = {r for r in roots for a in albums if str(a.path) == r or str(a.path).startswith(r.rstrip("/") + "/")}
+        rest = [r for r in roots if r not in inside]
+        if rest:
+            more, _ = albums_from_folders(rest)
+            if more:
+                albums = albums + more
+                source = "player index + folder tags (" + ", ".join(rest) + ")"
+    last_added = int(state.get("notes_last_added") or 0)
+    new = [a for a in albums if added.get(str(a.path), 0) > last_added]
+    settings = tool_settings(conf)
+    mb, gatherer, writer, wlog = build_from_settings(settings, dry_run=dry_run, interval=interval, fetch=fetch, mb=mb)
+    for line in wlog:
+        log(line)
+    data_dir = settings.data_dir
+    kw = {"gatherer": gatherer, "writer": writer, "dry_run": dry_run, "keep_going": keep_going,
+          "retry_days": int(conf["notes_retry_days"] or 7)}
+    reports = []
+    budget = max_items
+    if new:
+        r = run(None, data_dir, mb, albums=new, limit=budget, **kw)
+        reports.append(r)
+        budget = max(0, budget - r.lookups) if budget else 0
+    if not reports or (not reports[-1].stopped and (budget or not max_items)):
+        reports.append(run(None, data_dir, mb, albums=albums, limit=budget if max_items else 0, **kw))
+    log_lines = [x for r in reports for x in r.log]
+    wrote = [x for x in log_lines if " wrote:" in x or " would write:" in x]
+    net = [x for x in log_lines if "(network:" in x]
+    lookups = sum(r.lookups for r in reports)
+    summary = {
+        "time": int(started), "seconds": round(mono() - t0, 1), "albums": len(albums), "new_albums": len(new),
+        "albums_from": source, "writer": reports[-1].writer, "lookups": lookups, "wrote": wrote,
+        "network_errors": len(net), "pending": reports[-1].pending, "stopped": reports[-1].stopped,
+        "max_items": max_items, "dry_run": dry_run, "wifi_hold": bool(hold.path),
+    }
+    for r in reports:
+        sys.stdout.write(format_report(r, show=dry_run))
+    sys.stdout.flush()
+    offline = lookups > 0 and len(net) == lookups and not wrote
+    if not dry_run:
+        upd = {"notes_last_result": summary}
+        if not offline:
+            upd.update(notes_last_pass=int(started))
+            if library_fp:
+                upd["notes_last_fp"] = library_fp
+            if not reports[-1].stopped and added:
+                upd["notes_last_added"] = max(added.values())
+        state.update(**upd)
+    log(f"notes pass: {len(wrote)} written, {lookups} looked up, {summary['pending']} left"
+        + (f" ({summary['stopped']})" if summary["stopped"] else "") + (" [offline]" if offline else ""))
+    return (EX_TEMPFAIL if offline else 0), summary
+
+
+# ---------------------------------------------------------------- the daemon
+
+def netlink_socket():
+    """rtnetlink: link, IPv4 address and route changes (Wi-Fi up/down). None when unavailable."""
+    try:
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+        s.bind((0, 0x1 | 0x10 | 0x40))  # RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE
+        s.setblocking(False)
+        return s
+    except OSError as e:
+        log(f"netlink unavailable ({e}); Wi-Fi checked every 5 min")
+        return None
+
+
+def uevent_socket():
+    """Kernel uevents (power_supply online/status changes: plugged in, unplugged). None when unavailable."""
+    try:
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)  # NETLINK_KOBJECT_UEVENT
+        s.bind((0, 1))
+        s.setblocking(False)
+        return s
+    except OSError as e:
+        log(f"uevents unavailable ({e}); charging is checked on Wi-Fi changes only")
+        return None
+
+
+def power_uevent(sock) -> bool:
+    """Drain the uevent socket; True when a power_supply event came in."""
+    hit = False
+    try:
+        while True:
+            msg = sock.recv(65536)
+            if not msg:
+                break
+            if b"SUBSYSTEM=power_supply" in msg:
+                hit = True
+    except BlockingIOError:
+        pass
+    except OSError as e:
+        log(f"uevent recv: {e}")
+    return hit
+
+
+def systemctl_user(args: list[str], run=subprocess.run) -> tuple[int, str]:
+    try:
+        r = run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=15, check=False)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, str(e)
+
+
+class UnitChild:
+    """A notes pass run as the notes user unit (capstan-library-notes.service), polled like a Popen. Done when the
+    unit is inactive again after a new invocation (or after it was seen running: a timer started it first)."""
+
+    POLL_S = 10.0
+    START_GRACE_S = 90.0
+
+    def __init__(self, unit: str, *, systemctl=systemctl_user, mono=time.monotonic):
+        self.unit, self.systemctl, self.mono = unit, systemctl, mono
+        self.t0 = mono()
+        self.before = self._show().get("InvocationID", "")
+        code, out = systemctl(["start", "--no-block", unit])
+        self.failed = code != 0
+        if self.failed:
+            log(f"could not start {unit}: {out.strip() or code}")
+        self.seen_running = False
+
+    def _show(self) -> dict:
+        code, out = self.systemctl(["show", "-p", "ActiveState", "-p", "InvocationID", "-p", "ExecMainStatus",
+                                    "-p", "Result", self.unit])
+        info = {}
+        for line in out.splitlines() if code == 0 else []:
+            k, _, v = line.partition("=")
+            info[k.strip()] = v.strip()
+        return info
+
+    def poll(self):
+        if self.failed:
+            return 1
+        info = self._show()
+        state = info.get("ActiveState", "")
+        if state in ("activating", "active", "deactivating", "reloading"):
+            self.seen_running = True
+            return None
+        new = info.get("InvocationID", "") not in ("", self.before)
+        if new or self.seen_running:
+            try:
+                return int(info.get("ExecMainStatus") or 0)
+            except ValueError:
+                return 1
+        if self.mono() - self.t0 > self.START_GRACE_S:
+            return EX_TEMPFAIL  # the job never ran (unit missing or refused); the next event or the timer retries
+        return None
+
+    def stop(self) -> None:
+        self.systemctl(["stop", "--no-block", self.unit])
+
+
+class ProcChild:
+    """The same pass as a child process, where no systemd user manager runs this daemon."""
+
+    POLL_S = 5.0
+
+    def __init__(self, cmd: list[str]):
+        self.p = subprocess.Popen(cmd)
+
+    def poll(self):
+        return self.p.poll()
+
+    def stop(self) -> None:
+        if self.p.poll() is None:
+            self.p.terminate()
+
+
+class Daemon:
+    """Timers and decisions; the select loop in watch() feeds it events. Every external effect is injectable."""
+
+    def __init__(self, conf: dict, state: State, *, mono=time.monotonic, now=time.time, rescan=player_rescan,
+                 scanning=player_scanning, blocked=None, spawn=None, wifi=None, mpd=None, roots=None, power=None,
+                 start_rg=None):
+        self.conf, self.state, self.mono, self.now = conf, state, mono, now
+        self.rescan_fn, self.scanning_fn = rescan, scanning
+        self.blocked_fn = blocked or (lambda: notes_blocked(conf))
+        self.spawn_fn = spawn or self._spawn
+        self.start_rg_fn = start_rg or self._start_rg
+        self.wifi_fn = wifi or (lambda: wifi_connected(conf["wifi_interface"]))
+        self.mpd_fn = mpd or (lambda: mpd_query(conf["mpd_host"], conf["mpd_port"]))
+        self.roots_fn = roots or (lambda: library_roots(conf))
+        self.power_fn = power or power_state
+        self.charging = False
+        self.roots: list[str] = []
+        self.rescan_due: float | None = None
+        self.rescan_tries = 0
+        self.force_rescan = False
+        self.notes_due: float | None = None
+        self.rg_due: float | None = None
+        self.child = None
+        self.child_t0 = 0.0
+        self.child_fp: str | None = None
+        self.wifi = False
+        self.fp: str | None = state.get("fingerprint")
+
+    # -- index
+    def library_changed(self, reason: str, force: bool = True) -> None:
+        """force: the change was seen (inotify), so rescan even if no directory mtime moved (a tag edited in
+        place). Mount changes pass force=False and rely on the fingerprint."""
+        if not self.conf["index"]:
+            return
+        self.force_rescan = self.force_rescan or force
+        due = self.mono() + self.conf["quiet_s"]
+        if self.rescan_due is None:
+            log(f"library changed ({reason}); rescan after {self.conf['quiet_s']:.0f} s of quiet")
+        self.rescan_due = due  # every new event restarts the quiet period
+        self.rescan_tries = 0
+
+    def start(self) -> None:
+        self.roots = self.roots_fn()
+        if self.conf["index"]:
+            self.rescan_due = self.mono() + self.conf["start_delay_s"]
+        self.links_changed()
+
+    def try_rescan(self) -> None:
+        now = self.mono()
+        self.rescan_due = None
+        if self.conf["defer_while_lowpower"] and lowpower_playing(self.mpd_fn()):
+            log("playing on the low-power output; rescan deferred")
+            self.rescan_due = now + self.conf["defer_retry_s"]
+            return
+        fp, n = fingerprint(self.roots)
+        if fp == self.state.get("fingerprint") and not self.force_rescan:
+            self.fp = fp
+            log(f"library unchanged ({n} folders); no rescan")
+            return
+        prev_indexed = int(self.state.get("indexed_at") or 0)
+        r = self.rescan_fn()
+        if r == "started":
+            log(f"player rescan started ({n} folders)")
+            self.force_rescan = False
+            self.fp = fp
+            self.state.update(fingerprint=fp, indexed_at=int(self.now()), roots=self.roots, folders=n)
+            self._rg_after_rescan(prev_indexed)
+            if self.wifi and self.charging and self.conf["notes"]:
+                self.notes_due = now + max(self.conf["retry_s"], 30.0)  # after the scan has added the albums
+            return
+        self.rescan_tries += 1
+        if self.rescan_tries > 10:
+            log(f"player rescan: {r}; giving up until the next change or restart")
+            self.rescan_tries = 0
+            return
+        log(f"player rescan: {r}; trying again in {self.conf['retry_s']:.0f} s")
+        self.rescan_due = now + self.conf["retry_s"]
+
+    def mounts_changed(self) -> bool:
+        roots = self.roots_fn()
+        if roots != self.roots:
+            log(f"library roots now: {', '.join(roots) or 'none'}")
+            self.roots = roots
+            self.library_changed("mounts", force=False)
+            return True
+        return False
+
+    # -- notes
+    def links_changed(self) -> None:
+        """Wi-Fi or power changed. Notes are scheduled only while both Wi-Fi is up and the player is charging;
+        otherwise nothing is pending for notes, so the loop has no notes timer on battery."""
+        up = bool(self.wifi_fn())
+        p = self.power_fn()
+        charging = bool(p.get("plugged") or p.get("charging"))
+        if up != self.wifi:
+            log("Wi-Fi connected" if up else "Wi-Fi disconnected")
+        if charging != self.charging:
+            log("charging" if charging else "on battery")
+        ready, was = up and charging, self.wifi and self.charging
+        was_charging = self.charging
+        self.wifi, self.charging = up, charging
+        if charging and not was_charging and self.conf.get("enabled", True) and self.conf.get("rg", True):
+            if load_rg_queue(rg_queue_path(self.state)):
+                self.rg_due = self.mono() + 5.0  # new imports wait for the next charge
+        elif not charging:
+            self.rg_due = None
+        if ready and not was and self.conf["notes"]:
+            self.notes_due = self.mono() + 10.0  # let DNS settle
+        elif not ready:
+            self.notes_due = None
+            if self.child is not None and hasattr(self.child, "stop"):
+                log("notes pass stopped: " + ("on battery" if not charging else "Wi-Fi down"))
+                self.child.stop()  # the pass also stops itself at its next lookup
+
+    def try_notes(self) -> None:
+        now = self.mono()
+        self.notes_due = None
+        if self.child is not None or not (self.wifi and self.charging):
+            return
+        wait = notes_wait(self.now(), self.state, self.conf, self.fp)
+        if wait > 0:
+            self.notes_due = now + wait
+            return
+        why = self.blocked_fn()
+        if why:
+            if why not in ("no Wi-Fi", ON_BATTERY):  # those come back as events, not by looking again
+                log(f"notes waiting: {why}")
+                self.notes_due = now + self.conf["notes_recheck_s"]
+            return
+        if self.rescan_due is not None or self.scanning_fn():
+            self.notes_due = now + self.conf["retry_s"]  # let the index catch up first
+            return
+        log("notes pass starting")
+        self.child = self.spawn_fn()
+        self.child_t0 = now
+        self.child_fp = self.fp
+
+    def _start_rg(self) -> None:
+        unit = self.conf.get("rg_unit") or "capstan-library-rg.service"
+        if shutil.which("systemctl"):
+            code, out = systemctl_user(["start", "--no-block", unit])
+            if code != 0:
+                log(f"could not start {unit}: {out.strip() or code}")
+            else:
+                log(f"ReplayGain pass starting ({unit})")
+        else:
+            log("systemctl not available; ReplayGain queue will wait for the timer")
+
+    def _rg_after_rescan(self, prev_indexed: int) -> None:
+        if not self.conf.get("enabled", True) or not self.conf.get("rg", True):
+            return
+        albums = [str(p) for p in albums_newer_than(self.roots, prev_indexed)]
+        if not albums:
+            return
+        q = enqueue_rg_albums(rg_queue_path(self.state), albums)
+        log(f"queued {len(albums)} album(s) for ReplayGain ({len(q)} in the queue)")
+        if self.charging:
+            self.rg_due = self.mono() + 30.0  # let the index catch up, same idea as notes
+
+    def try_rg(self) -> None:
+        now = self.mono()
+        self.rg_due = None
+        if not self.conf.get("enabled", True) or not self.conf.get("rg", True):
+            return
+        p = self.power_fn()
+        if not (p.get("plugged") or p.get("charging")):
+            return
+        if self.conf.get("defer_while_lowpower", True) and lowpower_playing(self.mpd_fn()):
+            log("playing on the low-power output; ReplayGain scan deferred")
+            self.rg_due = now + self.conf["defer_retry_s"]
+            return
+        self.start_rg_fn()
+
+    def _spawn(self):
+        unit = self.conf.get("notes_unit") or ""
+        if unit and os.environ.get("INVOCATION_ID") and shutil.which("systemctl"):
+            return UnitChild(unit)  # under the user manager: the pass runs as its own unit (limits, journal)
+        cmd = [sys.executable, os.path.abspath(sys.argv[0]), "notes", "--check", "--due", "--from-daemon"]
+        for tool, args in (("ionice", ["-c", "3"]), ("nice", ["-n", "19"])):
+            exe = shutil.which(tool)
+            if exe:
+                cmd = [exe, *args, *cmd]
+        return ProcChild(cmd)
+
+    def child_done(self) -> None:
+        code = self.child.poll()
+        if code is None:
+            return
+        self.child = None
+        self.state.__init__(self.state.path.parent)  # the pass wrote its results
+        if code == 0:
+            self.state.update(notes_last_fp=self.child_fp)
+        if code == EX_TEMPFAIL:
+            res = self.state.get("notes_last_result") or {}
+            log(f"notes pass did not run or was offline: {res.get('skipped') or res.get('stopped') or 'see log'}")
+            if self.wifi and self.charging:
+                self.notes_due = self.mono() + self.conf["notes_recheck_s"]
+        elif code != 0:
+            log(f"notes pass failed (exit {code}); next try after the usual interval")
+            self.state.update(notes_last_pass=int(self.now()))
+        if self.wifi and self.charging and self.notes_due is None:
+            self.notes_due = self.mono() + 1.0  # notes_wait() schedules the next one
+
+    # -- loop
+    def tick(self) -> None:
+        now = self.mono()
+        if self.child is not None:
+            self.child_done()
+        if self.rescan_due is not None and now >= self.rescan_due:
+            self.try_rescan()
+        if self.notes_due is not None and now >= self.notes_due:
+            self.try_notes()
+        if self.rg_due is not None and now >= self.rg_due:
+            self.try_rg()
+
+    def timeout(self) -> float | None:
+        dues = [d for d in (self.rescan_due, self.notes_due, self.rg_due) if d is not None]
+        if self.child is not None:
+            dues.append(self.mono() + float(getattr(self.child, "POLL_S", 5.0)))
+        if not dues:
+            return None
+        return max(0.0, min(dues) - self.mono())
+
+
+def watch(conf: dict) -> int:
+    if not conf["enabled"] or not (conf["index"] or conf["notes"]):
+        log("off (enabled = no, or index and notes both off, in library-sync.conf)")
+        return 0
+    state = State()
+    d = Daemon(conf, state)
+    d.start()
+    ino = None
+    if conf["index"]:
+        try:
+            ino = Inotify(conf["max_watches"])
+            t = time.monotonic()
+            n = ino.add_tree(d.roots)
+            log(f"watching {n} folders under {', '.join(d.roots) or 'no roots'} ({time.monotonic() - t:.2f} s)")
+        except OSError as e:
+            log(f"inotify unavailable ({e}); only the start and mount checks run")
+            ino = None
+    nl = netlink_socket() if conf["notes"] else None
+    ue = uevent_socket() if conf["notes"] else None
+    try:
+        mounts = open(SYS + "/proc/self/mountinfo", "rb")  # noqa: SIM115 - polled for the daemon's lifetime
+    except OSError:
+        mounts = None
+    while True:
+        t = d.timeout()
+        if conf["notes"] and nl is None:
+            t = 300.0 if t is None else min(t, 300.0)
+        rl = [x for x in (ino.fd if ino else None, nl, ue) if x is not None]
+        xl = [mounts] if mounts else []
+        try:
+            r, _, x = select.select(rl, [], xl, t)
+        except InterruptedError:
+            continue
+        if ino and ino.fd in r:
+            count, overflow = ino.read()
+            if overflow:
+                ino.reset(d.roots)
+                d.library_changed("event queue overflow")
+            elif count:
+                d.library_changed("files")
+        if nl is not None and nl in r:
+            try:
+                while nl.recv(65536):
+                    pass
+            except BlockingIOError:
+                pass
+            except OSError as e:
+                log(f"netlink recv: {e}")
+        power_hit = ue is not None and ue in r and power_uevent(ue)
+        if (nl is not None and nl in r) or (conf["notes"] and nl is None) or power_hit:
+            d.links_changed()
+        if mounts and mounts in x:
+            mounts.seek(0)
+            mounts.read()
+            if d.mounts_changed() and ino:
+                ino.reset(d.roots)
+        d.tick()
+
+
+# ---------------------------------------------------------------- CLI
+
+def status(conf: dict, as_json: bool) -> int:
+    state = State()
+    roots = library_roots(conf)
+    fp, n = fingerprint(roots)
+    m = mpd_query(conf["mpd_host"], conf["mpd_port"])
+    info = {
+        "version": VERSION, "conf": conf, "roots": roots, "folders": n,
+        "library_changed_since_index": fp != state.get("fingerprint"),
+        "indexed_at": state.get("indexed_at"), "wifi": wifi_connected(conf["wifi_interface"]),
+        "power": power_state(), "mpd": m, "notes_blocked": notes_blocked(conf, mpd=m),
+        "notes_wait_s": round(notes_wait(time.time(), state, conf, fp)),
+        "notes_last_pass": state.get("notes_last_pass"),
+        "notes_last_result": state.get("notes_last_result"),
+    }
+    if as_json:
+        print(json.dumps(info, indent=1, default=str))
+        return 0
+
+    def ts(v):
+        return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(v)) if isinstance(v, (int, float)) else "never"
+
+    print(f"capstan-library-sync {VERSION}: index {'on' if conf['index'] else 'off'}, notes "
+          f"{'on (extractive)' if conf['notes'] else 'off'}")
+    print(f"roots: {', '.join(roots) or 'none'} ({n} folders); changed since last index: "
+          f"{'yes' if info['library_changed_since_index'] else 'no'}; last index request: {ts(info['indexed_at'])}")
+    print(f"Wi-Fi: {'up' if info['wifi'] else 'down'}; power: {info['power']}; MPD: {m.get('state') or 'n/a'} "
+          f"{'/'.join(m.get('outputs') or [])}")
+    res = info["notes_last_result"] or {}
+    print(f"notes: last pass {ts(info['notes_last_pass'])}; next allowed in {info['notes_wait_s']} s; "
+          f"now: {info['notes_blocked'] or 'allowed'}")
+    if res:
+        print(f"  last result: {len(res.get('wrote') or [])} written, {res.get('lookups', 0)} looked up, "
+              f"{res.get('pending', 0)} left {res.get('stopped') or res.get('skipped') or ''}".rstrip())
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="capstan-library-sync", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("watch")
+    r = sub.add_parser("rescan")
+    r.add_argument("--force", action="store_true", help="ask the player to rescan even if nothing changed")
+    n = sub.add_parser("notes")
+    n.add_argument("--dry-run", action="store_true")
+    n.add_argument("--max-items", type=int, default=None, help="lookup cap for this pass (0 = no cap)")
+    n.add_argument("--check", action="store_true", help="run only if the conditions allow it, stop when they change")
+    n.add_argument("--due", action="store_true", help="and only if the rate limit allows a pass now")
+    n.add_argument("--from-daemon", action="store_true", help=argparse.SUPPRESS)
+    s = sub.add_parser("status")
+    s.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+    conf = load_conf()
+    if a.cmd == "watch":
+        return watch(conf)
+    if a.cmd == "status":
+        return status(conf, a.json)
+    if a.cmd == "rescan":
+        state = State()
+        roots = library_roots(conf)
+        fp, cnt = fingerprint(roots)
+        if fp == state.get("fingerprint") and not a.force:
+            print(f"library unchanged ({cnt} folders); use --force to rescan anyway")
+            return 0
+        res = player_rescan()
+        print(f"player rescan: {res}")
+        if res == "started":
+            state.update(fingerprint=fp, indexed_at=int(time.time()), roots=roots, folders=cnt)
+            return 0
+        return 1
+    if a.cmd == "notes":
+        if not a.check and not a.from_daemon and not conf["notes"]:
+            log("notes = no in library-sync.conf; running anyway because it was asked for by hand")
+        code, summary = notes_pass(conf, dry_run=a.dry_run, max_items=a.max_items, check=a.check, due=a.due)
+        if "skipped" in summary:
+            log(f"notes pass not run: {summary['skipped']}")
+            if not summary.get("not_due"):  # keep the last real result for the rate limit
+                State().update(notes_last_result=summary)
+        return code
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

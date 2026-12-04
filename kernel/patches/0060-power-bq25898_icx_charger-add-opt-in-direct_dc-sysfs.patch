@@ -1,0 +1,95 @@
+From 201b235ac58e6cb5d0120bc6a254ae41a18af180 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:26:30 +0000
+Subject: [PATCH 60/60] power: bq25898_icx_charger: add opt-in direct_dc sysfs
+ attribute
+
+Expose read/write direct_dc (0/1, default 0) on the BQ25898 ICX charger
+device. When 1, masks CHG_CONFIG (chg_config_mask_new = 0) so USB VBUS
+powers VSYS directly while battery charging pauses and the cell remains
+connected as backup.
+---
+ drivers/power/supply/bq25898_icx_charger.c | 49 +++++++++++++++++++++-
+ 1 file changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/bq25898_icx_charger.c b/drivers/power/supply/bq25898_icx_charger.c
+index 39c3b5636..3bdc31683 100644
+--- a/drivers/power/supply/bq25898_icx_charger.c
++++ b/drivers/power/supply/bq25898_icx_charger.c
+@@ -694,6 +694,7 @@ struct bq25898_device {
+ 	bool				ichg_down_new;	 /* TC */
+ 	bool				vreg_down_new;	 /* TC */
+ 	bool				care_mode_new;	 /* TC */
++	bool				direct_dc_new;	 /* TC: Capstan Direct DC */
+ 	int				chg_config_mask_new; /* TC */
+ 	bool				ichg_down_current; /* TC */
+ 	bool				vreg_down_current; /* TC */
+@@ -1277,7 +1278,9 @@ static void bq25898_charge_config_mask_work(struct bq25898_device *bq)
+ 
+ 	soft_cold_state = bq->soft_cold_state;
+ 
+-	bq->chg_config_mask_new = 1;
++	/* Capstan Direct DC: mask CHG_CONFIG so VBUS powers VSYS directly
++	 * while battery charging stays inhibited and battery remains backup. */
++	bq->chg_config_mask_new = bq->direct_dc_new ? 0 : 1;
+ 
+ 	switch (soft_cold_state) {
+ 	case SOFT_COLD_STATE_LOW:
+@@ -4971,6 +4974,49 @@ static DEVICE_ATTR(care_mode, 0644,
+ 	bq25898_care_mode_store
+ 	);
+ 
++/* Capstan Direct DC: inhibit battery charging while VBUS powers VSYS. */
++static ssize_t bq25898_direct_dc_show(
++	struct device *dev,
++	struct device_attribute *attr,
++	char *buf)
++{
++	struct bq25898_device *bq = dev_get_drvdata(dev);
++	ssize_t result;
++
++	down(&(bq->sem_this));
++	result = snprintf(buf, PAGE_SIZE, "%d\n", bq->direct_dc_new ? 1 : 0);
++	up(&(bq->sem_this));
++	return result;
++}
++
++static ssize_t bq25898_direct_dc_store(
++	struct device *dev,
++	struct device_attribute *attr,
++	const char *buf,
++	size_t size)
++{
++	struct bq25898_device *bq = dev_get_drvdata(dev);
++	long val;
++	int ret;
++
++	if (size >= PAGE_SIZE)
++		return -EINVAL;
++	ret = kstrtol(buf, 0, &val);
++	if (ret != 0)
++		return (ssize_t)ret;
++
++	down(&(bq->sem_this));
++	bq->direct_dc_new = (val != 0);
++	up(&(bq->sem_this));
++	set_bit(CHARGER_EVENT_CARE_MODE, &(bq->charger_event));
++	bq25898_charger_thread_wake(bq);
++	return (__force ssize_t)size;
++}
++
++static DEVICE_ATTR(direct_dc, 0644,
++	bq25898_direct_dc_show,
++	bq25898_direct_dc_store
++	);
+ 
+ 
+ static struct attribute *bq25898_attributes[] = {
+@@ -4980,6 +5026,7 @@ static struct attribute *bq25898_attributes[] = {
+ 	&dev_attr_soft_warm_temp_high.attr,
+ 	&dev_attr_soft_cold_temp.attr,
+ 	&dev_attr_care_mode.attr,
++	&dev_attr_direct_dc.attr,
+ 	NULL,
+ };
+ 

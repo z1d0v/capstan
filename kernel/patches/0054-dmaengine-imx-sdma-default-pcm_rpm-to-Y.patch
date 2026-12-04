@@ -1,0 +1,30 @@
+From 88f845919df69cdf6194bf53ce0c4e53660ef5e4 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:42:20 +0400
+Subject: [PATCH 54/60] dmaengine: imx-sdma: default pcm_rpm to Y
+
+Let the audiomix SDMA runtime-suspend after the last PCM close by
+default. Runtime test on -27 (3 cycles of PCM 192k/S24 and DSD-as-PCM
+352.8k/S32 with pause/resume): the engine suspended 2.4-2.7 s after each
+stop or pause, audiomix powered down, no xruns or kernel errors.
+imx_sdma.pcm_rpm=N (cmdline or sysfs) brings back the old forbid.
+---
+ drivers/dma/imx-sdma.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+index 285d909bf..b3f5f404a 100644
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -741,8 +741,10 @@ MODULE_DEVICE_TABLE(of, sdma_dt_ids);
+  * MICFIL, imx-pcm-dma) holds a runtime reference from open to close instead, and the engine autosuspends
+  * SDMA_AUTOSUSPEND_MS after the last close. memcpy (ASRC m2m) keeps the old forbid. Read at each slave config, so
+  * it can be flipped at runtime; after flipping to Y, "auto" in power/control drops a forbid already taken.
++ * Default Y (tested at runtime on -27: SDMA2 suspends 2.4-2.7 s after stop or pause, PCM and DSD, no xruns);
++ * imx_sdma.pcm_rpm=N on the cmdline or in sysfs restores the old forbid-on-config behaviour.
+  */
+-static bool pcm_rpm;
++static bool pcm_rpm = true;
+ module_param(pcm_rpm, bool, 0644);
+ MODULE_PARM_DESC(pcm_rpm, "slave config relies on the PCM runtime reference instead of forbidding runtime suspend");
+ #define SDMA_AUTOSUSPEND_MS	2000

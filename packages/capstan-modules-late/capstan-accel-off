@@ -1,0 +1,118 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Keep the BMA422 accelerometer in suspend. Capstan has no auto-rotate, so nothing reads it.
+
+The bma4xy module is blacklisted (/usr/lib/modprobe.d/capstan-accel-off.conf), so no driver binds
+the DT device (bosch,bma4xy). This sets the chip itself to its lowest state over i2c-dev: a soft
+reset (CMD 0x7E = 0xB6) leaves it as after power-on: accel off (PWR_CTRL 0x7D = 0x00) and advanced
+power save on (PWR_CONF 0x7C bit 0), with no feature config loaded. The stock driver's probe leaves
+power save off, and stock Android can leave the accel running before a warm reboot into Capstan.
+
+Never fails the boot. Does nothing when a driver is bound (someone ran modprobe bma4xy).
+"""
+import fcntl
+import os
+import sys
+import time
+
+I2C_SLAVE = 0x0703
+CHIP_IDS = (0x11, 0x12, 0x13)  # BMA42x family; the AM2's BMA422 reads 0x12
+REG_CHIP_ID, REG_PWR_CONF, REG_PWR_CTRL, REG_CMD = 0x00, 0x7C, 0x7D, 0x7E
+CMD_SOFTRESET = 0xB6
+SYSFS = os.environ.get("CAPSTAN_I2C_SYSFS", "/sys/bus/i2c/devices")
+DEV = os.environ.get("CAPSTAN_I2C_DEV", "/dev/i2c-%d")
+
+
+def log(msg):
+    print("capstan-accel-off: " + msg, flush=True)
+
+
+def find_device(sysfs=SYSFS):
+    """(bus, addr, bound) for the DT node with compatible bosch,bma4xy, or None."""
+    try:
+        names = sorted(os.listdir(sysfs))
+    except OSError:
+        return None
+    for n in names:
+        try:
+            with open(os.path.join(sysfs, n, "of_node", "compatible"), "rb") as f:
+                compat = f.read().split(b"\0")
+        except OSError:
+            continue
+        if b"bosch,bma4xy" not in compat or "-" not in n:
+            continue
+        bus, addr = n.split("-", 1)
+        bound = os.path.exists(os.path.join(sysfs, n, "driver"))
+        return int(bus), int(addr, 16), bound
+    return None
+
+
+class Bus:
+    def __init__(self, bus, addr):
+        self.fd = os.open(DEV % bus, os.O_RDWR)
+        fcntl.ioctl(self.fd, I2C_SLAVE, addr)  # EBUSY when a kernel driver owns the address
+
+    def read(self, reg):
+        os.write(self.fd, bytes([reg]))
+        return os.read(self.fd, 1)[0]
+
+    def write(self, reg, val):
+        os.write(self.fd, bytes([reg, val]))
+
+    def close(self):
+        os.close(self.fd)
+
+
+def suspended(conf, ctrl):
+    return bool(conf & 0x01) and (ctrl & 0x0F) == 0
+
+
+def power_down(bus, sleep=time.sleep):
+    """Returns (before, after) as (PWR_CONF, PWR_CTRL) tuples; raises on an unknown chip."""
+    cid = bus.read(REG_CHIP_ID)
+    if cid not in CHIP_IDS:
+        raise ValueError(f"chip id 0x{cid:02x} is not a BMA42x")
+    before = (bus.read(REG_PWR_CONF), bus.read(REG_PWR_CTRL))
+    if suspended(*before):
+        return before, before
+    try:
+        bus.write(REG_CMD, CMD_SOFTRESET)
+    except OSError:
+        pass  # the chip may NACK while it resets
+    sleep(0.005)
+    after = (bus.read(REG_PWR_CONF), bus.read(REG_PWR_CTRL))
+    if not suspended(*after):  # reset refused: set the two bits directly
+        bus.write(REG_PWR_CTRL, 0x00)
+        sleep(0.001)
+        bus.write(REG_PWR_CONF, after[0] | 0x01)
+        sleep(0.001)
+        after = (bus.read(REG_PWR_CONF), bus.read(REG_PWR_CTRL))
+    return before, after
+
+
+def main(argv):
+    found = find_device()
+    if not found:
+        log("no bosch,bma4xy device in the device tree")
+        return 0
+    bus_no, addr, bound = found
+    if bound:
+        log(f"{bus_no}-{addr:04x} has a driver bound (bma4xy loaded); leaving it alone")
+        return 0
+    try:
+        bus = Bus(bus_no, addr)
+        try:
+            before, after = power_down(bus)
+        finally:
+            bus.close()
+    except (OSError, ValueError) as e:
+        log(f"{bus_no}-{addr:04x}: {e}")
+        return 0
+    state = "suspended" if suspended(*after) else "NOT suspended"
+    log(f"{bus_no}-{addr:04x} PWR_CONF/PWR_CTRL 0x{before[0]:02x}/0x{before[1]:02x} -> "
+        f"0x{after[0]:02x}/0x{after[1]:02x} ({state})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

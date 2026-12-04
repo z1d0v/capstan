@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""capstan-compositor: the few compositor calls Capstan makes, for sway (default) and Hyprland (fallback).
+
+  capstan-compositor backend                     sway | hyprland (exit 1 if no compositor answers)
+  capstan-compositor outputs [--raw]             JSON list of outputs (normalised; --raw: the backend's own)
+  capstan-compositor dpms on|off [--output NAME] panel power through the compositor
+  capstan-compositor output-rescale              re-send each powered-on output's scale (sway: clients
+                                                 get notify::scale-factor; Hyprland: safe no-op)
+  capstan-compositor reload                      re-read the compositor config (theme include, binds)
+  capstan-compositor notify [--ms N] TEXT        short on-screen notice (Hyprland; sway: notify-send if any)
+  capstan-compositor focused                     JSON of the focused window, or null
+  capstan-compositor windows                     JSON list of application windows
+  capstan-compositor hide (--focused | --id ID | --app-id APP)
+                                                 move a window off screen (sway: workspace capstan-hidden;
+                                                 Hyprland: special:capstan-hidden)
+  capstan-compositor show (--id ID | --app-id APP)
+                                                 bring a hidden window back to the current workspace
+  capstan-compositor wait [--timeout S]          wait until the compositor answers IPC
+  capstan-compositor env                         shell lines: export WAYLAND_DISPLAY=… SWAYSOCK=… (or
+                                                 HYPRLAND_INSTANCE_SIGNATURE=…)
+  capstan-compositor session [get]               JSON {"selected", "running", "installed"}
+  capstan-compositor session set sway|hyprland   choose the compositor for the next session start (root)
+
+Options before the verb: --backend sway|hyprland (or $CAPSTAN_COMPOSITOR), --user NAME|UID (root only; default
+the session user from /etc/capstan/user.conf), --timeout S (IPC timeout, default 2).
+
+Backend detection: $SWAYSOCK, then $HYPRLAND_INSTANCE_SIGNATURE, then the live sockets in the session user's
+runtime dir (sway first). Every call has a timeout, so a wedged compositor can't hang the caller. Exit codes:
+0 ok, 1 failed or no compositor, 2 usage, 3 not supported by this backend.
+
+Normalised output fields: name, make, model, width, height (mode, panel pixels), refresh_hz, scale, transform
+(Wayland enum 0-7), logical_width, logical_height, x, y, focused, active, dpms (true = on).
+Window fields: id (sway con_id or Hyprland address), app_id (Hyprland class), title, pid, workspace,
+fullscreen, focused, hidden.
+
+Python callers can import this file (importlib) and use connect() -> Backend instead of the CLI.
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import pwd
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+HIDDEN_WS = "capstan-hidden"
+HYPR_HIDDEN_WS = "special:capstan-hidden"
+USER_CONF = os.environ.get("CAPSTAN_USER_CONF", "/etc/capstan/user.conf")
+SELECTED_CONF = os.environ.get("CAPSTAN_COMPOSITOR_CONF", "/etc/capstan/compositor")
+UNIT_DIR = os.environ.get("CAPSTAN_UNIT_DIR", "/usr/lib/systemd/system")
+UNITS = {"sway": "capstan-sway.service", "hyprland": "capstan-hyprland.service"}
+DEFAULT_TIMEOUT = 2.0
+
+# Wayland output transform enum (wl_output.transform). sway names them, Hyprland reports the number.
+TRANSFORMS = {"normal": 0, "90": 1, "180": 2, "270": 3, "flipped": 4, "flipped-90": 5, "flipped-180": 6,
+              "flipped-270": 7}
+
+
+class Unsupported(Exception):
+    pass
+
+
+def session_user(spec: str | None = None) -> tuple[str, int, int, str]:
+    """(name, uid, gid, home) of the session user: spec (name or uid), CAPSTAN_USER from user.conf, else uid 1000."""
+    name = spec
+    if not name:
+        try:
+            with open(USER_CONF) as f:
+                for line in f:
+                    k, _, v = line.strip().partition("=")
+                    if k == "CAPSTAN_USER" and v.strip():
+                        name = v.strip().strip('"')
+        except OSError:
+            pass
+    try:
+        pw = pwd.getpwuid(int(name)) if name and name.isdigit() else pwd.getpwnam(name or "")
+        return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir
+    except (KeyError, ValueError):
+        try:
+            pw = pwd.getpwuid(1000)
+            return pw.pw_name, pw.pw_uid, pw.pw_gid, pw.pw_dir
+        except KeyError:
+            return name or "", 1000, 1000, f"/home/{name}" if name else "/"
+
+
+def runtime_dir(user: str | None = None) -> str:
+    """The caller's own runtime dir; for root (capstan-input, capstan-sys) the session user's."""
+    env = os.environ.get("XDG_RUNTIME_DIR")
+    if os.geteuid() != 0:
+        return env or f"/run/user/{os.getuid()}"
+    if user is None and env and env != "/run/user/0":
+        return env
+    return f"/run/user/{session_user(user)[1]}"
+
+
+def _alive(path: str, timeout: float = 0.3) -> bool:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def find_sway_socket(rundir: str) -> str | None:
+    env = os.environ.get("SWAYSOCK")
+    if env and _alive(env):
+        return env
+    socks = sorted(glob.glob(os.path.join(rundir, "sway-ipc.*.sock")), key=_mtime, reverse=True)
+    return next((s for s in socks if _alive(s)), None)
+
+
+def find_hypr_signature(rundir: str) -> str | None:
+    env = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if env and _alive(os.path.join(rundir, "hypr", env, ".socket.sock")):
+        return env
+    socks = sorted(glob.glob(os.path.join(rundir, "hypr", "*", ".socket.sock")), key=_mtime, reverse=True)
+    for s in socks:
+        if _alive(s):
+            return os.path.basename(os.path.dirname(s))
+    return None
+
+
+def _mtime(p: str) -> float:
+    try:
+        return os.path.getmtime(p)
+    except OSError:
+        return 0.0
+
+
+def wayland_display(rundir: str) -> str | None:
+    env = os.environ.get("WAYLAND_DISPLAY")
+    if env and os.path.exists(os.path.join(rundir, env)):
+        return env
+    socks = [p for p in glob.glob(os.path.join(rundir, "wayland-*")) if not p.endswith(".lock")]
+    socks.sort(key=_mtime, reverse=True)
+    return os.path.basename(socks[0]) if socks else None
+
+
+# ---------- sway ----------
+
+class Sway:
+    name = "sway"
+    MAGIC = b"i3-ipc"
+    RUN_COMMAND, GET_WORKSPACES, GET_OUTPUTS, GET_TREE, GET_VERSION = 0, 1, 3, 4, 7
+
+    def __init__(self, sock: str, rundir: str, timeout: float = DEFAULT_TIMEOUT):
+        self.sock, self.rundir, self.timeout = sock, rundir, timeout
+
+    def ipc(self, kind: int, payload: str = ""):
+        data = payload.encode()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        try:
+            s.connect(self.sock)
+            s.sendall(self.MAGIC + struct.pack("=II", len(data), kind) + data)
+            head = self._read(s, 14)
+            if head[:6] != self.MAGIC:
+                raise OSError("sway IPC: bad reply")
+            n, _t = struct.unpack("=II", head[6:])
+            return json.loads(self._read(s, n) or b"null")
+        finally:
+            s.close()
+
+    @staticmethod
+    def _read(s, n: int) -> bytes:
+        buf = b""
+        while len(buf) < n:
+            d = s.recv(n - len(buf))
+            if not d:
+                raise OSError("sway IPC: short read")
+            buf += d
+        return buf
+
+    def command(self, cmd: str) -> bool:
+        res = self.ipc(self.RUN_COMMAND, cmd)
+        return bool(res) and all(r.get("success") for r in res)
+
+    def raw_outputs(self):
+        return self.ipc(self.GET_OUTPUTS)
+
+    def outputs(self) -> list[dict]:
+        out = []
+        for o in self.raw_outputs() or []:
+            mode = o.get("current_mode") or {}
+            rect = o.get("rect") or {}
+            power = o.get("power", o.get("dpms"))
+            out.append({
+                "name": o.get("name") or "", "make": o.get("make") or "", "model": o.get("model") or "",
+                "width": mode.get("width") or 0, "height": mode.get("height") or 0,
+                "refresh_hz": round((mode.get("refresh") or 0) / 1000.0, 3),
+                "scale": float(o.get("scale") or 1.0),
+                "transform": TRANSFORMS.get(str(o.get("transform") or "normal"), 0),
+                "logical_width": rect.get("width") or 0, "logical_height": rect.get("height") or 0,
+                "x": rect.get("x") or 0, "y": rect.get("y") or 0,
+                "focused": bool(o.get("focused")), "active": bool(o.get("active")),
+                "dpms": bool(power) if power is not None else bool(o.get("active")),
+            })
+        return out
+
+    def dpms(self, on: bool, output: str | None = None) -> bool:
+        return self.command(f"output {_q(output) if output else '*'} power {'on' if on else 'off'}")
+
+    def output_rescale(self) -> bool:
+        """Re-apply the scale of every powered-on output so GTK clients get notify::scale-factor.
+
+        After a deep resume sway can report scale 2 once the panel is on, but a scale set while
+        the output was powered off does not stick and clients that saw scale 1 never get a
+        scale-factor event. Re-sending the scale the compositor now reports (or 2, the configured
+        Capstan sway scale, if the reported value is missing) is a no-op for the compositor and
+        does not write any config file. Outputs that are still powered off are skipped: a scale
+        set then reads back 1.0 and would not stick.
+        """
+        ok = True
+        for o in self.outputs():
+            if not o.get("dpms"):
+                continue
+            name = o.get("name") or ""
+            if not name:
+                continue
+            scale = float(o.get("scale") or 0) or 2.0
+            s = str(int(scale)) if scale == int(scale) else str(scale)
+            if not self.command(f"output {_q(name)} scale {s}"):
+                ok = False
+        return ok
+
+    def reload(self) -> bool:
+        return self.command("reload")
+
+    def notify(self, text: str, ms: int) -> bool:
+        if not shutil.which("notify-send"):
+            raise Unsupported("sway has no built-in notices and notify-send is not installed")
+        env = dict(os.environ, XDG_RUNTIME_DIR=self.rundir)
+        return _run(["notify-send", "-t", str(ms), "Capstan", text], env, self.timeout)[0] == 0
+
+    def _views(self):
+        tree = self.ipc(self.GET_TREE) or {}
+        found = []
+
+        def walk(node, ws):
+            if node.get("type") == "workspace":
+                ws = node.get("name")
+            if node.get("type") in ("con", "floating_con") and (node.get("app_id") is not None or node.get("pid")):
+                if not node.get("nodes") and not node.get("floating_nodes"):
+                    found.append((node, ws))
+            for k in ("nodes", "floating_nodes"):
+                for c in node.get(k) or []:
+                    walk(c, ws)
+        walk(tree, None)
+        return found
+
+    def windows(self) -> list[dict]:
+        out = []
+        for n, ws in self._views():
+            app = n.get("app_id") or (n.get("window_properties") or {}).get("class") or ""
+            out.append({"id": str(n.get("id")), "app_id": app, "title": n.get("name") or "", "pid": n.get("pid"),
+                        "workspace": ws, "fullscreen": bool(n.get("fullscreen_mode")),
+                        "focused": bool(n.get("focused")), "hidden": ws in (HIDDEN_WS, "__i3_scratch")})
+        return out
+
+    def current_workspace(self) -> str | None:
+        return next((w.get("name") for w in self.ipc(self.GET_WORKSPACES) or [] if w.get("focused")), None)
+
+    def hide(self, win_id: str) -> bool:
+        return self.command(f"[con_id={int(win_id)}] move container to workspace {HIDDEN_WS}")
+
+    def show(self, win_id: str) -> bool:
+        ws = self.current_workspace()
+        if not ws or ws == HIDDEN_WS:
+            return False
+        # ";" between the two: after "," sway would read the second criteria as a command (parse error).
+        return self.command(f"[con_id={int(win_id)}] move container to workspace {_q(ws)}; "
+                            f"[con_id={int(win_id)}] focus")
+
+    def ping(self) -> bool:
+        return bool(self.ipc(self.GET_VERSION))
+
+    def env(self) -> dict:
+        e = {"SWAYSOCK": self.sock, "XDG_RUNTIME_DIR": self.rundir}
+        wd = wayland_display(self.rundir)
+        if wd:
+            e["WAYLAND_DISPLAY"] = wd
+        return e
+
+
+def _q(s: str) -> str:
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _run(argv, env, timeout, user=None):
+    kw = {}
+    if user is not None and os.geteuid() == 0:
+        kw = {"user": user[1], "group": user[2]}
+    try:
+        r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout, **kw)
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+
+
+# ---------- Hyprland (fallback session) ----------
+
+class Hyprland:
+    name = "hyprland"
+
+    def __init__(self, sig: str, rundir: str, user, timeout: float = DEFAULT_TIMEOUT):
+        self.sig, self.rundir, self.user, self.timeout = sig, rundir, user, timeout
+
+    def hyprctl(self, *args) -> str:
+        env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": self.rundir, "HYPRLAND_INSTANCE_SIGNATURE": self.sig}
+        if self.user:
+            env.update(HOME=self.user[3], USER=self.user[0])
+        code, out, err = _run([os.environ.get("CAPSTAN_HYPRCTL") or "hyprctl", *args], env, self.timeout,
+                              self.user if os.geteuid() == 0 else None)
+        if code != 0 and not out:
+            raise OSError(err.strip() or f"hyprctl exit {code}")
+        return (out + err).strip()
+
+    def raw_outputs(self):
+        return json.loads(self.hyprctl("monitors", "-j") or "[]")
+
+    def outputs(self) -> list[dict]:
+        out = []
+        for m in self.raw_outputs() or []:
+            scale = float(m.get("scale") or 1.0)
+            w, h = int(m.get("width") or 0), int(m.get("height") or 0)
+            tr = int(m.get("transform") or 0) & 7
+            lw, lh = (h, w) if tr in (1, 3, 5, 7) else (w, h)
+            out.append({
+                "name": m.get("name") or "", "make": m.get("make") or "", "model": m.get("model") or "",
+                "width": w, "height": h, "refresh_hz": round(float(m.get("refreshRate") or 0), 3),
+                "scale": scale, "transform": tr,
+                "logical_width": int(round(lw / scale)), "logical_height": int(round(lh / scale)),
+                "x": m.get("x") or 0, "y": m.get("y") or 0,
+                "focused": bool(m.get("focused")), "active": not m.get("disabled", False),
+                "dpms": bool(m.get("dpmsStatus", True)),
+                "physical_width_mm": m.get("physicalWidth") or 0, "physical_height_mm": m.get("physicalHeight") or 0,
+            })
+        return out
+
+    def dpms(self, on: bool, output: str | None = None) -> bool:
+        want = "on" if on else "off"
+        # Hyprland >= 0.55 Lua dispatcher first, then the legacy syntax.
+        out = self.hyprctl("dispatch", f'hl.dsp.dpms("{want}")')
+        if out.startswith("ok"):
+            return True
+        return self.hyprctl("dispatch", "dpms", want, *([output] if output else [])).startswith("ok")
+
+    def output_rescale(self) -> bool:
+        """Safe no-op: the AM2 default session is sway; Hyprland's monitor keyword would rewrite the live config."""
+        return True
+
+    def reload(self) -> bool:
+        return self.hyprctl("reload").startswith("ok")
+
+    def notify(self, text: str, ms: int) -> bool:
+        return self.hyprctl("notify", "-1", str(ms), "rgb(ffffff)", f"fontsize:28 {text}").startswith("ok")
+
+    def windows(self) -> list[dict]:
+        clients = json.loads(self.hyprctl("clients", "-j") or "[]")
+        try:
+            active = json.loads(self.hyprctl("activewindow", "-j") or "{}").get("address")
+        except (ValueError, AttributeError):
+            active = None
+        out = []
+        for c in clients or []:
+            ws = (c.get("workspace") or {}).get("name")
+            out.append({"id": c.get("address") or "", "app_id": c.get("class") or "", "title": c.get("title") or "",
+                        "pid": c.get("pid"), "workspace": ws, "fullscreen": bool(c.get("fullscreen")),
+                        "focused": c.get("address") == active, "hidden": ws == HYPR_HIDDEN_WS})
+        return out
+
+    def _move(self, win_id: str, ws: str) -> bool:
+        sel = win_id if win_id.startswith("address:") else f"address:{win_id}"
+        lua = f'hl.dsp.window.move({{ workspace = "{ws}", follow = false, window = "{sel}" }})'
+        out = self.hyprctl("dispatch", lua)
+        return out == "" or out.lower() == "ok"
+
+    def hide(self, win_id: str) -> bool:
+        return self._move(win_id, HYPR_HIDDEN_WS)
+
+    def show(self, win_id: str) -> bool:
+        try:
+            ws = json.loads(self.hyprctl("activeworkspace", "-j") or "{}").get("name")
+        except ValueError:
+            ws = None
+        return bool(ws) and self._move(win_id, ws)
+
+    def ping(self) -> bool:
+        return bool(self.hyprctl("version"))
+
+    def env(self) -> dict:
+        e = {"HYPRLAND_INSTANCE_SIGNATURE": self.sig, "XDG_RUNTIME_DIR": self.rundir}
+        wd = wayland_display(self.rundir)
+        if wd:
+            e["WAYLAND_DISPLAY"] = wd
+        return e
+
+
+def connect(backend: str | None = None, user: str | None = None, timeout: float = DEFAULT_TIMEOUT):
+    """The running compositor as a backend object, or None. backend: force sway or hyprland."""
+    backend = backend or os.environ.get("CAPSTAN_COMPOSITOR") or None
+    rundir = runtime_dir(user)
+    su = session_user(user) if os.geteuid() == 0 else None
+    if backend in (None, "sway"):
+        s = find_sway_socket(rundir)
+        if s:
+            return Sway(s, rundir, timeout)
+    if backend in (None, "hyprland"):
+        sig = find_hypr_signature(rundir)
+        if sig:
+            return Hyprland(sig, rundir, su, timeout)
+    return None
+
+
+def find_window(b, focused=False, win_id=None, app_id=None):
+    wins = b.windows()
+    if focused:
+        return next((w for w in wins if w["focused"]), None)
+    if win_id is not None:
+        return next((w for w in wins if w["id"] in (win_id, win_id.removeprefix("address:"))), None)
+    if app_id is not None:
+        match = [w for w in wins if w["app_id"] == app_id]
+        return next((w for w in match if w["focused"]), match[0] if match else None)
+    return None
+
+
+# ---------- session choice ----------
+
+def _systemctl(*args) -> int:
+    return subprocess.run(["systemctl", *args], check=False).returncode
+
+
+def session_info() -> dict:
+    sel = None
+    try:
+        with open(SELECTED_CONF) as f:
+            sel = f.read().strip() or None
+    except OSError:
+        pass
+    installed = [k for k, u in UNITS.items() if os.path.exists(os.path.join(UNIT_DIR, u))]
+    if sel is None:
+        for k, u in UNITS.items():
+            r = subprocess.run(["systemctl", "is-enabled", u], capture_output=True, text=True, check=False)
+            if r.stdout.strip() == "enabled":
+                sel = k
+                break
+    b = None
+    try:
+        b = connect()
+    except OSError:
+        pass
+    return {"selected": sel, "running": b.name if b else None, "installed": installed}
+
+
+def session_set(name: str) -> int:
+    if name not in UNITS:
+        print("capstan-compositor: session set sway|hyprland", file=sys.stderr)
+        return 2
+    if not os.path.exists(os.path.join(UNIT_DIR, UNITS[name])):
+        print(f"capstan-compositor: {UNITS[name]} is not installed", file=sys.stderr)
+        return 1
+    if os.geteuid() != 0:
+        print("capstan-compositor: session set needs root", file=sys.stderr)
+        return 1
+    rc = 0
+    for other, unit in UNITS.items():
+        if other != name and os.path.exists(os.path.join(UNIT_DIR, unit)):
+            rc |= _systemctl("disable", "--quiet", unit)
+    rc |= _systemctl("enable", "--quiet", UNITS[name])
+    os.makedirs(os.path.dirname(SELECTED_CONF), exist_ok=True)
+    tmp = SELECTED_CONF + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(name + "\n")
+    os.replace(tmp, SELECTED_CONF)
+    print(f"{name}: takes effect at the next session start (reboot, or: systemctl start {UNITS[name]})")
+    return 1 if rc else 0
+
+
+# ---------- CLI ----------
+
+def usage(code=2):
+    print(__doc__.split("\n\n")[0], file=sys.stderr if code else sys.stdout)
+    return code
+
+
+def main(argv) -> int:
+    backend = user = None
+    timeout = DEFAULT_TIMEOUT
+    args = list(argv)
+    while args and args[0].startswith("--"):
+        opt = args.pop(0)
+        if opt in ("--help",):
+            return usage(0)
+        if not args:
+            return usage()
+        val = args.pop(0)
+        if opt == "--backend" and val in ("sway", "hyprland"):
+            backend = val
+        elif opt == "--user":
+            user = val
+        elif opt == "--timeout":
+            timeout = float(val)
+        else:
+            return usage()
+    if not args or args[0] in ("-h", "help"):
+        return usage(0 if args else 2)
+    verb, rest = args[0], args[1:]
+
+    if verb == "session":
+        if not rest or rest == ["get"]:
+            print(json.dumps(session_info()))
+            return 0
+        if len(rest) == 2 and rest[0] == "set":
+            return session_set(rest[1])
+        return usage()
+
+    b = connect(backend, user, timeout)
+    if b is None:
+        if verb == "backend":
+            print("none")
+        else:
+            print("capstan-compositor: no compositor is answering", file=sys.stderr)
+        return 1
+    try:
+        if verb == "backend":
+            print(b.name)
+            return 0
+        if verb == "outputs":
+            print(json.dumps(b.raw_outputs() if rest == ["--raw"] else b.outputs()))
+            return 0
+        if verb == "dpms" and rest and rest[0] in ("on", "off"):
+            out = rest[2] if len(rest) == 3 and rest[1] == "--output" else None
+            return 0 if b.dpms(rest[0] == "on", out) else 1
+        if verb == "output-rescale" and not rest:
+            return 0 if b.output_rescale() else 1
+        if verb == "reload" and not rest:
+            return 0 if b.reload() else 1
+        if verb == "notify" and rest:
+            ms = 1500
+            if len(rest) > 2 and rest[0] == "--ms":
+                ms, rest = int(rest[1]), rest[2:]
+            return 0 if b.notify(" ".join(rest), ms) else 1
+        if verb == "focused" and not rest:
+            print(json.dumps(find_window(b, focused=True)))
+            return 0
+        if verb == "windows" and not rest:
+            print(json.dumps(b.windows()))
+            return 0
+        if verb in ("hide", "show") and rest:
+            if rest == ["--focused"] and verb == "hide":
+                w = find_window(b, focused=True)
+            elif len(rest) == 2 and rest[0] == "--id":
+                w = find_window(b, win_id=rest[1])
+            elif len(rest) == 2 and rest[0] == "--app-id":
+                w = find_window(b, app_id=rest[1])
+            else:
+                return usage()
+            if not w:
+                print(f"capstan-compositor: {verb}: no such window", file=sys.stderr)
+                return 1
+            return 0 if (b.hide(w["id"]) if verb == "hide" else b.show(w["id"])) else 1
+        if verb == "wait":
+            limit = float(rest[1]) if len(rest) == 2 and rest[0] == "--timeout" else 10.0
+            end = time.monotonic() + limit
+            while True:
+                try:
+                    if b.ping():
+                        return 0
+                except OSError:
+                    pass
+                if time.monotonic() > end:
+                    return 1
+                time.sleep(0.2)
+        if verb == "env" and not rest:
+            for k, v in b.env().items():
+                print(f"export {k}='{v}'")
+            return 0
+    except Unsupported as e:
+        print(f"capstan-compositor: {e}", file=sys.stderr)
+        return 3
+    except (OSError, ValueError) as e:
+        print(f"capstan-compositor: {verb}: {e}", file=sys.stderr)
+        return 1
+    return usage()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,77 @@
+# Capstan default explicit packages (installed by image/chroot-packages.sh).
+# Filter over official Omarchy generic aarch64 defaults (omacom/omarchy quattro
+# d81c2e28b84b70175155bddbd742bd2a21bcb999, 14 Nov 2026) plus Capstan-only names.
+# Reasons and the drop list: docs/notes/package-filter-2026-11-14.md. Do not pacman -S commented names.
+
+# --- from Omarchy aarch64 defaults (Keep) ---
+alsa-utils
+bash-completion
+brightnessctl
+dosfstools
+exfatprogs
+fontconfig
+foot
+jq
+less
+man-db
+socat
+unzip
+# wireless-regdb: replaced by capstan-regdb (below); Arch's current one is signed with a key Linux 5.4 rejects
+wl-clipboard
+xdg-user-dirs
+
+# --- Arch Linux ARM / Capstan support ---
+alsa-ucm-conf
+archlinuxarm-keyring
+base
+cloud-guest-utils
+nano
+openssh
+polkit
+sudo
+ttf-dejavu
+which
+
+# --- audio / seat (verified in Arch Linux ARM) ---
+seatd
+mpc
+swaybg
+
+# --- Capstan packages (from the local [capstan] repo, installed by chroot-packages.sh) ---
+# capstan-mpd      0.24.19-3, slim MPD (provides mpd): DSD_U32, ReplayGain sidecar, pipe format   packages/capstan-mpd
+# capstan-levels   live spectrum feed for the player's spectrum page (user socket, MPD "levels" pipe tap)   packages/capstan-levels
+# capstan-dsp      DSP host behind MPD's dsp output, EQ and limiter plugins           packages/capstan-dsp
+# capstan-effects-am2   DC Phase Linearizer, 10-band EQ, Dynamic Normalizer plugins   packages/capstan-effects-am2
+# capstan-wvkbd    0.21-1, on-screen keyboard + capstan-osk toggle     packages/capstan-wvkbd
+# capstan-wlroots  0.20.2, lean wlroots (DRM/libinput, pixman+GLES2, no Xwayland)  packages/capstan-wlroots
+# capstan-sway     1.12, sway built against it (no swaybar/swaynag/tray)          packages/capstan-sway
+# capstan-session-sway  the default session (capstan-sway.service, scale 2, pixman)  packages/capstan-session-sway
+# player-deps      49 ALARM packages for the player/widgets            (ui/ PKGBUILD depends)
+
+# --- Wi-Fi and Bluetooth: in the base image, both radios off until `capstan-sys wifi|bluetooth on` ---
+# capstan-radio pulls in iwd, iw, bluez and bluez-utils. Wi-Fi also needs the af_alg/algif_* modules from the
+# kernel build (config.fragment) and Sony's wlan.ko + firmware from the user's player (docs/RADIO.md).
+# The Wi-Fi country (`capstan-sys wifi country`) needs a regulatory.db the 5.4 kernel can verify: capstan-regdb
+# (upstream wireless-regdb 2023.09.01, the last release signed with the key 5.4 has; provides wireless-regdb).
+capstan-radio
+capstan-regdb
+# capstan-firmware-qca9377: linux-firmware ath10k QCA9377 SDIO firmware for the Linux 6.x kernel (ath10k_sdio);
+#   5.4 keeps using Sony's wlan.ko. Sony's calibrated board file stays device-local (packages/capstan-firmware-qca9377/README).
+capstan-firmware-qca9377
+# capstan-radio-autooff: Wi-Fi and Bluetooth turn themselves off after 10 minutes unused (never back on); per-radio
+#   "auto turn-off" switch in Settings, on for a fresh install (81-capstan-radio-autooff.preset enables the unit).
+capstan-radio-autooff
+capstan-bluealsa
+# capstan-bluealsa 5.0.0-10  Bluetooth audio (BlueALSA + capstan-bt-codec: codec policy, output auto-switch, AVRCP volume/buttons), local [capstan] repo.
+#   Its ALARM dependencies (sbc, libfdk-aac, libldac, libfreeaptx, bluez-libs, python-gobject) are pulled in by pacman. Units: bluealsa.service and
+#   capstan-bt-codec.service, pulled in by its bluetooth.service drop-in (Wants=) and enabled by capstan-base's 80-capstan.preset.   packages/capstan-bluealsa
+
+# --- on-screen keyboard: capstan-wvkbd (local package, above). Not autostarted. ---
+
+# --- compositor: sway (capstan-sway + capstan-session-sway, above). Hyprland is the optional fallback
+#     (hyprland, hyprland-guiutils, capstan-aquamarine, capstan-session-hyprland in optional.packages);
+#     switch with `capstan-sys session compositor sway|hyprland`. ---
+
+# --- removed by chroot-packages.sh: dhcpcd net-tools ex-vi-compat ---
+# --- pinned (IgnorePkg): systemd systemd-libs systemd-sysvcompat (259.5), aquamarine (capstan-aquamarine), linux* ---
+# --- Capstan packages (capstan-*) come from the local [capstan] repo; see chroot-packages.sh ---

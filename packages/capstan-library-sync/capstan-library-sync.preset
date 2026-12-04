@@ -1,0 +1,4 @@
+# capstan-library-sync: index new music, add notes and scan ReplayGain sidecars, for every Capstan user (`systemctl --global preset-all`).
+enable capstan-library-sync.service
+enable capstan-library-notes.timer
+enable capstan-library-rg.timer

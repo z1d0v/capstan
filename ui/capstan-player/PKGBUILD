@@ -1,0 +1,80 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# 0.8.0-1 (Capstan 0.8.0): stream_status.StreamStatus carries the daemon's pid and services_rev (from
+#   stream.json, both default 0), which the Home uses to know when to ask capstan-stream's `services` call again.
+# 0.7.0-3 (perf/boot-tier1): capstan-player.service After=capstan-player-ui.service.
+# Built from this source tree:  cd capstan-player && makepkg -f
+# capstan-player 0.7.0-1: Capstan 0.7.0 release of 0.6.2-2; stream transport respects the audio gate (port of capstan-deck 73a714d).
+# capstan-player 0.6.2-2 (integ/features-20261129): 0.6.2-1.1 below (test/stream1), no other change.
+# capstan-player 0.6.2-1.1 (TEST, stream1): optional capstan-stream support: stream_status reader (own runtime dir, live-PID rule, TIDAL/QOBUZ only); MPRIS transport goes to stream.sock while a stream is active. No dependency on capstan-stream.
+# shellcheck disable=SC2034,SC2154  # makepkg reads the variables and provides startdir and pkgdir
+# capstan-player 0.7.0-2: no 0.4 s audio.json poll (the no-output route it watched is always False); MPRIS Position and
+#   PlaybackStatus no longer read audio.json on each call.
+pkgname=capstan-player
+pkgver=0.8.0
+pkgrel=4
+pkgdesc="Capstan music player: built-in MPRIS service and shared library index"
+arch=(any)
+license=(MIT)
+depends=('capstan-ui>=0.7.0' mpd python python-dbus-next)
+optdepends=(
+  'python-pillow: cover thumbnail scaling at scan time'
+  'ffmpeg: fallback cover thumbnail scaling when Pillow is missing'
+)
+conflicts=(am2-player)
+replaces=(am2-player)
+makedepends=()
+source=()
+sha256sums=()
+
+package() {
+  local root="$startdir"
+  local site
+  site="$pkgdir$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+  install -d "$site/capstan_library" "$site/capstan_player"
+  install -m644 "$root"/capstan_library/*.py "$site/capstan_library/"
+  install -m644 "$root"/capstan_player/*.py "$site/capstan_player/"
+  install -Dm755 "$root/bin/capstan-player-service" "$pkgdir/usr/bin/capstan-player-service"
+  install -Dm755 "$root/bin/capstan-player-index" "$pkgdir/usr/bin/capstan-player-index"
+  install -Dm755 "$root/bin/capstan-player-open" "$pkgdir/usr/bin/capstan-player-open"
+  install -Dm644 "$root/systemd/user/capstan-player.service" \
+    "$pkgdir/usr/lib/systemd/user/capstan-player.service"
+  install -Dm644 "$root/hyprland/capstan-player.conf" \
+    "$pkgdir/usr/share/capstan-player/hyprland/capstan-player.conf"
+  install -Dm644 "$root/path.conf.example" \
+    "$pkgdir/usr/share/capstan-player/path.conf.example"
+  install -Dm644 "$root/library.conf.example" \
+    "$pkgdir/usr/share/capstan-player/library.conf.example"
+  # Ship only the invented public fixtures. Local library notes in
+  # data/{bios,albums} stay in this dev tree and are not packaged.
+  # Do not glob data/*/*.json.
+  install -d "$pkgdir/usr/share/capstan-player/bios" "$pkgdir/usr/share/capstan-player/albums"
+  install -m644 "$root/data/bios/fixture-trio.json" \
+    "$pkgdir/usr/share/capstan-player/bios/"
+  install -m644 "$root/data/albums/first-session.json" \
+    "$pkgdir/usr/share/capstan-player/albums/"
+  # Dev-tree data/*/index.json maps the local library. Prefer the public
+  # maps in tools/sync-assets; the public tree already ships those maps
+  # as data/*/index.json (sync-assets is not present there).
+  if [[ -f "$root/../tools/sync-assets/bios/index.json" ]]; then
+    install -m644 "$root/../tools/sync-assets/bios/index.json" \
+      "$pkgdir/usr/share/capstan-player/bios/index.json"
+    install -m644 "$root/../tools/sync-assets/albums/index.json" \
+      "$pkgdir/usr/share/capstan-player/albums/index.json"
+  else
+    install -m644 "$root/data/bios/index.json" \
+      "$pkgdir/usr/share/capstan-player/bios/index.json"
+    install -m644 "$root/data/albums/index.json" \
+      "$pkgdir/usr/share/capstan-player/albums/index.json"
+  fi
+  install -Dm644 "$root/hyprland/capstan-player.lua" \
+    "$pkgdir/usr/share/capstan-player/hyprland/capstan-player.lua"
+  install -Dm644 "$root/hyprland/am2-player.lua" \
+    "$pkgdir/usr/share/capstan-player/hyprland/am2-player.lua"
+  install -Dm644 "$root/capstan-player.desktop" \
+    "$pkgdir/usr/share/applications/capstan-player.desktop"
+  local lic="$root/LICENSE"
+  if [[ -f "$lic" ]]; then
+    install -Dm644 "$lic" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+}

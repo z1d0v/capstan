@@ -1,0 +1,46 @@
+# Capstan theme 'modern' palette (dark). Omarchy colors.toml keys plus Capstan 'chrome'.
+mode = "dark"
+accent = "#c39f64"          # fill accent (progress, on states, active EQ band, radio): the one gold
+accent_text = "#c39f64"     # text accent (format line, HR badge, small gold text): same gold
+selection = "#2a2518"
+muted = "#3a3a3c"
+
+chrome = "#2c2c2e"
+background = "#000000"
+dark_background = "#000000"
+darker_background = "#000000"
+lighter_background = "#161618"
+
+foreground = "#f2f2f2"
+dark_foreground = "#8e8e93"
+light_foreground = "#e5e5e7"
+bright_foreground = "#ffffff"
+
+cursor = "#f2f2f2"
+selection_foreground = "#ffffff"
+selection_background = "#2a2518"
+
+red = "#e5534b"
+green = "#7fae7a"
+yellow = "#c39f64"
+blue = "#6c8fd8"
+magenta = "#b67fb0"
+cyan = "#6fa8b8"
+orange = "#c39f64"
+
+color0 = "#000000"
+color1 = "#e5534b"
+color2 = "#7fae7a"
+color3 = "#c39f64"
+color4 = "#6c8fd8"
+color5 = "#b67fb0"
+color6 = "#6fa8b8"
+color7 = "#e5e5e7"
+color8 = "#8e8e93"
+color9 = "#f07a73"
+color10 = "#9cc896"
+color11 = "#c9b386"
+color12 = "#8eaae6"
+color13 = "#cc9ac6"
+color14 = "#8cc0ce"
+color15 = "#ffffff"

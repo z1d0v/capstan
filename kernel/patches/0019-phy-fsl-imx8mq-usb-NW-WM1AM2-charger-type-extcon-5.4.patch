@@ -1,0 +1,391 @@
+From a4d8d0de23a2efd362543a20ada60e0c0d4a2bc9 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:57:08 +0000
+Subject: [PATCH 19/60] phy: fsl-imx8mq-usb: NW-WM1AM2 charger-type extcon (5.4
+ port)
+
+PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON, from the NW-WM1AM2 5.4 kernel:
+the BC1.2 result (SDP/CDP/DCP, ACA for a failed data-contact check) is
+published through an extcon device on the PHY instead of being written
+to the vbus power supply, and cleared when the vbus supply goes
+offline. The 5.4 detection timings are kept in this mode (DCD 4-8 ms,
+primary 20 ms, secondary 1 ms). The vbus supply property keeps its
+6.18 name (vbus-power-supply; 5.4: vbus-power-source).
+
+The unused 5.4 helper imx8mq_chg_detect_some_kind_of_a() is not ported.
+---
+ drivers/phy/freescale/Kconfig              |  12 +
+ drivers/phy/freescale/phy-fsl-imx8mq-usb.c | 262 ++++++++++++++++++++-
+ 2 files changed, 268 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/phy/freescale/Kconfig b/drivers/phy/freescale/Kconfig
+index 7ed41c8b6..fc6adb511 100644
+--- a/drivers/phy/freescale/Kconfig
++++ b/drivers/phy/freescale/Kconfig
+@@ -57,6 +57,18 @@ config PHY_MIXEL_LVDS_PHY
+ 	  Enable this to add support for the Mixel LVDS PHY as found
+ 	  on NXP's i.MX8qm SoC.
+ 
++config PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON
++	bool "Enable extcon class driver to notify detected charger"
++	depends on PHY_FSL_IMX8MQ_USB
++	depends on EXTCON=y || (EXTCON && PHY_FSL_IMX8MQ_USB=m)
++	help
++	  Say Y here to enable extcon class driver to notify detected
++	  USB AC charger. Currently supports SDP, CDP and DCP (NW-WM1AM2,
++	  from its 5.4 kernel; consumed by the BQ25898 ICX charger driver).
++
++	  Say N here to disable extcon class driver. And keep NXP's
++	  charger detection handling.
++
+ config PHY_MIXEL_MIPI_DPHY
+ 	tristate "Mixel MIPI DSI PHY support"
+ 	depends on OF && HAS_IOMEM
+diff --git a/drivers/phy/freescale/phy-fsl-imx8mq-usb.c b/drivers/phy/freescale/phy-fsl-imx8mq-usb.c
+index 559b8f9ef..9baf2b691 100644
+--- a/drivers/phy/freescale/phy-fsl-imx8mq-usb.c
++++ b/drivers/phy/freescale/phy-fsl-imx8mq-usb.c
+@@ -11,6 +11,12 @@
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
++#if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <linux/extcon-provider.h>
++#endif
+ #include <linux/regulator/consumer.h>
+ #include <linux/usb/typec_mux.h>
+ 
+@@ -153,8 +159,50 @@ struct imx8mq_usb_phy {
+ 	struct dentry *debugfs;
+ 	u16	cr_access_base;
+ 	u16	cr_read_count;
++#if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
++	struct mutex lock;
++#define	IMX8MQ_USB_PHY_FLAGS_WORK_NO_MORE	(0)
++	unsigned long		edev_flags;	/* Lock: edev_lock */
++	spinlock_t		edev_lock;
++	struct extcon_dev	*edev_chg;
++	struct delayed_work	edev_chg_work;
++	enum power_supply_usb_type	edev_type;	/* Lock: edev_lock */
++#endif
+ };
+ 
++#if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
++/*
++ * NW-WM1AM2 (as on its 5.4 kernel): BC1.2 charger detection results are
++ * published through an extcon device on the PHY (consumed by the
++ * BQ25898 charger driver), and the 5.4 detection timings are kept.
++ */
++static const unsigned int imx8mq_usb_phy_extcon_cables[] = {
++	EXTCON_CHG_USB_SDP,	/* least preferred type. */
++	EXTCON_CHG_USB_ACA,
++	EXTCON_CHG_USB_CDP,
++	EXTCON_CHG_USB_DCP,
++	EXTCON_CHG_USB_SLOW,
++	EXTCON_CHG_USB_FAST,	/* most preferred type. */
++	EXTCON_NONE,
++};
++#define	CHG_DCD_SLEEP_LOW_MIN		4000
++#define	CHG_DCD_SLEEP_LOW_MAX		8000
++#define	CHG_DCD_SLEEP_HIGH_MIN		4000
++#define	CHG_DCD_SLEEP_HIGH_MAX		5000
++#define	CHG_DCD_FAIL_CLEAR		PHY_CTRL5_DMPWD_OVERRIDE_SEL
++#define	CHG_PRIMARY_SLEEP()		usleep_range(20000, 22000)
++#define	CHG_SECONDARY_SLEEP()		usleep_range(1000, 2000)
++#define	ICX_PLATFORM_DELAY_ACA		(3)	/* seconds */
++#else
++#define	CHG_DCD_SLEEP_LOW_MIN		5000
++#define	CHG_DCD_SLEEP_LOW_MAX		10000
++#define	CHG_DCD_SLEEP_HIGH_MIN		5000
++#define	CHG_DCD_SLEEP_HIGH_MAX		6000
++#define	CHG_DCD_FAIL_CLEAR		0
++#define	CHG_PRIMARY_SLEEP()		msleep(40)
++#define	CHG_SECONDARY_SLEEP()		msleep(40)
++#endif
++
+ 
+ static void tca_blk_orientation_set(struct tca_blk *tca,
+ 				enum typec_orientation orientation);
+@@ -914,10 +962,10 @@ static int imx8mq_chg_data_contact_det(struct imx8mq_usb_phy *imx_phy)
+ 			if (data_pin_contact_count++ > 5)
+ 				/* Data pin makes contact */
+ 				break;
+-			usleep_range(5000, 10000);
++			usleep_range(CHG_DCD_SLEEP_LOW_MIN, CHG_DCD_SLEEP_LOW_MAX);
+ 		} else {
+ 			data_pin_contact_count = 0;
+-			usleep_range(5000, 6000);
++			usleep_range(CHG_DCD_SLEEP_HIGH_MIN, CHG_DCD_SLEEP_HIGH_MAX);
+ 		}
+ 	}
+ 
+@@ -932,7 +980,8 @@ static int imx8mq_chg_data_contact_det(struct imx8mq_usb_phy *imx_phy)
+ 
+ 		/* disable override before finish */
+ 		val = readl(imx_phy->base + PHY_CTRL5);
+-		val &= ~(PHY_CTRL5_DMPWD_OVERRIDE | PHY_CTRL5_DPPWD_OVERRIDE);
++		val &= ~(PHY_CTRL5_DMPWD_OVERRIDE | PHY_CTRL5_DPPWD_OVERRIDE |
++			 CHG_DCD_FAIL_CLEAR);
+ 		writel(val, imx_phy->base + PHY_CTRL5);
+ 
+ 		return -ENXIO;
+@@ -957,7 +1006,7 @@ static int imx8mq_chg_primary_detect(struct imx8mq_usb_phy *imx_phy)
+ 	val |= PHY_CTRL1_VDATSRCENB0 | PHY_CTRL1_VDATDETENB0;
+ 	writel(val, imx_phy->base + PHY_CTRL1);
+ 
+-	msleep(40);
++	CHG_PRIMARY_SLEEP();
+ 
+ 	/* Check if D- is less than VDAT_REF to determine an SDP per BC 1.2 */
+ 	val = readl(imx_phy->base + PHY_STS0);
+@@ -978,7 +1027,7 @@ static int imx8mq_phy_chg_secondary_det(struct imx8mq_usb_phy *imx_phy)
+ 	writel(val | PHY_CTRL1_VDATSRCENB0 | PHY_CTRL1_VDATDETENB0 |
+ 		PHY_CTRL1_CHRGSEL, imx_phy->base + PHY_CTRL1);
+ 
+-	msleep(40);
++	CHG_SECONDARY_SLEEP();
+ 
+ 	/*
+ 	 * Per BC 1.2, check voltage of D+:
+@@ -1011,6 +1060,191 @@ static void imx8mq_phy_disable_chg_det(struct imx8mq_usb_phy *imx_phy)
+ 	writel(val, imx_phy->base + PHY_CTRL1);
+ }
+ 
++#if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
++/* interface to extcon framework */
++static void imx8mq_usb_phy_edev_chg_notify(struct imx8mq_usb_phy *imx_phy)
++{
++	const unsigned int *cables;
++	enum power_supply_usb_type type;
++	unsigned int id_det, id;
++	unsigned long flags;
++	int ret;
++
++	if (IS_ERR_OR_NULL(imx_phy->edev_chg))
++		return;
++
++	spin_lock_irqsave(&imx_phy->edev_lock, flags);
++	type = imx_phy->edev_type;
++	spin_unlock_irqrestore(&imx_phy->edev_lock, flags);
++
++	switch (type) {
++	case POWER_SUPPLY_USB_TYPE_SDP:
++		id_det = EXTCON_CHG_USB_SDP;
++		break;
++	case POWER_SUPPLY_USB_TYPE_DCP:
++		id_det = EXTCON_CHG_USB_DCP;
++		break;
++	case POWER_SUPPLY_USB_TYPE_CDP:
++		id_det = EXTCON_CHG_USB_CDP;
++		break;
++	case POWER_SUPPLY_USB_TYPE_ACA:
++		id_det = EXTCON_CHG_USB_ACA;
++		break;
++	default:
++		id_det = EXTCON_NONE;
++		break;
++	}
++
++	/* Clear the other cables first, then set the detected one. */
++	for (cables = imx8mq_usb_phy_extcon_cables; *cables != EXTCON_NONE; cables++) {
++		id = *cables;
++		if (id == id_det)
++			continue;
++		ret = extcon_get_state(imx_phy->edev_chg, id);
++		if (ret < 0) {
++			dev_warn(&imx_phy->phy->dev,
++				 "Fail to get state. id=%u, ret=%d\n", id, ret);
++			continue;
++		}
++		if (ret) {
++			ret = extcon_set_state_sync(imx_phy->edev_chg, id, false);
++			if (ret < 0)
++				dev_warn(&imx_phy->phy->dev,
++					 "Fail to set state false. id=%u, ret=%d\n",
++					 id, ret);
++		}
++	}
++	for (cables = imx8mq_usb_phy_extcon_cables; *cables != EXTCON_NONE; cables++) {
++		id = *cables;
++		if (id != id_det)
++			continue;
++		ret = extcon_get_state(imx_phy->edev_chg, id);
++		if (ret < 0) {
++			dev_warn(&imx_phy->phy->dev,
++				 "Fail to get state. id=%u, ret=%d\n", id, ret);
++			continue;
++		}
++		if (!ret) {
++			ret = extcon_set_state_sync(imx_phy->edev_chg, id, true);
++			if (ret < 0)
++				dev_warn(&imx_phy->phy->dev,
++					 "Fail to set state true. id=%u, ret=%d\n",
++					 id, ret);
++		}
++	}
++
++	spin_lock_irqsave(&imx_phy->edev_lock, flags);
++	if (type != imx_phy->edev_type &&
++	    !test_bit(IMX8MQ_USB_PHY_FLAGS_WORK_NO_MORE, &imx_phy->edev_flags)) {
++		dev_notice(&imx_phy->phy->dev,
++			   "Charger type changes, restart work. type=%d, edev_type=%d\n",
++			   (int)type, (int)imx_phy->edev_type);
++		schedule_delayed_work(&imx_phy->edev_chg_work, 0);
++	}
++	spin_unlock_irqrestore(&imx_phy->edev_lock, flags);
++}
++
++static void imx8mq_usb_phy_edev_chg_work(struct work_struct *work)
++{
++	struct imx8mq_usb_phy *imx_phy =
++		container_of(work, struct imx8mq_usb_phy, edev_chg_work.work);
++
++	imx8mq_usb_phy_edev_chg_notify(imx_phy);
++}
++
++static void imx8mq_usb_phy_edev_chg_queue(struct imx8mq_usb_phy *imx_phy)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&imx_phy->edev_lock, flags);
++	imx_phy->edev_type = imx_phy->chg_type;
++	dev_info(&imx_phy->phy->dev, "Detected charger. edev_type=%d\n",
++		 (int)imx_phy->edev_type);
++	if (imx_phy->edev_type == POWER_SUPPLY_USB_TYPE_ACA)
++		schedule_delayed_work(&imx_phy->edev_chg_work,
++				      ICX_PLATFORM_DELAY_ACA * HZ);
++	else
++		schedule_delayed_work(&imx_phy->edev_chg_work, 0);
++	spin_unlock_irqrestore(&imx_phy->edev_lock, flags);
++}
++
++static int imx8mq_phy_charger_detect(struct imx8mq_usb_phy *imx_phy)
++{
++	u32 value;
++	int ret = 0;
++
++	if (!mutex_trylock(&imx_phy->lock))
++		return 0;
++
++	if (imx_phy->chg_type != POWER_SUPPLY_USB_TYPE_UNKNOWN)
++		goto out;
++
++	/* Check if vbus is valid */
++	value = readl(imx_phy->base + PHY_STS0);
++	if (!(value & PHY_STS0_OTGSESSVLD)) {
++		dev_err(&imx_phy->phy->dev, "vbus is error\n");
++		ret = -EINVAL;
++		goto out;
++	}
++
++	imx_phy->chg_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++
++	ret = imx8mq_chg_data_contact_det(imx_phy);
++	if (ret) {
++		/* A dedicated power supply detected */
++		imx_phy->chg_type = POWER_SUPPLY_USB_TYPE_ACA;
++		ret = 0;
++		goto out;
++	}
++
++	ret = imx8mq_chg_primary_detect(imx_phy);
++	if (!ret && imx_phy->chg_type != POWER_SUPPLY_USB_TYPE_SDP)
++		ret = imx8mq_phy_chg_secondary_det(imx_phy);
++
++	imx8mq_phy_disable_chg_det(imx_phy);
++
++out:
++	if (!ret)
++		imx8mq_usb_phy_edev_chg_queue(imx_phy);
++
++	mutex_unlock(&imx_phy->lock);
++	return ret;
++}
++
++static int imx8mq_usb_phy_extcon_probe(struct imx8mq_usb_phy *imx_phy)
++{
++	struct device *dev = &imx_phy->phy->dev;
++	int ret;
++
++	mutex_init(&imx_phy->lock);
++	spin_lock_init(&imx_phy->edev_lock);
++	INIT_DELAYED_WORK(&imx_phy->edev_chg_work, imx8mq_usb_phy_edev_chg_work);
++
++	imx_phy->edev_chg = devm_extcon_dev_allocate(dev, imx8mq_usb_phy_extcon_cables);
++	if (IS_ERR(imx_phy->edev_chg)) {
++		ret = PTR_ERR(imx_phy->edev_chg);
++		dev_err(dev, "Failed to allocate extcon device. result=%d\n", ret);
++		return ret;
++	}
++
++	ret = devm_extcon_dev_register(dev, imx_phy->edev_chg);
++	if (ret)
++		dev_err(dev, "Failed to register extcon device. result=%d\n", ret);
++	return ret;
++}
++
++static void imx8mq_usb_phy_edev_shutdown(struct imx8mq_usb_phy *imx_phy)
++{
++	unsigned long flags;
++
++	if (IS_ERR_OR_NULL(imx_phy->edev_chg))
++		return;
++	spin_lock_irqsave(&imx_phy->edev_lock, flags);
++	set_bit(IMX8MQ_USB_PHY_FLAGS_WORK_NO_MORE, &imx_phy->edev_flags);
++	spin_unlock_irqrestore(&imx_phy->edev_lock, flags);
++	cancel_delayed_work_sync(&imx_phy->edev_chg_work);
++}
++#else
+ static int imx8mq_phy_charger_detect(struct imx8mq_usb_phy *imx_phy)
+ {
+ 	struct device *dev = &imx_phy->phy->dev;
+@@ -1071,6 +1305,7 @@ static int imx8mq_phy_charger_detect(struct imx8mq_usb_phy *imx_phy)
+ 
+ 	return ret;
+ }
++#endif
+ 
+ static int imx8mq_phy_usb_vbus_notify(struct notifier_block *nb,
+ 				      unsigned long val, void *v)
+@@ -1103,8 +1338,15 @@ static int imx8mq_phy_usb_vbus_notify(struct notifier_block *nb,
+ 			return NOTIFY_DONE;
+ 		}
+ 
+-		if (propval.intval == 0)
++		if (propval.intval == 0) {
+ 			imx_phy->chg_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++#if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
++			if (!IS_ERR_OR_NULL(imx_phy->edev_chg)) {
++				cancel_delayed_work_sync(&imx_phy->edev_chg_work);
++				imx8mq_usb_phy_edev_chg_queue(imx_phy);
++			}
++#endif
++		}
+ 	}
+ 	power_supply_put(imx_phy->vbus_power_supply);
+ 
+@@ -1192,6 +1434,11 @@ static int imx8mq_usb_phy_probe(struct platform_device *pdev)
+ 	phy_set_drvdata(imx_phy->phy, imx_phy);
+ 	platform_set_drvdata(pdev, imx_phy);
+ 
++#if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
++	/* As on 5.4: a failing extcon only loses the charger-type report. */
++	(void)imx8mq_usb_phy_extcon_probe(imx_phy);
++#endif
++
+ 	if (device_property_present(dev, "vbus-power-supply")) {
+ 		imx_phy->chg_det_nb.notifier_call = imx8mq_phy_usb_vbus_notify;
+ 		power_supply_reg_notifier(&imx_phy->chg_det_nb);
+@@ -1221,6 +1468,9 @@ static void imx8mq_usb_phy_remove(struct platform_device *pdev)
+ 
+ 	if (device_property_present(&pdev->dev, "vbus-power-supply"))
+ 		power_supply_unreg_notifier(&imx_phy->chg_det_nb);
++#if IS_ENABLED(CONFIG_PHY_FSL_IMX8MQ_USB_CHAGER_DETECT_EXTCON)
++	imx8mq_usb_phy_edev_shutdown(imx_phy);
++#endif
+ 
+ 	debug_remove_files(imx_phy);
+ }

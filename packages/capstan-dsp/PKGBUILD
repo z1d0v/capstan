@@ -1,0 +1,50 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# The DSP host behind MPD's "dsp" output, with the public plugins (eq-rbj, limiter). The player's own
+# effects (phase, normalizer, AM2 EQ) are plugins in capstan-effects-am2.
+# capstan-remaster (hold/dsd-remaster-8fs): 8fs polyphase halfband FIR upsampler for LIF-MD6000 DSD Remastering on
+# hw:imxaudiocxd3778,3 (first stage flat to 0.454 fs).
+# 0.1.0-7: a "color" slot between phase and normalizer (the Vinyl stage), and trim_db (the sound signature's fixed
+# level trim, applied with the headroom pre-gain; 0 = untouched, so Direct stays bit-perfect).
+# 0.1.0-10 (integ/features-20261129): 0.1.0-7.1 (Parametric EQ peq-rbj.so and BS2B crossfeed-bs2b.so from
+# hold/dsp-peq-crossfeed, on the player as the 7.1 test build) plus capstan-remaster (DSD Remastering, 8fs) from
+# hold/dsd-remaster-8fs (7.2 test build). -8/-9 were hold-branch numbers, never installed.
+# 0.7.0-1 (Capstan 0.7.0): release version, was 0.1.0-10; same files as 0.1.0-10.
+# 0.7.0-2 (SH-64): for callers other than MPD (capstan-stream): CAPSTAN_DSP_TRACK/_SUFFIX/_KBPS describe the
+# track (MPD is never asked, so MPD's paused song decides nothing) and CAPSTAN_DSP_SET sets chain keys over
+# chain.conf (capstan-stream's own DSEE setting). MPD's own use of the host is unchanged.
+pkgname=capstan-dsp
+pkgver=0.7.0
+pkgrel=4
+pkgdesc="Capstan DSP host (MPD pipe output -> plugin chain -> ALSA), with 10-band EQ, Parametric EQ, BS2B Crossfeed and limiter, and the 8fs DSD Remastering upsampler (NW-WM1AM2 / WM1ZM2)"
+arch=('aarch64')
+license=('MIT')
+depends=('glibc' 'alsa-lib' 'capstan-base')
+makedepends=('gcc')
+optdepends=('capstan-effects-am2: DC Phase Linearizer, Vinyl, Dynamic Normalizer and the player'"'"'s own EQ')
+source=('capstan-dsp.c' 'capstan-dsp-plugin.h' 'capstan-remaster.c' 'plugin_eq_rbj.c' 'plugin_peq.c' 'plugin_crossfeed.c' 'plugin_limiter.c' 'LICENSE')
+sha256sums=('28b68f1a26984e30448bfcd62c2052e7fe600b14702afb48ecfa6829a4db487e'
+            'c84b624cb06b09003d16fa24a47d7d7d61c6e8619499c4b212f6f1e800f34e81'
+            '84672ada97d2673469b4721ba662c6ccaeb7c4a6ae5016e025ad741bcb3d0d0c'
+            '33d348b39a2c71113b2d5e580256ad92642d80b54e5c74f325040bdf8cf862f1'
+            'bd7d49b850db80b93d428e9e3039707bd6d739875f367824f934c2c3464e4edf'
+            'ebc246b79085225aa61d81b046d128e55b664b5505925722a8266e9175507beb'
+            'bb839a9260e7d7ebf2f69a49a6813c77ba2c837ed59ebed463c92724158392df'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+build() {
+  local cf=(-std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffp-contract=off -I.)
+  gcc $CFLAGS "${cf[@]}" $LDFLAGS -o capstan-dsp capstan-dsp.c -lasound -ldl -lm
+  gcc $CFLAGS "${cf[@]}" $LDFLAGS -o capstan-remaster capstan-remaster.c -lasound -lm
+  gcc $CFLAGS "${cf[@]}" -fPIC -shared $LDFLAGS -o eq-rbj.so plugin_eq_rbj.c -lm
+  gcc $CFLAGS "${cf[@]}" -fPIC -shared $LDFLAGS -o peq-rbj.so plugin_peq.c -lm
+  gcc $CFLAGS "${cf[@]}" -fPIC -shared $LDFLAGS -o crossfeed-bs2b.so plugin_crossfeed.c -lm
+  gcc $CFLAGS "${cf[@]}" -fPIC -shared $LDFLAGS -o limiter.so plugin_limiter.c -lm
+}
+
+package() {
+  install -Dm755 capstan-dsp capstan-remaster -t "$pkgdir/usr/bin/"
+  install -Dm755 eq-rbj.so peq-rbj.so crossfeed-bs2b.so limiter.so -t "$pkgdir/usr/lib/capstan-dsp/"
+  install -Dm644 capstan-dsp-plugin.h "$pkgdir/usr/include/capstan-dsp/capstan-dsp-plugin.h"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

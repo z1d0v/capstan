@@ -1,0 +1,4 @@
+#!/bin/sh
+# Block until /run/capstan/ui-ready exists (max 40 s), then exec "$@".
+i=0; while [ ! -e /run/capstan/ui-ready ] && [ $i -lt 200 ]; do sleep 0.2; i=$((i+1)); done
+exec "$@"

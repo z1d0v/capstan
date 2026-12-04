@@ -1,0 +1,80 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# 0.7.0-2 (perf/boot-tier1): capstan-library-sync After=capstan-player-ui.service.
+# shellcheck disable=SC2034,SC2154  # makepkg reads the variables and provides startdir and pkgdir
+# capstan-library-sync 0.7.0-1: Capstan 0.7.0 release of 0.6.0-7.
+# capstan-library-sync: the player keeps its own library current. A user service watches the music folders
+# (inotify, directories only) and asks capstan-player to rescan after a change (and after boot when the folders
+# changed while it was off); when Wi-Fi is up it writes artist bios and album notes for music that has none
+# (MusicBrainz, Wikidata, Wikipedia, Discogs, tags, linked label/Bandcamp/official/review pages; extractive writer,
+# fact-checked), at most hourly, only while charging on Wi-Fi. Nothing is downloaded; nothing runs on a computer.
+# Bundles the notes generator from ui/tools/library (capstan_library_tools, stdlib only) under
+# /usr/lib/capstan-library-sync.
+# 0.6.0-1: first release.
+# 0.6.0-2: notes passes run as their own user unit (capstan-library-notes.service), started by the daemon when
+#   charging and Wi-Fi come together and by capstan-library-notes.timer as a backstop; never on battery. A pass
+#   holds Wi-Fi "in use" for capstan-radio-autooff while it fetches, and only then. Albums also from the music
+#   card and notes_extra_roots (internal storage), read-only.
+# 0.6.0-6: queue new albums after a library import (NAS / Auto-Import or any path) and scan them at once
+#   while charging, otherwise at the next charge; same nice/idle unit and rg=no opt-out.
+# 0.6.0-5: hold-branch review fixes: treat a full-but-plugged pack as charging; stop mid-track on unplug;
+#   honour rg=no / enabled=no; defer while the low-power output is playing; do not crash on a bad meter or
+#   an unwritable album dir; document sample-peak vs true-peak and the volume path.
+# 0.6.0-4: on-device charging-only ReplayGain 2.0 sidecar scanner (capstan-rg-measure C11 BS.1770-4 meter + capstan-rg-scan + capstan-library-rg.{service,timer}).
+# 0.6.0-3: extractive writer only (no cloud key, no Ollama / notes_endpoint). Fact check unchanged.
+# 0.6.0-7 (integ/features-20261129): 0.6.0-6.2 below (the build on the player) as a release number; no code change.
+# 0.6.0-6.1 (TEST build, test/replaygain-scanner): hold/replaygain-scanner 0.6.0-6 plus: a scan stopped by an unplug
+# or low-power playback exits 75 (EX_TEMPFAIL), as the unit comment says, not 0. Not a release.
+# 0.6.0-6.2 (TEST build, test/replaygain-scanner, rebased on main 7be0dfe): review fixes. A sidecar write keeps the
+# album folder mtime and library-sync's "new album" check reads the audio files' mtime/ctime, not the folder's, so
+# a scanned album no longer triggers a library rescan or an RG re-queue after a daemon restart. SIGTERM/SIGINT stop
+# a pass like an unplug (exit 75; unit SuccessExitStatus=75 SIGTERM). The decoded files' page cache (charged to the
+# unit; the device showed a 96.2M peak = MemoryHigh) is dropped while and after each track; album blocks in an
+# array('d'), streaming gating (bit-identical); ffmpeg with one thread. Lint: the 5 extra ruff findings. Not a release.
+pkgname=capstan-library-sync
+pkgver=0.7.0
+pkgrel=3
+pkgdesc="Capstan library sync: index new music on the player, add artist bios and album notes when online, and scan ReplayGain sidecars while charging"
+arch=('aarch64')
+license=('MIT')
+depends=('glibc' 'python' 'systemd' 'capstan-player>=0.6.0')
+makedepends=('gcc')
+optdepends=('util-linux: ionice for the notes pass'
+            'capstan-radio-autooff: Wi-Fi turns itself off when unused; a notes pass holds it while it fetches'
+            'flac: decode FLAC files for on-device ReplayGain scanning'
+            'mpg123: decode MP3 files for on-device ReplayGain scanning'
+            'vorbis-tools: decode Ogg Vorbis files for on-device ReplayGain scanning'
+            'opus-tools: decode Opus files for on-device ReplayGain scanning'
+            'ffmpeg: decode additional formats (M4A/ALAC/AIFF/WV) for on-device ReplayGain scanning')
+backup=('etc/capstan/library-sync.conf')
+source=()
+sha256sums=()
+
+_tools=(__init__ config http mb music notes notes_check notes_sources notes_state notes_writers overlap util)
+
+build() {
+  gcc $CFLAGS -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffp-contract=off $LDFLAGS \
+    -o "$srcdir/capstan-rg-measure" "$startdir/capstan-rg-measure.c" -lm
+}
+
+package() {
+  local root="$startdir"
+  local lib="$root/../../ui/tools/library/capstan_library_tools"
+  install -Dm755 "$srcdir/capstan-rg-measure" "$pkgdir/usr/bin/capstan-rg-measure"
+  install -Dm755 "$root/capstan-rg-scan" "$pkgdir/usr/bin/capstan-rg-scan"
+  install -Dm755 "$root/capstan-library-sync" "$pkgdir/usr/bin/capstan-library-sync"
+  install -Dm644 "$root/capstan-library-sync.service" "$pkgdir/usr/lib/systemd/user/capstan-library-sync.service"
+  install -Dm644 "$root/capstan-library-notes.service" "$pkgdir/usr/lib/systemd/user/capstan-library-notes.service"
+  install -Dm644 "$root/capstan-library-notes.timer" "$pkgdir/usr/lib/systemd/user/capstan-library-notes.timer"
+  install -Dm644 "$root/capstan-library-rg.service" "$pkgdir/usr/lib/systemd/user/capstan-library-rg.service"
+  install -Dm644 "$root/capstan-library-rg.timer" "$pkgdir/usr/lib/systemd/user/capstan-library-rg.timer"
+  install -Dm644 "$root/capstan-library-sync.preset" "$pkgdir/usr/lib/systemd/user-preset/81-capstan-library-sync.preset"
+  install -Dm644 "$root/library-sync.conf" "$pkgdir/etc/capstan/library-sync.conf"
+  install -d "$pkgdir/usr/lib/capstan-library-sync/capstan_library_tools"
+  local m
+  for m in "${_tools[@]}"; do
+    install -m644 "$lib/$m.py" "$pkgdir/usr/lib/capstan-library-sync/capstan_library_tools/$m.py"
+  done
+  install -Dm644 "$root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

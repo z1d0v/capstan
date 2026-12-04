@@ -1,0 +1,62 @@
+#!/bin/sh
+# capstan-osk -- on-screen keyboard toggle for Capstan (wvkbd, themed from the active Capstan theme).
+# Never autostarted. Usage: capstan-osk toggle|show|hide|start|stop|status
+#   toggle  start (visible) if not running, else toggle visibility (SIGRTMIN)
+#   show    start visible, or SIGUSR2 if running hidden
+#   hide    SIGUSR1 (keeps the process for a fast re-show)
+#   start   start hidden (prewarm), no-op if running
+#   stop    terminate wvkbd
+#   status  print running/stopped (exit 0/1)
+# Colours: ~/.config/capstan/theme/current/colors.json (fallback: midnight-gold palette).
+set -u
+BIN=${CAPSTAN_OSK_BIN:-/usr/bin/wvkbd-mobintl}
+NAME=$(basename "$BIN")
+THEME=${CAPSTAN_THEME_DIR:-$HOME/.config/capstan/theme/current}
+HEIGHT=${CAPSTAN_OSK_HEIGHT:-260}
+
+pid() { pgrep -u "$(id -u)" -x "$NAME" | head -n1; }
+
+col() { # col KEY FALLBACK -> rrggbb
+  v=""
+  if [ -r "$THEME/colors.json" ]; then
+    v=$(sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"#\{0,1\}\([0-9A-Fa-f]\{6\}\)\".*/\1/p" "$THEME/colors.json" | head -n1)
+  fi
+  [ -n "$v" ] && printf '%s' "$v" || printf '%s' "$2"
+}
+
+FONT_SIZE=${CAPSTAN_OSK_FONT_SIZE:-11}
+
+font() {
+  f=""
+  if [ -r "$THEME/theme.toml" ]; then
+    f=$(sed -n 's/^ui[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$THEME/theme.toml" | head -n1)
+  fi
+  printf '%s %s' "${f:-DejaVu Sans}" "$FONT_SIZE"
+}
+
+launch() { # launch [--hidden]
+  BG=$(col darker_background 050e1c); FG=$(col lighter_background 16325c)
+  FGSP=$(col background 0b1c3a);      PRESS=$(col accent e8b730)
+  TEXT=$(col foreground f6dcac);      TEXTSP=$(col chrome c5c9d0)
+  SEL=$(col selection 3a3218)
+  # Text on a pressed (gold) key: dark navy for contrast.
+  # Keep wvkbd key-press highlight feedback enabled (no --no-feedback).
+  setsid "$BIN" -H "$HEIGHT" -L "$HEIGHT" -fn "$(font)" \
+    --bg "$BG" --fg "$FG" --fg-sp "$FGSP" \
+    --press "$PRESS" --press-sp "$PRESS" --swipe "${SEL}c0" --swipe-sp "${SEL}c0" \
+    --text "$TEXT" --text-sp "$TEXTSP" --text-press "$FGSP" --text-press-sp "$FGSP" \
+    --text-swipe "$TEXT" --text-swipe-sp "$TEXT" \
+    -R 4 "$@" >/dev/null 2>&1 </dev/null &
+}
+
+case "${1:-toggle}" in
+  toggle) p=$(pid); if [ -n "$p" ]; then kill -RTMIN "$p"; else launch; fi ;;
+  show)   p=$(pid); if [ -n "$p" ]; then kill -USR2 "$p"; else launch; fi ;;
+  hide)   p=$(pid); [ -n "$p" ] && kill -USR1 "$p" ;;
+  start)  p=$(pid); [ -n "$p" ] || launch --hidden ;;
+  stop)   p=$(pid); [ -n "$p" ] && kill -TERM "$p" ;;
+  status) p=$(pid); if [ -n "$p" ]; then echo "running $p"; else echo stopped; exit 1; fi ;;
+  -h|--help|help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "usage: capstan-osk toggle|show|hide|start|stop|status" >&2; exit 2 ;;
+esac
+exit 0

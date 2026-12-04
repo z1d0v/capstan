@@ -1,0 +1,32 @@
+From 47af4bc9f0e77d9743fba34598f3cd4f5a62fc31 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 05:48:04 +0000
+Subject: [PATCH 49/60] ASoC: fsl_rpmsg_i2s_icx: use legacy DAI naming for the
+ single unnamed DAI
+
+The driver registers one snd_soc_dai_driver without a .name. Since the
+ASoC naming rework, snd_soc_register_dais() uses the device name only
+when count == 1 and the component sets legacy_dai_naming; otherwise
+fmt_multiple_name() rejects an unnamed DAI ("multiple DAI rpmsg-i2s
+registered with no name") and the probe fails with -ENOMEM.
+
+On a cold boot with the rpmsg-i2s node enabled this left the
+imx-cxd3778gf card deferred forever (no DAC card at all). Set
+legacy_dai_naming like fsl_sai does; the machine driver binds the
+low-power link by of_node, so the DAI name itself does not matter.
+---
+ sound/soc/fsl/fsl_rpmsg_i2s_icx.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/sound/soc/fsl/fsl_rpmsg_i2s_icx.c b/sound/soc/fsl/fsl_rpmsg_i2s_icx.c
+index 649b0bb3a..a57385bb5 100755
+--- a/sound/soc/fsl/fsl_rpmsg_i2s_icx.c
++++ b/sound/soc/fsl/fsl_rpmsg_i2s_icx.c
+@@ -245,6 +245,7 @@ static struct snd_soc_dai_driver fsl_rpmsg_i2s_dai = {
+ 
+ static const struct snd_soc_component_driver fsl_component = {
+ 	.name           = "fsl-rpmsg-i2s",
++	.legacy_dai_naming = 1,	/* unnamed single DAI: name it after the device (6.18 ASoC rejects it otherwise, -ENOMEM) */
+ };
+ 
+ static const struct of_device_id fsl_rpmsg_i2s_ids[] = {

@@ -1,0 +1,66 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# One program, two places: the initramfs copy draws the first frame (devices/am2/mkbootimg.sh builds it from this source),
+# this package's copy reports the late milestones and records timings. Static, no libdrm (raw DRM ioctls).
+# The built-in fallback splash is fallback-modern.pack, built from original Capstan artwork (splash-modern.png).
+# Theme splashes (capstan-splash 2.4+): capstan-splash-hint builds a theme splash pack from the active theme's
+# splash PNG into AM2FAT capstan/splash.pack; capstan-splash-late2 passes it on; capstan-splash-cache keeps a
+# root-fs copy in /var/lib/capstan. Anything invalid falls back to fallback-modern.pack.
+# Root-fs boots (capstan-splash 2.6): boots without an initramfs splash record their takeover in
+# /var/lib/capstan/splash-timings-rootfs ("<s> <boot id>", last 5) and pace from its mean.
+pkgname=capstan-splash
+pkgver=0.7.0
+pkgrel=6
+pkgdesc="Capstan early boot splash (static DRM program, late milestones, timings unit) for NW-WM1AM2 / WM1ZM2"
+arch=('aarch64')
+url="https://github.com/z1d0v/capstan"
+license=('MIT')
+depends=('capstan-base' 'python' 'python-cairo')
+makedepends=('gcc' 'python' 'python-cairo')
+source=('capstan-splash.c' 'bar_pixels_default.h' 'bar_pixels_midnight_gold.h' 'drm.h'
+        'drm_fourcc.h' 'drm_mode.h' 'capstan-splash.service' 'capstan-splash-timings.service'
+        'capstan-splash-hint' 'capstan-splash-hint.path' 'capstan-splash-hint.service' 'capstan-splash-late2'
+        'capstan-splash-pack' 'capstan-splash-cache' 'splash-modern.png'
+        'splash.README' 'LICENSE' '82-capstan-splash-user.preset')
+sha256sums=('8102f57af8bc2f2f861ab12ea3f6f96b144905cb393090721eaf0dd6456dfb43'
+            '65e515080bde891fbea58098f6f0a89c1e1b004f6313002bb5c1bac74e14bdb4'
+            '14b1aab66f65cbea9002102727740c2230440b638b43f53b4d1a0b411f3f524b'
+            '427d2581a666f73876cf3f339d4809501e247e5f2e5228935f25206bbd69f9fc'
+            '5dfabe096929b56c52b46eb89102eb9ffad5f9be9f8d8ef3f34a396581ecb925'
+            'fb7988e4f5bc8b8e1bc123ecb281b1a01e711fb2a96bfd5bee9d3f14466c73f1'
+            '43d2789afd5c87c471fc7b5e32ec9a99c0135737ea4377f908c63753089b004a'
+            'a85bff1a7f023ada9bd9907b462dc7d02b98aa1487ac555320d19971172ac2b8'
+            'f5a887d813add72bd44289b62b4548dacc36a9c55ac0386392378a98691b2e3c'
+            '815af1a65c722756e41c37d7578a798ca33d576bd42646ac5fd4a1cd886e836a'
+            '063e6cb1e5942e300cada5549fa1d85cc8664a8f3ed45105e042682aab259949'
+            'da6290b26a3506e0a63a775b81c8f5233bbc4b970388834515221302b7d87085'
+            '6efa7d27cc6c861736794eed8fb37a2d10e421220cc4d9389ef6b8e102eb6945'
+            '8c1abeb5b7167f150a9859ce519a9d645a0debcb27f88b4de1c9baf8d7bd0806'
+            '6df15fe1646008cfde9e30370777fda04d140459e002117285d6d3bbeaa3bdae'
+            '5eb2e82966eac40c17d1a0f5427fdb81af35bce276f453799924ebbf1aa974ae'
+            '5fe9c7f3ba2a4e9a4ede2edef786d09fa582fce63fe533b63137c074fcff4879'
+            '88201ed360275dbad8816eb2d785b451f84b19a705e93f5a024684a9f72ba5b3')
+
+prepare() {
+  mkdir -p include/drm
+  cp -f drm.h drm_fourcc.h drm_mode.h include/drm/
+}
+
+build() {
+  gcc -Os -static -Wall -Wextra -Wno-unused-parameter -D__user= -Iinclude -I. -o capstan-splash capstan-splash.c
+  python3 capstan-splash-pack modern fallback-modern.pack --png splash-modern.png
+}
+
+package() {
+  install -Dm755 capstan-splash "$pkgdir/usr/bin/capstan-splash"
+  install -Dm644 capstan-splash.service capstan-splash-timings.service -t "$pkgdir/usr/lib/systemd/system/"
+  install -Dm644 splash.README "$pkgdir/usr/share/capstan/splash/README"
+  install -Dm644 fallback-modern.pack "$pkgdir/usr/share/capstan/splash/fallback-modern.pack"
+  install -Dm755 capstan-splash-hint capstan-splash-late2 capstan-splash-pack capstan-splash-cache -t "$pkgdir/usr/lib/capstan/"
+  install -Dm644 capstan-splash-hint.path capstan-splash-hint.service -t "$pkgdir/usr/lib/systemd/user/"
+  install -Dm644 82-capstan-splash-user.preset "$pkgdir/usr/lib/systemd/user-preset/82-capstan-splash.preset"
+  install -Dm644 /dev/stdin "$pkgdir/usr/lib/tmpfiles.d/capstan-splash.conf" <<'TMPL'
+d /var/lib/capstan 0755 root root -
+TMPL
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

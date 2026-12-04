@@ -1,0 +1,8 @@
+[Unit]
+Description=Capstan player-first boot: start capstan-late.target once the player UI is visible
+After=capstan-sway.service
+[Service]
+Type=simple
+ExecStart=/usr/bin/capstan-ui-ready
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=Capstan boot splash, late-2 pacing milestone (Hyprland's first frame ends it)
+Documentation=file:///usr/share/capstan/splash/README
+DefaultDependencies=no
+After=capstan-display.service
+Before=capstan-sway.service capstan-hyprland.service shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/usr/bin/capstan-splash
+
+[Service]
+Type=oneshot
+# If the initramfs splash daemon is alive: signal late 2 (re-estimate remaining time, overcompensate
+# toward 100% at handover) and return at once.
+# Otherwise (e.g. booted from boot-v4/v5): start a one-frame daemon with the static background; returns
+# once it has shown the frame and dropped DRM master, or after a few seconds. Never fails the boot ("-"),
+# and never touches DRM if Hyprland already holds master (SETCRTC would just be refused).
+ExecStart=-/usr/lib/capstan/capstan-splash-late2
+# Keep the unit "active" so a fallback daemon (in this cgroup) is not killed when ExecStart returns.
+RemainAfterExit=yes
+TimeoutStartSec=15
+
+[Install]
+WantedBy=multi-user.target

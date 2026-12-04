@@ -1,0 +1,15 @@
+# USB-C gadget network. The player is 10.55.0.1 and hands the host an address by DHCP.
+# From the host: ssh <user>@10.55.0.1  (or <user>@<hostname>.local via mDNS)
+[Match]
+Name=usb0
+[Network]
+Address=10.55.0.1/24
+DHCPServer=yes
+MulticastDNS=yes
+LinkLocalAddressing=ipv6
+ConfigureWithoutCarrier=yes
+[DHCPServer]
+PoolOffset=10
+PoolSize=20
+EmitDNS=no
+EmitRouter=no

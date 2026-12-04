@@ -1,0 +1,21 @@
+[project]
+name = "capstan"
+version = "0.8.0"
+description = "Capstan — Drive your own device. A lean Arch Linux ARM distro, currently for the Sony Walkman NW-WM1AM2 and NW-WM1ZM2 (tooling and tests only; not installable)"
+requires-python = ">=3.11"
+license = "MIT"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["build", "ui"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+# E701/E702: several device scripts use compact one-line statements on purpose; E501 is covered by line-length.
+ignore = ["E701", "E702", "E731", "UP015", "B904"]
+
+[tool.ruff.lint.per-file-ignores]
+# Generators and one-off hardware probes with long literal data lines.
+"themes/generate.py" = ["E501"]
+"tools/diag/*" = ["E501"]

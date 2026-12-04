@@ -1,0 +1,7 @@
+# User units enabled for every Capstan user (`systemctl --global preset-all` at image build).
+enable capstan-wallpaper.path
+# capstan-wallpaper-wayland.path stays disabled: it started swaybg as soon as the Wayland socket
+# appeared (~0.8 s before capstan-player-ui on the NW-WM1AM2), competing with frame 1.
+# capstan-wallpaper.service is started by capstan-session-start (sway) or the Hyprland hook,
+# ordered After=capstan-player-ui.service.
+disable capstan-wallpaper-wayland.path

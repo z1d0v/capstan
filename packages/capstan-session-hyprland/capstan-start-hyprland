@@ -1,0 +1,22 @@
+#!/bin/sh
+# Start Hyprland on the Walkman panel. Preferred path is capstan-hyprland.service at boot;
+# this script can also be run from a console login.
+# The i.MX8MP GPU has no Linux userspace driver on Sony's 5.4 kernel (etnaviv not built; galcore
+# needs NXP's proprietary libs), so Mesa llvmpipe (software GLES) is used: CPU-rendered.
+# /etc/locale.conf is not applied unless this is a login shell.
+if [ -z "${LANG:-}" ] && [ -r /etc/locale.conf ]; then
+  . /etc/locale.conf
+fi
+export LANG="${LANG:-en_US.UTF-8}"
+# card0 is Vivante/galcore (not KMS). The panel is imx-drm on card1.
+# capstan-display (capstan-platform) links the panel's imx-drm node as /run/capstan/panel-card without waiting for udev.
+export AQ_DRM_DEVICES=/run/capstan/panel-card
+export WLR_DRM_DEVICES=/run/capstan/panel-card
+# Force software EGL/GL; do not use galcore's /dev/dri/renderD128 (no Linux userspace).
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Hyprland
+export AQ_NO_MODIFIERS=1
+exec Hyprland "$@" > "$HOME/.hyprland.log" 2>&1

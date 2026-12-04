@@ -1,0 +1,874 @@
+#!/usr/bin/python3
+"""capstan-bt-codec: Bluetooth A2DP codec policy and status for Capstan (BlueALSA).
+
+On every new A2DP connection (a new org.bluealsa.PCM1 a2dpsrc/sink object) it selects the codec:
+  1. a per-device override in /var/lib/capstan/bt-codec/<MAC> (one codec name, or "auto"), else
+  2. a per-device entry in [devices] of /etc/capstan/bluetooth.conf, else
+  3. the first codec of [codec] order that both sides support (default LDAC aptX-HD aptX AAC SBC).
+It never switches the codec of a stream that is already running when the daemon starts.
+Status for the player UI: /run/capstan/bluetooth.json (written on every change).
+
+MPD output switching ([output] in /etc/capstan/bluetooth.conf):
+  auto_switch = yes          once the codec is set on a new connection: MPD `enable only bluetooth` (never plays)
+  pause_on_disconnect = yes  on a disconnect, a drop, bluealsa going away or `bluetooth off`: MPD pauses FIRST, then
+                             `enable only bitperfect` (capstan-sys then picks bitperfect or dsp while paused)
+A stale "Failed to open audio output" is cleared (clearerror) in both directions, in the same command list.
+
+Volume (5.0.0-4): the headphone's AVRCP absolute volume (PCM1 Volume, 0..127, bit 7 = mute) is published as
+"volume" (0..127), "volume_ui" (0..120, the scale of capstan-audio-route) and "muted"; every change is saved per
+device in /var/lib/capstan/bt-volume/<MAC> (UI 0..120) and restored on the next connect, and capstan-audio-route
+is poked ({"cmd":"status"} on /run/capstan/audio.sock) so /run/capstan/audio.json follows. The Walkman's own
+volume keys reach the headphone through capstan-audio-route (bluealsactl volume) while bluetooth is MPD's output.
+
+AVRCP buttons (5.0.0-4): bluez turns the headphone's buttons into a uinput keyboard "<name> (AVRCP)". This daemon
+grabs it (so sway's XF86Audio toggles never see it) and maps: PLAY -> play/resume, PAUSE -> pause, PLAYPAUSE ->
+toggle, STOP -> pause (keeps the position), NEXT/PREVIOUS -> next/previous, VOLUMEUP/DOWN -> capstan-audio-route.
+Anything but pause is ignored unless MPD's bluetooth output is the enabled one, so a headphone can never start
+music on the jack.
+
+Usage: capstan-bt-codec daemon | status | set <MAC> <codec|auto> | clear
+"""
+import configparser
+import datetime
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import sys
+
+CONF = "/etc/capstan/bluetooth.conf"
+OVR_DIR = "/var/lib/capstan/bt-codec"
+STATUS = "/run/capstan/bluetooth.json"
+DEFAULT_ORDER = ["LDAC", "aptX-HD", "aptX", "AAC", "SBC"]
+BA = "org.bluealsa"
+BA_ROOT = "/org/bluealsa"
+PCM_IF = "org.bluealsa.PCM1"
+CODECS = {c.lower(): c for c in ["LDAC", "aptX-HD", "aptX", "AAC", "SBC", "FastStream", "LC3plus", "Opus", "MP3",
+                                  "LHDC"]}
+CONNECT_SETTLE_MS = 1500
+MPD_HOST, MPD_PORT = "127.0.0.1", 6600   # loopback TCP, like capstan-sys and capstan-input
+BT_OUTPUT, WIRED_OUTPUT = "bluetooth", "bitperfect"
+WIRED_OUTPUTS = ("bitperfect", "dsp")
+VOL_DIR = "/var/lib/capstan/bt-volume"
+AUDIO_SOCK = "/run/capstan/audio.sock"
+UI_MAX, RAW_MAX = 120, 127
+VOL_SAVE_MS = 800
+AVRCP_RESCAN_S = 3
+AVRCP_VOL_STEP = 2
+EVIOCGRAB = 0x40044590
+EV_KEY = 1
+# linux/input-event-codes.h, as bluez's avctp.c maps the AV/C passthrough operations
+AVRCP_KEYS = {200: "play", 207: "play", 201: "pause", 164: "toggle", 166: "stop", 163: "next", 165: "previous",
+              115: "volup", 114: "voldown"}
+
+
+def ui_of(raw):
+    return int(round(max(0, min(RAW_MAX, int(raw))) * UI_MAX / RAW_MAX))
+
+
+def raw_of(ui):
+    return int(round(max(0, min(UI_MAX, int(ui))) * RAW_MAX / UI_MAX))
+
+
+def vol_split(ay):
+    """PCM1 Volume (one byte per channel, bit 7 = mute) -> (0..127 max of channels, muted) or (None, None)."""
+    v = list(bytes(ay or b""))
+    if not v:
+        return None, None
+    return max(b & 0x7F for b in v), all(b & 0x80 for b in v)
+
+
+def load_bt_volume(mac):
+    try:
+        with open(os.path.join(VOL_DIR, mac)) as f:
+            n = int(f.read().split("#")[0].strip())
+        return max(0, min(UI_MAX, n))
+    except (OSError, ValueError):
+        return None
+
+
+def save_bt_volume(mac, ui):
+    os.makedirs(VOL_DIR, exist_ok=True)
+    path = os.path.join(VOL_DIR, mac)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{int(ui)}\n")
+    os.replace(tmp, path)
+
+
+def poke_audio(req=None, timeout=1.0):
+    """Ask capstan-audio-route to re-read bluetooth.json (and so rewrite audio.json). Never raises."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(AUDIO_SOCK)
+            s.sendall((json.dumps(req or {"cmd": "status"}) + "\n").encode())
+            s.recv(65536)
+        return True
+    except OSError:
+        return False
+
+
+def stream_remote(action, status_glob="/run/user/*/capstan-stream/stream.json"):
+    """Forward an AVRCP media button to an active capstan-stream daemon, if one is running.
+
+    Returns a status string when handled, or None to fall through to MPD.
+    """
+    import glob
+
+    for st_path in glob.glob(status_glob):
+        try:
+            with open(st_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not data.get("active"):
+                continue
+            pid = int(data.get("pid") or 0)
+            if pid <= 0:
+                continue
+            try:
+                os.kill(pid, 0)
+            except PermissionError:
+                pass
+            except OSError:
+                continue
+            state = str(data.get("state") or "").lower()
+            cmd = {
+                "toggle": "pause" if state in ("playing", "buffering") else "resume",
+                "pause": "pause",
+                "stop": "stop",
+                "play": "resume",
+                "next": "next",
+                "previous": "prev",
+            }.get(action)
+            if not cmd:
+                return f"stream {action}: unknown"
+            sock_path = os.path.join(os.path.dirname(st_path), "stream.sock")
+            if not os.path.exists(sock_path):
+                continue
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.5)
+                s.connect(sock_path)
+                s.sendall((json.dumps({"cmd": cmd}) + "\n").encode("utf-8"))
+                try:
+                    s.recv(512)
+                except OSError:
+                    pass
+            return f"stream:{cmd}"
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
+
+
+def mpd_remote(action):
+    """An AVRCP button -> active capstan-stream (if any), else MPD.
+
+    pause always works; everything else only while bluetooth is MPD's output.
+    """
+    stream_res = stream_remote(action)
+    if stream_res is not None:
+        return stream_res
+    try:
+        m = MPD()
+    except OSError as e:
+        return f"MPD unreachable ({e})"
+    try:
+        outs, st = m.outputs(), m.status()
+        state = st.get("state")
+        bt_on = bool(outs.get(BT_OUTPUT, {}).get("enabled"))
+        if action == "toggle":
+            action = "pause" if state == "play" else "play"
+        if action in ("pause", "stop"):
+            if state != "play":
+                return f"{action}: not playing"
+            m.cmd("pause 1")
+            return "paused"
+        if not bt_on:
+            return f"{action}: ignored, bluetooth is not MPD's output"
+        if action == "play":
+            if state == "play":
+                return "play: already playing"
+            m.cmd("pause 0" if state == "pause" else "play")
+            return "playing"
+        if action in ("next", "previous"):
+            m.cmd(action)
+            return action
+        return f"{action}: unknown"
+    except OSError as e:
+        return f"MPD error ({e})"
+    finally:
+        m.close()
+
+
+def log(msg):
+    print(f"capstan-bt-codec: {msg}", flush=True)
+
+
+def norm_codec(name):
+    return CODECS.get(name.strip().lower(), name.strip()) if name else None
+
+
+def mac_of(dev_path):
+    m = re.search(r"dev_([0-9A-Fa-f_]{17})", dev_path or "")
+    return m.group(1).replace("_", ":").upper() if m else None
+
+
+def load_conf():
+    cp = configparser.ConfigParser(delimiters=("=",), inline_comment_prefixes=("#",))
+    cp.optionxform = str
+    try:
+        cp.read(CONF)
+    except configparser.Error as e:
+        print(f"capstan-bt-codec: {CONF}: {e}", file=sys.stderr)
+    order = DEFAULT_ORDER
+    if cp.has_option("codec", "order"):
+        o = [norm_codec(x) for x in re.split(r"[\s,]+", cp.get("codec", "order")) if x]
+        if o:
+            order = o
+    devices = {}
+    if cp.has_section("devices"):
+        for k, v in cp.items("devices"):
+            devices[k.upper()] = norm_codec(v)
+    return order, devices
+
+
+def output_conf():
+    cp = configparser.ConfigParser(delimiters=("=",), inline_comment_prefixes=("#",))
+    try:
+        cp.read(CONF)
+    except configparser.Error:
+        pass
+    g = lambda k: cp.getboolean("output", k, fallback=True) if cp.has_section("output") else True
+    try:
+        return {"auto_switch": g("auto_switch"), "pause_on_disconnect": g("pause_on_disconnect")}
+    except ValueError:
+        return {"auto_switch": True, "pause_on_disconnect": True}
+
+
+class MPD:
+    """Minimal MPD protocol client (one command list per call)."""
+
+    def __init__(self, timeout=3.0):
+        self.s = socket.create_connection((MPD_HOST, MPD_PORT), timeout=timeout)
+        self.f = self.s.makefile("rwb")
+        hello = self.f.readline()
+        if not hello.startswith(b"OK MPD"):
+            raise OSError(f"not MPD: {hello!r}")
+
+    def cmd(self, *cmds):
+        if len(cmds) > 1:
+            body = "command_list_begin\n" + "".join(c + "\n" for c in cmds) + "command_list_end\n"
+        else:
+            body = cmds[0] + "\n"
+        self.f.write(body.encode())
+        self.f.flush()
+        out = []
+        while True:
+            raw = self.f.readline()
+            if not raw:
+                raise OSError("MPD closed the connection")
+            line = raw.decode(errors="replace").rstrip("\n")
+            if line == "OK":
+                return out
+            if line.startswith("ACK"):
+                raise OSError(line)
+            k, _, v = line.partition(": ")
+            out.append((k, v))
+
+    def status(self):
+        return dict(self.cmd("status"))
+
+    def outputs(self):
+        outs, cur = {}, None
+        for k, v in self.cmd("outputs"):
+            if k == "outputid":
+                cur = {"id": v}
+            elif k == "outputname" and cur is not None:
+                outs[v] = cur
+            elif k == "outputenabled" and cur is not None:
+                cur["enabled"] = v == "1"
+        return outs
+
+    def close(self):
+        try:
+            self.f.close()
+            self.s.close()
+        except OSError:
+            pass
+
+
+def output_error(err):
+    return "audio output" in (err or "").lower()
+
+
+def mpd_to_bluetooth(why, only_if_idle=False):
+    """enable only bluetooth (+ clearerror). Never plays. -> short result string."""
+    if not output_conf()["auto_switch"]:
+        return "auto_switch off"
+    try:
+        m = MPD()
+    except OSError as e:
+        return f"MPD unreachable ({e})"
+    try:
+        outs, st = m.outputs(), m.status()
+        if BT_OUTPUT not in outs:
+            return f"MPD has no '{BT_OUTPUT}' output (/etc/capstan/mpd/bluetooth.conf not included?)"
+        on = [n for n, o in outs.items() if o.get("enabled")]
+        if only_if_idle and st.get("state") == "play" and on != [BT_OUTPUT]:
+            return "MPD is playing on another output: left as is (daemon start)"
+        cmds = []
+        if output_error(st.get("error")):
+            cmds.append("clearerror")
+        if not outs[BT_OUTPUT].get("enabled"):
+            cmds.append(f"enableoutput {outs[BT_OUTPUT]['id']}")
+        cmds += [f"disableoutput {o['id']}" for n, o in outs.items() if n != BT_OUTPUT and o.get("enabled")]
+        if not cmds:
+            return "already on bluetooth"
+        m.cmd(*cmds)
+        log(f"MPD -> bluetooth ({why}): {', '.join(cmds)}")
+        return "switched"
+    except OSError as e:
+        return f"MPD error ({e})"
+    finally:
+        m.close()
+
+
+def mpd_to_wired(why):
+    """Bluetooth gone: pause FIRST (pause_on_disconnect), clear the output error, then enable only bitperfect,
+    all in one MPD command list, so music can never continue on the jack. Nothing happens unless the bluetooth
+    output is the enabled one."""
+    try:
+        m = MPD()
+    except OSError as e:
+        return f"MPD unreachable ({e})"
+    try:
+        outs, st = m.outputs(), m.status()
+        bt = outs.get(BT_OUTPUT)
+        if not bt or not bt.get("enabled"):
+            return "bluetooth output not enabled: nothing to do"
+        conf = output_conf()
+        cmds = []
+        if conf["pause_on_disconnect"] and st.get("state") == "play":
+            cmds.append("pause 1")
+        if output_error(st.get("error")):
+            cmds.append("clearerror")
+        if conf["auto_switch"]:
+            wired = outs.get(WIRED_OUTPUT)
+            if wired and not wired.get("enabled"):
+                cmds.append(f"enableoutput {wired['id']}")
+            cmds += [f"disableoutput {o['id']}" for n, o in outs.items()
+                     if n not in (WIRED_OUTPUT,) and o.get("enabled")]
+        if not cmds:
+            return "nothing to do"
+        m.cmd(*cmds)
+        log(f"MPD -> {'bitperfect' if conf['auto_switch'] else 'paused'} ({why}): {', '.join(cmds)}")
+        return "switched"
+    except OSError as e:
+        return f"MPD error ({e})"
+    finally:
+        m.close()
+
+
+def bluetooth_stopping():
+    """True while a stop job for bluetoothd or bluealsa is queued (`capstan-sys bluetooth off`)."""
+    try:
+        r = subprocess.run(["systemctl", "list-jobs", "--no-legend", "--plain"], capture_output=True,
+                           text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 3 and f[1] in ("bluetooth.service", "bluealsa.service") and f[2] == "stop":
+            return True
+    return False
+
+
+def override_for(mac):
+    try:
+        with open(os.path.join(OVR_DIR, mac)) as f:
+            v = f.read().split("#")[0].strip()
+            return None if not v or v.lower() == "auto" else norm_codec(v)
+    except OSError:
+        return None
+
+
+def choose(mac, available):
+    """-> (codec, reason). available: codec names the remote device supports."""
+    order, devices = load_conf()
+    avail = {c.lower(): c for c in available}
+    for reason, want in (("override", override_for(mac)), ("config", devices.get(mac))):
+        if want and want.lower() in avail:
+            return avail[want.lower()], reason
+    for c in order:
+        if c.lower() in avail:
+            return avail[c.lower()], "auto"
+    return None, "none"
+
+
+def daemon_args():
+    """bluealsad command line options (to report the encoder settings it really uses)."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except OSError:
+            continue
+        if argv and os.path.basename(argv[0].decode(errors="ignore")) == "bluealsad":
+            return [a.decode(errors="ignore") for a in argv[1:] if a]
+    return []
+
+
+def opt(args, name, default=None):
+    for i, a in enumerate(args):
+        if a == name:
+            return True if default is None else (args[i + 1] if i + 1 < len(args) else default)
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return default if default is not None else False
+
+
+def sbc_bitrate(cfg, args):
+    # A2DP SBC config: [freq|mode] [blocks|subbands|alloc] min_bitpool max_bitpool
+    if len(cfg) < 4:
+        return None
+    fs = {0x80: 16000, 0x40: 32000, 0x20: 44100, 0x10: 48000}.get(cfg[0] & 0xF0)
+    mode = {0x08: "mono", 0x04: "dual", 0x02: "stereo", 0x01: "joint"}.get(cfg[0] & 0x0F)
+    blocks = {0x80: 4, 0x40: 8, 0x20: 12, 0x10: 16}.get(cfg[1] & 0xF0)
+    sb = {0x08: 4, 0x04: 8}.get(cfg[1] & 0x0C)
+    if not (fs and mode and blocks and sb):
+        return None
+    q = str(opt(args, "--sbc-quality", "high")).lower()
+    # Bitpool as bluealsad picks it (bluez-alsa 5.0.0 src/codec-sbc.c, shared/bluetooth-a2dp.h).
+    alloc_loud = (cfg[1] & 0x03) == 0x01
+    if q in ("xq", "xq+") and fs == 44100 and mode == "dual" and blocks == 16 and sb == 8 and alloc_loud:
+        want = 38 if q == "xq" else 47
+    else:
+        lvl = q if q in ("low", "medium", "high") else "high"
+        mono_t = {44100: {"low": 15, "medium": 19, "high": 31}, 48000: {"low": 15, "medium": 18, "high": 29}}
+        st_t = {44100: {"low": 29, "medium": 35, "high": 53}, 48000: {"low": 29, "medium": 33, "high": 51}}
+        if fs in (16000, 32000):
+            want = st_t[44100][lvl]
+        elif mode in ("mono", "dual"):
+            want = mono_t[fs][lvl]
+        else:
+            want = st_t[fs][lvl]
+    bp = max(cfg[2], min(want, cfg[3]))
+    ch = 1 if mode == "mono" else 2
+    if mode in ("mono", "dual"):
+        fl = 4 + (4 * sb * ch) // 8 + math.ceil(blocks * ch * bp / 8)
+    elif mode == "stereo":
+        fl = 4 + (4 * sb * ch) // 8 + math.ceil(blocks * bp / 8)
+    else:
+        fl = 4 + (4 * sb * ch) // 8 + math.ceil((sb + blocks * bp) / 8)
+    return round(8 * fl * fs / (sb * blocks) / 1000)
+
+
+def aac_bitrate(cfg, args):
+    # A2DP AAC config: obj(1) freq(12b) ch(4b) vbr(1b) bitrate(23b)
+    if len(cfg) < 6:
+        return None, "cbr"
+    vbr = bool(cfg[3] & 0x80)
+    br = ((cfg[3] & 0x7F) << 16) | (cfg[4] << 8) | cfg[5]
+    cap = int(opt(args, "--aac-bitrate", "220000"))
+    br = min(br, cap) if br else cap
+    return round(br / 1000), ("vbr" if vbr and opt(args, "--aac-vbr") else "cbr")
+
+
+def bitrate(codec, rate, cfg, args):
+    """-> (kbps or None, mode). kbps is the encoder's nominal (maximum, for ABR) bit rate."""
+    c = (codec or "").lower()
+    if c == "ldac":
+        q = str(opt(args, "--ldac-quality", "standard")).lower()
+        base = {"mobile": 330, "standard": 660, "high": 990}.get(q, 660)
+        if rate in (44100, 88200):
+            base = {330: 303, 660: 606, 990: 909}[base]
+        return base, ("abr" if opt(args, "--ldac-abr") else "cbr")
+    if c == "aptx-hd":
+        return round(rate * 24 * 2 / 4 / 1000), "cbr"
+    if c == "aptx":
+        return round(rate * 16 * 2 / 4 / 1000), "cbr"
+    if c == "aac":
+        return aac_bitrate(cfg, args)
+    if c == "sbc":
+        return sbc_bitrate(cfg, args), "cbr"
+    return None, None
+
+
+def fmt_name(q):
+    bits, nbytes, signed = q & 0xFF, (q >> 8) & 0x7F, bool(q & 0x8000)
+    if not signed:
+        return f"U{bits}"
+    if bits == 24 and nbytes == 3:
+        return "S24_3LE"
+    return f"S{bits}_LE"
+
+
+def write_status(st):
+    st["updated"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    os.makedirs(os.path.dirname(STATUS), exist_ok=True)
+    tmp = STATUS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATUS)
+
+
+def empty_status(state):
+    order, _ = load_conf()
+    return {"version": 1, "state": state, "connected": False, "device": None, "name": None,
+            "codec": None, "rate": None, "format": None, "channels": None, "bitrate_kbps": None,
+            "bitrate_mode": None, "running": False, "volume": None, "volume_ui": None, "muted": None,
+            "selected_by": None,
+            "available": [], "policy": order, "output": output_conf(), "devices": []}
+
+
+class Daemon:
+    def __init__(self):
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+        self.Gio, self.GLib = Gio, GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.pcms = {}       # path -> props dict
+        self.reason = {}     # path -> selected_by
+        self.pending = set()
+        self.avail = {}      # path -> codecs both sides support (cached per connection)
+        self.names = {}      # device path -> alias
+        self.vol_due = {}    # MAC -> pending save (GLib source id)
+        self.avrcp = {}      # /dev/input/eventN -> (fd, GLib watch id, name)
+        self.bus.signal_subscribe(BA, "org.freedesktop.DBus.ObjectManager", None, BA_ROOT, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_om, None)
+        self.bus.signal_subscribe(BA, "org.freedesktop.DBus.Properties", "PropertiesChanged", None, None,
+                                  Gio.DBusSignalFlags.NONE, self.on_props, None)
+        Gio.bus_watch_name_on_connection(self.bus, BA, Gio.BusNameWatcherFlags.NONE,
+                                         self.on_appeared, self.on_vanished)
+        GLib.timeout_add_seconds(AVRCP_RESCAN_S, self.avrcp_scan)
+        self.avrcp_scan()
+
+    # --- AVRCP buttons (bluez uinput "<name> (AVRCP)")
+    def avrcp_scan(self):
+        import glob
+        seen = set()
+        for namef in glob.glob("/sys/class/input/event*/device/name"):
+            try:
+                with open(namef) as f:
+                    name = f.read().strip()
+            except OSError:
+                continue
+            if not name.endswith("(AVRCP)"):
+                continue
+            node = "/dev/input/" + namef.split("/")[4]
+            seen.add(node)
+            if node not in self.avrcp:
+                self.avrcp_open(node, name)
+        for node in [n for n in self.avrcp if n not in seen]:
+            self.avrcp_close(node)
+        return True
+
+    def avrcp_open(self, node, name):
+        import fcntl
+        try:
+            fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError as e:
+            log(f"AVRCP {name}: open {node}: {e}")
+            return
+        try:
+            fcntl.ioctl(fd, EVIOCGRAB, 1)
+        except OSError as e:
+            log(f"AVRCP {name}: grab {node}: {e} (sway sees the keys too)")
+        GLib = self.GLib
+        wid = GLib.io_add_watch(fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                                self.avrcp_event, node)
+        self.avrcp[node] = (fd, wid, name)
+        log(f"AVRCP buttons: {name} ({node})")
+
+    def avrcp_close(self, node):
+        fd, wid, name = self.avrcp.pop(node, (None, None, None))
+        if wid:
+            self.GLib.source_remove(wid)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def avrcp_event(self, fd, cond, node):
+        import struct
+        ev = struct.Struct("llHHi")
+        try:
+            data = os.read(fd, ev.size * 64)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            fd_, wid, name = self.avrcp.pop(node, (None, None, None))
+            if fd_ is not None:
+                try:
+                    os.close(fd_)
+                except OSError:
+                    pass
+            return False
+        name = self.avrcp.get(node, (None, None, "?"))[2]
+        for i in range(0, len(data) - ev.size + 1, ev.size):
+            _, _, typ, code, value = ev.unpack_from(data, i)
+            if typ != EV_KEY or value != 1:
+                continue
+            action = AVRCP_KEYS.get(code)
+            if action in ("volup", "voldown"):
+                poke_audio({"cmd": "vol", "op": "up" if action == "volup" else "down", "n": AVRCP_VOL_STEP,
+                            "target": "bluetooth"})
+                log(f"AVRCP {name}: {action}")
+            elif action:
+                log(f"AVRCP {name}: {action} -> {mpd_remote(action)}")
+            else:
+                log(f"AVRCP {name}: key {code} not mapped")
+        return True
+
+    # --- D-Bus helpers
+    def call(self, path, iface, method, args=None, rtype=None, dest=BA):
+        return self.bus.call_sync(dest, path, iface, method, args, rtype,
+                                  self.Gio.DBusCallFlags.NONE, 10000, None)
+
+    def is_a2dp_out(self, props):
+        return str(props.get("Transport", "")).startswith("A2DP-source") and props.get("Mode") == "sink"
+
+    def device_name(self, dev_path):
+        if dev_path in self.names:
+            return self.names[dev_path]
+        try:
+            v = self.call(dev_path, "org.freedesktop.DBus.Properties", "Get",
+                          self.GLib.Variant("(ss)", ("org.bluez.Device1", "Alias")), None, "org.bluez")
+            self.names[dev_path] = v.unpack()[0]
+            return self.names[dev_path]
+        except Exception:
+            return None
+
+    def codecs(self, path, fresh=False):
+        if not fresh and path in self.avail:
+            return self.avail[path]
+        try:
+            self.avail[path] = list(self.call(path, PCM_IF, "GetCodecs").unpack()[0].keys())
+            return self.avail[path]
+        except Exception as e:
+            print(f"capstan-bt-codec: GetCodecs {path}: {e}", file=sys.stderr)
+            return []
+
+    # --- events
+    def on_appeared(self, conn, name, owner):
+        self.pcms.clear()
+        self.avail.clear()
+        try:
+            objs = self.call(BA_ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects").unpack()[0]
+        except Exception as e:
+            print(f"capstan-bt-codec: GetManagedObjects: {e}", file=sys.stderr)
+            objs = {}
+        for path, ifaces in objs.items():
+            if PCM_IF in ifaces and self.is_a2dp_out(ifaces[PCM_IF]):
+                self.pcms[path] = dict(ifaces[PCM_IF])
+                # Already connected when we start: apply the policy only if nothing is streaming.
+                if not self.pcms[path].get("Running"):
+                    self.schedule(path, startup=True)
+                else:
+                    self.reason.setdefault(path, "existing")
+                    log(f"startup, {mac_of(self.pcms[path].get('Device'))} streaming: "
+                        f"{mpd_to_bluetooth('already connected', only_if_idle=True)}")
+        self.publish()
+
+    def on_vanished(self, conn, name):
+        had = bool(self.pcms)
+        self.pcms.clear()
+        self.avail.clear()
+        if had:
+            log(f"bluealsa went away: {mpd_to_wired('bluealsa gone')}")
+        self.publish("bluealsa-down")
+        poke_audio()
+
+    def on_om(self, conn, sender, path, iface, signal, params, data):
+        if signal == "InterfacesAdded":
+            obj, ifaces = params.unpack()
+            if PCM_IF in ifaces and self.is_a2dp_out(ifaces[PCM_IF]):
+                self.pcms[obj] = dict(ifaces[PCM_IF])
+                self.schedule(obj)
+        elif signal == "InterfacesRemoved":
+            obj, ifaces = params.unpack()
+            if PCM_IF in ifaces and obj in self.pcms:
+                mac = mac_of(self.pcms[obj].get("Device"))
+                del self.pcms[obj]
+                self.reason.pop(obj, None)
+                self.avail.pop(obj, None)
+                if not self.pcms:
+                    log(f"{mac} disconnected: {mpd_to_wired(f'{mac} disconnected')}")
+                self.publish()
+                poke_audio()
+                return
+        self.publish()
+
+    def on_props(self, conn, sender, path, iface, signal, params, data):
+        i, changed, _ = params.unpack()
+        if i == PCM_IF and path in self.pcms:
+            self.pcms[path].update(changed)
+            if set(changed) <= {"Delay", "ClientDelay"}:
+                return
+            if ("Codec" in changed and path not in self.pending
+                    and self.reason.get(path) not in ("override", "config", "auto")):
+                self.reason[path] = "remote"
+            self.publish()
+            if "Volume" in changed:
+                self.volume_changed(path)
+
+    def volume_changed(self, path):
+        """Remote (headphone buttons) or local (capstan-audio-route) change: audio.json follows now, the per-device
+        level is saved once it settles. Not saved while a connect is pending (that is the headphone's start level)."""
+        poke_audio()
+        p = self.pcms.get(path) or {}
+        mac = mac_of(p.get("Device"))
+        vol, _ = vol_split(p.get("Volume"))
+        if not mac or vol is None or path in self.pending:
+            return
+        old = self.vol_due.pop(mac, None)
+        if old:
+            self.GLib.source_remove(old)
+        self.vol_due[mac] = self.GLib.timeout_add(VOL_SAVE_MS, self.save_volume, mac, ui_of(vol))
+
+    def save_volume(self, mac, ui):
+        self.vol_due.pop(mac, None)
+        try:
+            if load_bt_volume(mac) != ui:
+                save_bt_volume(mac, ui)
+                log(f"{mac}: volume {ui}/120 saved")
+        except OSError as e:
+            log(f"{mac}: volume save: {e}")
+        return False
+
+    def restore_volume(self, path, mac):
+        ui = load_bt_volume(mac)
+        if ui is None:
+            return
+        p = self.pcms.get(path) or {}
+        cur = list(bytes(p.get("Volume") or b"")) or [0, 0]
+        want = bytes([raw_of(ui) | (b & 0x80) for b in cur])   # keep each channel's mute bit
+        if bytes(cur) == want:
+            return
+        try:
+            self.call(path, "org.freedesktop.DBus.Properties", "Set",
+                      self.GLib.Variant("(ssv)", (PCM_IF, "Volume", self.GLib.Variant("ay", want))))
+            log(f"{mac}: volume restored to {ui}/120 (raw {raw_of(ui)})")
+        except Exception as e:
+            log(f"{mac}: volume restore failed: {e}")
+
+    def schedule(self, path, startup=False):
+        self.pending.add(path)
+        self.GLib.timeout_add(CONNECT_SETTLE_MS, self.apply, path, startup)
+
+    def apply(self, path, startup=False):
+        self.pending.discard(path)
+        p = self.pcms.get(path)
+        if p is None:
+            return False
+        mac = mac_of(p.get("Device"))
+        want, reason = choose(mac, self.codecs(path, fresh=True))
+        cur = p.get("Codec")
+        if want and want != cur:
+            try:
+                self.call(path, PCM_IF, "SelectCodec", self.GLib.Variant("(sa{sv})", (want, {})))
+                log(f"{mac}: {cur} -> {want} ({reason})")
+                p["Codec"] = want
+            except Exception as e:
+                print(f"capstan-bt-codec: {mac}: SelectCodec {want} failed: {e}; keeping {cur}", file=sys.stderr)
+                reason = "fallback"
+        else:
+            log(f"{mac}: keeping {cur} ({reason})")
+        self.reason[path] = reason
+        self.refresh(path)
+        if not startup:
+            self.restore_volume(path, mac)
+            self.refresh(path)
+        # Codec set: move MPD onto Bluetooth (never plays; at daemon start only if MPD isn't playing elsewhere).
+        log(f"{mac}: {mpd_to_bluetooth('connected' if not startup else 'startup', only_if_idle=startup)}")
+        self.publish()
+        poke_audio()
+        return False
+
+    def refresh(self, path):
+        try:
+            v = self.call(path, "org.freedesktop.DBus.Properties", "GetAll", self.GLib.Variant("(s)", (PCM_IF,)))
+            self.pcms[path].update(v.unpack()[0])
+        except Exception:
+            pass
+
+    def publish(self, state=None):
+        st = empty_status(state or "on")
+        args = daemon_args()
+        devs = []
+        for path, p in sorted(self.pcms.items()):
+            mac = mac_of(p.get("Device"))
+            rate = int(p.get("Rate") or 0)
+            kbps, mode = bitrate(p.get("Codec"), rate, bytes(p.get("CodecConfiguration") or b""), args)
+            vol, muted = vol_split(p.get("Volume"))
+            devs.append({"device": mac, "name": self.device_name(p.get("Device")), "pcm": path,
+                         "codec": p.get("Codec"), "rate": rate or None,
+                         "format": fmt_name(int(p["Format"])) if p.get("Format") else None,
+                         "channels": p.get("Channels"), "bitrate_kbps": kbps, "bitrate_mode": mode,
+                         "running": bool(p.get("Running")), "volume": vol,
+                         "volume_ui": ui_of(vol) if vol is not None else None, "muted": muted,
+                         "selected_by": self.reason.get(path, "pending" if path in self.pending else None),
+                         "available": self.codecs(path), "override": override_for(mac) if mac else None})
+        if devs:
+            # Top level mirrors the device that is streaming, else the most recent one.
+            top = next((d for d in devs if d["running"]), devs[-1])
+            st.update({k: top[k] for k in ("device", "name", "codec", "rate", "format", "channels",
+                                           "bitrate_kbps", "bitrate_mode", "running", "volume",
+                                           "volume_ui", "muted", "selected_by", "available")})
+            st["connected"] = True
+        st["devices"] = devs
+        write_status(st)
+
+    def run(self):
+        self.publish("starting")
+        self.GLib.MainLoop().run()
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd == "daemon":
+        Daemon().run()
+    elif cmd == "status":
+        try:
+            print(open(STATUS).read(), end="")
+        except OSError:
+            print(json.dumps(empty_status("off"), indent=1))
+    elif cmd == "clear":
+        # ExecStopPost. Only a Bluetooth shutdown moves MPD back (a restart of this daemon alone changes nothing).
+        if bluetooth_stopping():
+            log(f"bluetooth stopping: {mpd_to_wired('bluetooth off')}")
+        write_status(empty_status("off"))
+        poke_audio()
+    elif cmd == "set" and len(argv) == 4:
+        mac = argv[2].upper().replace("_", ":").replace("-", ":")
+        if not re.fullmatch(r"([0-9A-F]{2}:){5}[0-9A-F]{2}", mac):
+            sys.exit("capstan-bt-codec: bad MAC")
+        val = argv[3]
+        os.makedirs(OVR_DIR, exist_ok=True)
+        path = os.path.join(OVR_DIR, mac)
+        if val.lower() == "auto":
+            if os.path.exists(path):
+                os.replace(path, path + ".off")   # keep the old choice, never delete
+            choice = "auto"
+        else:
+            choice = norm_codec(val)
+            with open(path + ".tmp", "w") as f:
+                f.write(choice + "\n")
+            os.replace(path + ".tmp", path)
+        print(f"{mac}: {choice} (applies on the next connect; reconnect or `bluealsactl codec` to apply now)")
+    else:
+        print(__doc__.strip().splitlines()[-1], file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

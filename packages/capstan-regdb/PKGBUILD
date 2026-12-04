@@ -1,0 +1,34 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT (this PKGBUILD); the database itself is ISC (upstream LICENSE, installed below)
+# Wireless regulatory database that Sony's Linux 5.4 can verify. cfg80211 here only trusts the regdb key compiled
+# into the kernel (CN=sforshee, serial 00b28ddf47aef9cea7); upstream signs with a new key (CN=wens) since
+# 2024.01.23, which 5.4 doesn't have, so Arch's current wireless-regdb is rejected and every Wi-Fi country falls
+# back to world rules. 2023.09.01 is the last upstream release signed with the old key. Only the signed
+# regulatory.db and its .p7s are shipped: no CRDA regulatory.bin, no udev rule or set-wireless-regdom
+# (the country is capstan-sys's job: `capstan-sys wifi country`).
+pkgname=capstan-regdb
+pkgver=2023.09.01
+pkgrel=1
+pkgdesc="Wireless regulatory database signed with the key Linux 5.4 trusts (wireless-regdb $pkgver) for Capstan"
+arch=('any')
+url="https://wireless.wiki.kernel.org/en/developers/regulatory/wireless-regdb"
+license=('ISC')
+provides=("wireless-regdb=$pkgver")
+conflicts=('wireless-regdb')
+source=("https://mirrors.edge.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-$pkgver.tar.xz")
+sha256sums=('26d4c2a727cc59239b84735aad856b7c7d0b04e30aa5c235c4f7f47f5f053491')
+
+check() {
+  cd "wireless-regdb-$pkgver"
+  # the signature must be the old upstream key's (issuer CN=sforshee), not CN=wens
+  if command -v openssl >/dev/null; then
+    openssl pkcs7 -inform DER -in regulatory.db.p7s -print | grep -q 'issuer: CN=sforshee$'
+  fi
+}
+
+package() {
+  cd "wireless-regdb-$pkgver"
+  install -Dm644 regulatory.db "$pkgdir/usr/lib/firmware/regulatory.db"
+  install -Dm644 regulatory.db.p7s "$pkgdir/usr/lib/firmware/regulatory.db.p7s"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

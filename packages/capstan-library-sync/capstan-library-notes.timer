@@ -1,0 +1,12 @@
+[Unit]
+Description=Capstan library notes: look again now and then (a pass runs only while charging on Wi-Fi)
+
+[Timer]
+# Awake time only (monotonic): the timer never wakes a suspended player. On battery the pass exits at once.
+OnBootSec=15min
+OnUnitInactiveSec=60min
+RandomizedDelaySec=5min
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

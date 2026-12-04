@@ -1,0 +1,2 @@
+# capstan-radio-autooff: the session user (group "capstan") may flip the auto turn-off switches from Settings.
+%capstan ALL=(root) NOPASSWD: /usr/bin/capstan-radio-autooff set wifi on, /usr/bin/capstan-radio-autooff set wifi off, /usr/bin/capstan-radio-autooff set bluetooth on, /usr/bin/capstan-radio-autooff set bluetooth off

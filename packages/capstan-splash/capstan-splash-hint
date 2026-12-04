@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# capstan-splash-hint: copy the UI's splash hint to AM2FAT, and prepare the theme's splash pack there, so the boot
+# side (initramfs /init step 3b, or capstan-splash-late2 on the root fs) can show the active theme's splash.
+#   source: ${XDG_CONFIG_HOME:-$HOME/.config}/capstan/splash  (written by capstan-ui; line 1 = splash id)
+#   target: /mnt/am2fat/capstan/splash        one word + LF (the splash id, or "default")
+#           /mnt/am2fat/capstan/splash.pack   the theme's frame + progress line (capstan-splash-pack; SH-61)
+#           /mnt/am2fat/capstan/splash.stamp  which art the pack was made from (skip the rebuild when unchanged)
+# Any valid theme id matching capstan-splash.c's valid_id (1..31 chars of [a-z0-9-], not starting with '-') is
+# accepted when its theme directory ships splash/splash-<id>.png (or splash/splash.png); anything else (missing,
+# symlink, garbage, no splash art) becomes "default". If the pack cannot be made or checked, the hint becomes
+# "default" too (the built-in frame). The pack is written before the hint, both atomically (temp + rename + sync);
+# nothing is rewritten when unchanged. Never fails (exit 0).
+SRC=${1:-${XDG_CONFIG_HOME:-$HOME/.config}/capstan/splash}
+FAT=${CAPSTAN_AM2FAT:-/mnt/am2fat}
+THEMES=${CAPSTAN_THEMES_ROOT:-/usr/share/capstan/themes}
+USER_THEMES=${CAPSTAN_USER_THEMES_ROOT:-${XDG_CONFIG_HOME:-$HOME/.config}/capstan/themes}
+PACKER=${CAPSTAN_SPLASH_PACK:-/usr/lib/capstan/capstan-splash-pack}
+SPLASH=${CAPSTAN_SPLASH_BIN:-/usr/bin/capstan-splash}
+V=default
+if [ -f "$SRC" ] && [ ! -L "$SRC" ]; then
+  L=$(head -c 64 "$SRC" 2>/dev/null | head -n 1 | tr -d '\r')
+  case "$L" in
+    default) V=default;;
+    ""|-*|*[!a-z0-9-]*) ;;
+    *) [ "${#L}" -le 31 ] && V=$L;;
+  esac
+fi
+mountpoint -q "$FAT" 2>/dev/null || [ -n "${CAPSTAN_AM2FAT_NOCHECK:-}" ] || exit 0
+D=$FAT/capstan; F=$D/splash
+mkdir -p "$D" 2>/dev/null || exit 0
+
+# Resolve splash art from user themes first, then system themes (no symlinks).
+ART=
+if [ "$V" != default ]; then
+  for root in "$USER_THEMES/$V" "$THEMES/$V"; do
+    for rel in "splash/splash-$V.png" "splash/splash.png"; do
+      cand="$root/$rel"
+      if [ -f "$cand" ] && [ ! -L "$cand" ]; then
+        ART=$cand
+        break 2
+      fi
+    done
+  done
+fi
+if [ "$V" != default ] && [ -z "$ART" ]; then
+  V=default
+fi
+if [ -n "$ART" ]; then
+  P=$D/splash.pack
+  STAMP="1 $V $(stat -L -c '%s %Y' "$ART" 2>/dev/null || echo missing)"
+  if [ ! -f "$ART" ]; then
+    V=default
+  elif [ "$(head -c 200 "$D/splash.stamp" 2>/dev/null)" = "$STAMP" ] && "$SPLASH" pack-check "$P" --theme "$V" --quick >/dev/null 2>&1; then
+    :   # pack up to date
+  elif nice -n 10 "$PACKER" "$V" "$P" --png "$ART" >/dev/null 2>&1 && "$SPLASH" pack-check "$P" --theme "$V" >/dev/null 2>&1; then
+    T=$D/.splash.stamp.tmp.$$
+    if printf '%s\n' "$STAMP" > "$T" 2>/dev/null && mv -f "$T" "$D/splash.stamp" 2>/dev/null; then :; else rm -f "$T" 2>/dev/null; fi
+    echo "capstan-splash-hint: splash pack for $V prepared"
+  else
+    echo "capstan-splash-hint: no usable splash pack for $V; next boot uses the default splash"
+    V=default
+  fi
+fi
+
+[ "$(head -c 64 "$F" 2>/dev/null)" = "$V" ] && exit 0
+T=$D/.splash.tmp.$$
+if printf '%s\n' "$V" > "$T" 2>/dev/null && mv -f "$T" "$F" 2>/dev/null; then
+  sync -f "$F" 2>/dev/null || sync
+  echo "capstan-splash-hint: next boot splash = $V"
+else
+  rm -f "$T" 2>/dev/null
+fi
+exit 0

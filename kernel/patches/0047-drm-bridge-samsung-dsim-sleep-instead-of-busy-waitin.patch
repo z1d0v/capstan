@@ -1,0 +1,46 @@
+From a9384abe681e369338adec468bd9508b0f286d42 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 20:43:09 +0000
+Subject: [PATCH 47/60] drm/bridge: samsung-dsim: sleep instead of busy-waiting
+ in video check
+
+samsung_dsim_hs_percent() is only called from samsung_dsim_video_check_work(),
+which runs from system_wq in process context with no locks held (and already
+calls msleep(20)). Replace udelay(80) with usleep_range(70, 100).
+
+The sampling window gets somewhat longer (about 40-60 ms for the 400-sample
+check instead of 32 ms; timer slack and idle exit add to each step). Work on
+the same CPU's workqueue is no longer held up while the check runs, and
+atomic_disable's cancel_delayed_work_sync waits a little longer at most.
+
+No battery gain is claimed: the periodic 64-sample check is about 5 ms per
+second, and 64 timer wakeups can cost as much as the spin saves. Measure with
+the display on (video_check_period_ms=1000 against 0) before saying anything
+about power. Check video_stalls, video_stalls_late and dmesg
+"video stopped while on" on the first 6.18 boot with this commit.
+---
+ drivers/gpu/drm/bridge/samsung-dsim.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/bridge/samsung-dsim.c b/drivers/gpu/drm/bridge/samsung-dsim.c
+index 8e9a3db05..ed0add726 100644
+--- a/drivers/gpu/drm/bridge/samsung-dsim.c
++++ b/drivers/gpu/drm/bridge/samsung-dsim.c
+@@ -1673,7 +1673,7 @@ MODULE_PARM_DESC(video_stalls_late, "Stalls found after the stream had run (by t
+ 
+ #define SAMSUNG_DSIM_VCHECK_TRIES	5
+ 
+-/* percentage of status samples with the HS clock lane ready, n samples 80 us apart (400: ~2 frames) */
++/* percentage of status samples with the HS clock lane ready, n samples ~80 us apart (400: ~2 frames) */
+ static unsigned int samsung_dsim_hs_percent(struct samsung_dsim *dsi, unsigned int n)
+ {
+ 	unsigned int i, hs = 0;
+@@ -1681,7 +1681,7 @@ static unsigned int samsung_dsim_hs_percent(struct samsung_dsim *dsi, unsigned i
+ 	for (i = 0; i < n; i++) {
+ 		if (samsung_dsim_read(dsi, DSIM_STATUS_REG) & DSIM_TX_READY_HS_CLK)
+ 			hs++;
+-		udelay(80);
++		usleep_range(70, 100);
+ 	}
+ 	return hs * 100 / n;
+ }

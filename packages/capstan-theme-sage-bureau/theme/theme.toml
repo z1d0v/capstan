@@ -1,0 +1,39 @@
+# Capstan theme manifest for Sage bureau.
+# Icons in icons/ are auto-discovered; layout defaults come from Modern / capstan_ui.template.
+[theme]
+id = "sage-bureau"
+name = "Sage bureau"
+description = "Art deco homage: warm khaki paper, olive-brown ink, one sage-green accent, a broadcast-mast badge and painted deco street scenes rising from the bottom; full width like Modern."
+author = "Capstan"
+version = "2"
+license = "CC0 (Capstan wallpapers, badge and splash art; Modern icons) + SIL OFL 1.1 (IBM Plex Sans)"
+
+[fonts]
+family = "IBM Plex Sans"
+body_weight = 400
+title_weight = 500
+content_weight = 300
+ui = "IBM Plex Sans"
+ui_weight = 400
+mono = "DejaVu Sans Mono"
+mono_weight = 400
+display = "IBM Plex Sans"
+display_weight = 300
+
+[layout]
+control_style = "pads"
+
+[look]
+seal = "seal/seal.png"
+
+[wallpaper]
+default = "record-shop"
+file = "backgrounds/record-shop"
+mode = "fill"
+options = [
+  { id = "record-shop",     name = "Record shop",     file = "backgrounds/record-shop" },
+  { id = "music-hall",      name = "Music hall",      file = "backgrounds/music-hall" },
+  { id = "broadcast-tower", name = "Broadcast tower", file = "backgrounds/broadcast-tower" },
+  { id = "avenue-at-dusk",  name = "Avenue at dusk",  file = "backgrounds/avenue-at-dusk" },
+  { id = "river-skyline",   name = "River skyline",   file = "backgrounds/river-skyline" },
+]

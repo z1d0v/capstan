@@ -1,0 +1,54 @@
+#!/bin/sh
+# capstan-display v3 (capstan-platform): make sure the ST7703 panel + LCDIFv3 CRTC are bound to imx-drm, then publish
+# the panel's DRM node as /run/capstan/panel-card for Hyprland (aquamarine AQ_DRM_DEVICES).
+# The DRM minor (card0/card1) is NOT stable, so the card is found in sysfs (the one with a DSI connector).
+# v1/v2 waited for udev (global settle, then the /dev/dri/by-path link), which cost 1-1.6 s on the fast boot because
+# udev is still busy with coldplug. v3 does not wait for udev: the devtmpfs node exists as soon as the card is
+# registered, and it gets the same owner/mode udev's rules give it (root:video 0660); udev re-applies them later.
+# Never rebind if imx-drm is already bound: rebinding a probed st7703 fails ("failed to request irq") and leaves the
+# panel dead until reboot.
+# v4 (0.5.0-8, perf/boot-tier1): on Linux 6.18 switch DRM fbdev emulation off before the display chain loads. Splash
+# and sway use KMS (/dev/dri/card*) and nothing reads /dev/fb0; without it there is no fbcon takeover, which held
+# console_lock ~0.7 s and pushed sysinit back ~1.1 s when the chain was loaded this early (0.5.0-6). The parameter is
+# read when imx-drm binds, so it must be written first. 5.4 has no such parameter (the write is skipped).
+# CAPSTAN_KEEP_FBDEV=1 (e.g. a systemd drop-in) keeps the 0.5.0-7 behaviour (fbdev on, chain loaded by udev).
+# etnaviv loads in parallel and is waited for at the end, so sway (After=capstan-display) always has its GPU.
+set -e
+FB=/sys/module/drm_kms_helper/parameters/fbdev_emulation
+if [ "${CAPSTAN_KEEP_FBDEV:-0}" != 1 ] && [ -w "$FB" ]; then
+  echo N > "$FB" 2>/dev/null || echo "capstan-display: could not switch fbdev emulation off"
+fi
+modprobe -q panel-sitronix-st7703 2>/dev/null || true
+modprobe -q imx-lcdifv3-crtc 2>/dev/null || true
+# Load the 6.18 chain here only with fbdev off; otherwise udev coldplug loads it later, as before (0.5.0-7).
+if [ "$(cat "$FB" 2>/dev/null)" = N ]; then
+  modprobe -q etnaviv 2>/dev/null &
+  modprobe -q pwm-bl 2>/dev/null || true
+  modprobe -q samsung-dsim 2>/dev/null || true
+  modprobe -q imx-lcdif 2>/dev/null || true
+fi
+card() {
+  for c in /sys/class/drm/card*-DSI-*; do
+    [ -e "$c" ] || continue
+    c=${c##*/}; echo "${c%%-*}"; return 0
+  done
+  return 1
+}
+i=0
+while [ "$i" -lt 200 ] && ! card >/dev/null; do sleep 0.05; i=$((i + 1)); done
+if ! card >/dev/null && [ ! -e /sys/bus/platform/drivers/imx-drm/display-subsystem ]; then
+  echo display-subsystem > /sys/bus/platform/drivers/imx-drm/bind 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 20 ] && ! card >/dev/null; do sleep 0.25; i=$((i + 1)); done
+fi
+C=$(card) || { echo "capstan-display: no DSI connector on imx-drm"; exit 1; }
+N=/dev/dri/$C
+i=0
+while [ "$i" -lt 40 ] && [ ! -c "$N" ]; do sleep 0.05; i=$((i + 1)); done
+[ -c "$N" ] || { echo "capstan-display: $N missing"; exit 1; }
+chgrp video "$N"
+chmod 0660 "$N"
+mkdir -p /run/capstan
+ln -sfn "$N" /run/capstan/panel-card
+wait || true
+echo "capstan-display: panel on $N, linked as /run/capstan/panel-card (fbdev_emulation=$(cat "$FB" 2>/dev/null || echo n/a))"

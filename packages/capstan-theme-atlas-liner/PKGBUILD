@@ -1,0 +1,33 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Capstan Atlas liner: 70s/80s retro analog, petrol and copper, Josefin Sans, full width.
+# The theme tree in theme/ is the source (player dev's round-2 package, not generated). Artwork, icons, palette and
+# manifest CC0-1.0; Josefin Sans (unmodified upstream static TTFs) OFL-1.1 (theme/LICENSE, theme/fonts/OFL.txt).
+# 0.8.0-1 (Capstan 0.8.0): first release, replaces Retro 82. Standalone: no inherits and no dependency on any other
+#   theme package. Same files as player dev's 20261130-1 build.
+# 0.8.0-1 (r6 update, player dev's 0.8.0-2 tree; pkgrel stays 1 because 0.8.0 is unreleased): Modern template (full-width home, [look] frames = false, pads, square corners). Five painted wallpapers
+#   (Skyline default, Jazz club, Receiver, Reel-to-reel, Cassette deck) with a [wallpaper] options list for the
+#   wallpaper picker; the procedural skyline (backgrounds/01-atlas-liner*) is removed. splash/splash-atlas-liner.png is
+#   data only (capstan-splash does not use it). preview.png re-rendered over Skyline. The keys the r6 UI ignores
+#   (capstan_ui.template.DEAD_KEYS) are removed from theme.toml, as for Sage bureau and Washi; Atlas has no seal.
+# 0.8.0-3 (player dev's 0.8.0-3, on top of the r6 tree above): new Cassette deck painting in the same slot
+#   (backgrounds/cassette-deck-portrait-720x1280.png: the player and headphones on a wood table, light matched to the
+#   -2 painting, 80 % framing). LICENSE gains its provenance lines. Nothing else changes. (pkgrel 2 was player dev's
+#   pre-r6 build, never in this repo.)
+pkgname=capstan-theme-atlas-liner
+pkgver=0.8.0
+pkgrel=5
+pkgdesc="Capstan Atlas liner theme (70s/80s retro analog, petrol and copper, Josefin Sans, painted wallpapers)"
+arch=('any')
+license=('CC0-1.0' 'OFL-1.1')
+optdepends=('capstan-theme: theme engine used to apply this palette'
+            'capstan-levels: live spectrum feed for the spectrum page')
+source=('LICENSE')
+sha256sums=('956f2ea283bab0820efb665f5ad7a27c052489f996c4766b27e7c3fd3a9beb54')
+
+package() {
+  install -d "$pkgdir/usr/share/capstan/themes"
+  cp -r --no-preserve=ownership "$startdir/theme" "$pkgdir/usr/share/capstan/themes/atlas-liner"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$startdir/theme/fonts/OFL.txt" "$pkgdir/usr/share/licenses/$pkgname/OFL.txt"
+}

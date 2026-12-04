@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * NW-WM1AM2 (ICX1298) 6.18 test variant: imx8mp-icx1298.dts with the
+ * BQ25898 charger enabled (bq25898_icx_charger, limit_54=1 by default).
+ * Since bundle-618-14 the base DTB has the charger on too, so this is the
+ * same tree (kept for the cold-boot variant that includes it).
+ */
+
+#include "imx8mp-icx1298.dts"
+
+&charger1 {
+	status = "okay";
+};

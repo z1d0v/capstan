@@ -1,0 +1,4 @@
+# capstan-audio: members of the "capstan" group (the session user) may run the
+# audio helper without a password when its daemon socket is down.
+# The helper only does mixer routing and volume.
+%capstan ALL=(root) NOPASSWD: /usr/bin/capstan-audio-route

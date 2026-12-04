@@ -1,0 +1,15 @@
+capstan-firmware-qca9377
+========================
+Firmware for the QCA9377 Wi-Fi chip on the mainline ath10k_sdio driver (Capstan's Linux 6.x kernels).
+Source: linux-firmware (kernel.org), commit a1ebb5ad7eae3caca60b8b3db5792cf43339ba58:
+  ath10k/QCA9377/hw1.0/firmware-sdio-5.bin   WLAN.TF.1.1.1-00061-QCATFSWPZ-1 (api 5)
+  ath10k/QCA9377/hw1.0/board.bin             generic QCA9377 board data (fallback)
+  ath10k/QCA9377/hw1.0/board-2.bin           board data bundle (no SDIO entry for this module)
+Licence: LICENSE.QualcommAtheros_ath10k (binary redistribution, unmodified, with a Qualcomm Atheros chipset).
+
+The player's own calibrated board file (Sony bdwlan30_0100.bin, from the user's firmware) gives the best RF
+results and is never shipped in Capstan. To use it on your device:
+  sudo install -Dm644 /usr/lib/firmware/bdwlan30_0100.bin /usr/lib/firmware/updates/ath10k/QCA9377/hw1.0/board.bin
+The kernel searches /usr/lib/firmware/updates first; ath10k logs the board file's crc32 at probe
+(bdwlan30_0100.bin: e8757ca2; the generic board.bin: 544289f7).
+Linux 5.4 (Sony's qcacld wlan.ko) doesn't use these files.

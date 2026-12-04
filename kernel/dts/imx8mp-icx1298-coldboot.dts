@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * NW-WM1AM2 (ICX1298) 6.18 COLD-BOOT variant (U-Boot -> 6.18, no kexec).
+ *
+ * imx8mp-icx1298-charger.dts plus the pieces that need an M7 that was
+ * started fresh by U-Boot (as on 5.4) and an untouched DDR controller:
+ *  - legacy NXP imx_rpmsg vdev on MU1 (5.4 &rpmsg: one 64 KiB vring pair
+ *    at 0x55000000, buffers from vdevbuffer)
+ *  - rpmsg_i2s: Sony low-power playback (LPA) DAI, hw:N,2
+ *  - audio_reserved as a DMA pool (5.4: LPA/SAI buffers come from it)
+ *  - busfreq (DDR DVFS through ATF; lcdif/dsim/esdhc/dwc3/SAI vote)
+ *
+ * Never use this DTB with kexec from Android: the M7 vrings would be
+ * re-initialised under a running remote and DDR DVFS state is unknown.
+ */
+
+#include "imx8mp-icx1298-charger.dts"
+
+/ {
+	rpmsg: rpmsg {
+		compatible = "fsl,imx8mq-rpmsg";
+		/*
+		 * tx1/rx1: messages; general interrupt 1 (rxdb): remote
+		 * finished re-initialising its rpmsg stack.
+		 * 64K for one rpmsg instance: 0x55000000~0x5500ffff pingpong.
+		 */
+		mbox-names = "tx", "rx", "rxdb";
+		mboxes = <&mu 0 1
+			  &mu 1 1
+			  &mu 3 1>;
+		vdev-nums = <1>;
+		reg = <0x0 0x55000000 0x0 0x10000>;
+		memory-region = <&vdevbuffer>;
+		status = "okay";
+	};
+};
+
+&mu {
+	status = "okay";
+};
+
+&audio_reserved {
+	compatible = "shared-dma-pool";
+};
+
+&rpmsg_i2s {
+	clocks = <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_SAI3_IPG>,
+		 <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_SDMA3_ROOT>,
+		 <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_OCRAMA_IPG>,
+		 <&clk IMX8MP_AUDIO_PLL1_OUT>,
+		 <&clk IMX8MP_AUDIO_PLL2_OUT>;
+	clock-names = "ipg", "dma", "ocrama", "pll8k", "pll11k";
+	status = "okay";
+};
+
+&{/busfreq} {
+	status = "okay";
+};

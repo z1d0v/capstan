@@ -1,0 +1,20 @@
+{
+  "name": "Fixture Trio",
+  "aliases": [
+    "Fixture Trio",
+    "The Fixture Trio"
+  ],
+  "bio": "Fixture Trio is a made-up ensemble used in Capstan tests and documentation. The group is listed as being from Vienna and plays a quiet chamber-jazz style.\n\nThe name is not a real act.",
+  "origin": "Vienna",
+  "years": "2019–",
+  "genres": [
+    "chamber jazz"
+  ],
+  "library": [
+    "First Session"
+  ],
+  "paragraphs": [
+    "Fixture Trio is a made-up ensemble used in Capstan tests and documentation. The group is listed as being from Vienna and plays a quiet chamber-jazz style.",
+    "The name is not a real act."
+  ]
+}

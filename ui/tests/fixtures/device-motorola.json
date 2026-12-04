@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "id": "motorola-demo",
+  "model": "Demo Phone",
+  "vendor": "Motorola",
+  "display": {
+    "width": 480,
+    "height": 960,
+    "scale": 2,
+    "rotation": 0,
+    "connector": "DSI-1"
+  },
+  "outputs": [
+    {"id": "se", "label": "3.5 mm", "kind": "analog"}
+  ],
+  "radios": {
+    "wifi": {"chip": "fake", "iface": "wlan0"}
+  },
+  "keys": [
+    {"id": "power", "code": 116, "name": "KEY_POWER", "input": "gpio-keys"},
+    {"id": "volume_up", "code": 115, "name": "KEY_VOLUMEUP", "input": "gpio-keys"},
+    {"id": "volume_down", "code": 114, "name": "KEY_VOLUMEDOWN", "input": "gpio-keys"}
+  ],
+  "switches": [],
+  "battery": {"supply": "battery"}
+}

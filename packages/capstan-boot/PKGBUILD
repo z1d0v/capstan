@@ -1,0 +1,56 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Boot bookkeeping: copy boot logs to the AM2FAT partition, mark a boot successful once the session is up (so the
+# initramfs leaves its careful mode and the bootloader keeps this slot), grow the root partition on first boot, and
+# reboot into fastboot on request (capstan-fastboot).
+# 0.1.0-6 (review/emmc-root-readiness): capstan-growroot refuses internal eMMC (type MMC) and GPT tables so the
+#          internal Android/eMMC GPT can never be altered when Capstan boots from eMMC userdata.
+#          capstan-fastboot (and the initramfs wm-fastboot) look up `misc` on the internal eMMC only, never the SD card.
+# 0.1.0-5 (integ/features-20261129): 0.1.0-3 (bootlog timer, on the player) plus hold/music-partition (there
+# 0.1.0-3/-4, notes marked [music-partition] below): opt-in fixed-size AM2ROOT + first-boot AM2MUSIC.
+# 0.1.0-3 (test/sh23-timers, SH-23 item 5): capstan-bootlog.timer runs 90 s and 15 min after boot only (was: every
+# 10 min for the whole uptime, a journal copy to AM2FAT and a wakeup each time).
+# [music-partition] 0.1.0-4: growroot formats an existing p3 only when blkid exits 2 (no filesystem); any other blkid failure aborts
+# without mkfs. Library/ is created only after the music mount succeeds. Waits for the p3 device node before mkfs.
+# [music-partition] 0.1.0-3: capstan-growroot supports fixed-size AM2ROOT + first-boot AM2MUSIC partition (/etc/capstan/storage.conf).
+# 0.1.0-2: comment path only (the initramfs moved to devices/am2/initramfs); LICENSE header. No behaviour change.
+# 0.7.0-3: capstan-ui-ready resolves CAPSTAN_USER from /etc/capstan/user.conf and runtime dir from XDG_RUNTIME_DIR / /run/user/<uid>.
+# 0.7.0-2: ships capstan-ui-ready, capstan-wait-ui and the two capstan-late.target units (player-first deferred
+#          boot). Nothing is enabled here (no preset entry; nothing is wired to capstan-late.target): enabling the
+#          unit and WantedBy=capstan-late.target links stay a per-device choice.
+# 0.7.0-1 (Capstan 0.7.0): release version, was 0.1.0-6; same files as 0.1.0-6.
+pkgname=capstan-boot
+pkgver=0.7.0
+pkgrel=3
+pkgdesc="Capstan boot bookkeeping: boot logs, boot-success marker, first-boot root/music partition setup, reboot to fastboot (NW-WM1AM2 / WM1ZM2)"
+arch=('any')
+license=('MIT')
+depends=('python' 'bash' 'systemd' 'util-linux' 'e2fsprogs' 'capstan-base')
+optdepends=('exfatprogs: exFAT formatting for the optional AM2MUSIC partition')
+source=('capstan-bootlog' 'capstan-bootlog.service' 'capstan-bootlog.timer'
+        'capstan-boot-success' 'capstan-boot-success.service'
+        'capstan-growroot' 'capstan-growroot.service' 'capstan-fastboot' 'LICENSE'
+        'capstan-ui-ready' 'capstan-wait-ui' 'capstan-ui-ready.service' 'capstan-late.target' 'capstan-late-user.target')
+sha256sums=('c07987f1814940ef3f43c952426ff170ed32ef129052cef677956a38a0a545e1'
+            '35a6fbd85d28a458cf4621bcc799539adb7f22fc46e87f961d65452a5ec58852'
+            '097fb034490f87f9465fd700d6441d3441157b7181c817dc02cdb44576890906'
+            '701746c8260884ea003a716ceea9110aa6447e9c5d7247f613e1f72b684f0bb8'
+            'db0d6625c2df9b6a0c9128ae91c1ead5f5cb52fdd124bc8b8193d16f841f2e53'
+            '72833bd4ec0ba00364b74ceccd7130735ce5e4d41bb6ea3554c0fba75d0fe6f9'
+            'c4dbdedb62be643b6f96c44b2346a80eb16a6549a84a0cb5a257e38f5fae9a08'
+            '654b25966ad82ef9afdb6d44e4da35ec62d0388913ce55cbc09a0b0e94e5a219'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968'
+            'f85a0b57f6f8da75da4909ca6f9ace001817ca80a059e7f34a6eca36f869d0f9'
+            'c46a0ae8263497f3ecb0753154bac445bc34f066a279f1f2688a2dae35a346b6'
+            '6fb0e2f3e6a402f09416fa4302818079727bad0afe81cd7d69880d9e69487f29'
+            'dd8a100235f8bb3f0b5c51d7de7839a37b00fbd5308cf9bb22b2f7275e01c82b'
+            '45e8cca850bde2300fc467db56263d8aa4545fcf615cf52d954773d72f6d4f5b')
+
+package() {
+  install -Dm755 capstan-bootlog capstan-boot-success capstan-growroot capstan-fastboot -t "$pkgdir/usr/bin/"
+  install -Dm644 capstan-bootlog.service capstan-bootlog.timer capstan-boot-success.service capstan-growroot.service -t "$pkgdir/usr/lib/systemd/system/"
+  install -Dm755 capstan-ui-ready capstan-wait-ui -t "$pkgdir/usr/bin/"
+  install -Dm644 capstan-ui-ready.service capstan-late.target -t "$pkgdir/usr/lib/systemd/system/"
+  install -Dm644 capstan-late-user.target "$pkgdir/usr/lib/systemd/user/capstan-late.target"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""capstan-growroot: first-boot microSD partitioning for Capstan.
+
+Two modes, controlled by /etc/capstan/storage.conf (default: legacy 2-partition):
+  MUSIC_PARTITION=0 (default):
+    Grow the root partition (p2, AM2ROOT) and its ext4 filesystem to fill the card.
+  MUSIC_PARTITION=1:
+    Grow p2 (AM2ROOT) up to ROOT_MAX_GIB (default 24 GiB) only, and create p3
+    (AM2MUSIC, exfat or ext4) over the remaining space if at least MUSIC_MIN_GIB
+    (default 2 GiB) remains. On cards too small for a separate music partition
+    (e.g. 16 GB), falls back safely to growing p2 to fill the card.
+    If p3 already exists: p2 is never grown past its boundary, an existing
+    filesystem on p3 is never reformatted (user music is preserved; mkfs only
+    when blkid exits 2, meaning no filesystem), and an existing ext4 p3 is
+    grown to fill the card. A blkid failure of any other kind aborts without
+    formatting. Library/ is created only after the music mount succeeds.
+
+First-boot only, guarded by /var/lib/capstan/growroot.done (and music.done for p3).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pwd
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STORAGE_CONF = "/etc/capstan/storage.conf"
+USER_CONF = "/etc/capstan/user.conf"
+STATE_DIR = "/var/lib/capstan"
+ALIGN_BYTES = 1024 * 1024  # 1 MiB partition alignment
+MBR_MAX_SECTORS = 0xFFFFFFFF  # 32-bit LBA ceiling (~2 TiB at 512 B sectors)
+
+
+def log(msg: str) -> None:
+    print(f"growroot: {msg}", flush=True)
+
+
+def load_kv(path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def load_storage_config(conf_path: str = STORAGE_CONF, user_conf: str = USER_CONF) -> dict[str, object]:
+    kv = load_kv(conf_path)
+    music_on = kv.get("MUSIC_PARTITION", "0").lower() in ("1", "true", "yes", "on")
+    root_max_gib = max(4, int(kv.get("ROOT_MAX_GIB", "24") or "24"))
+    music_min_gib = max(1, int(kv.get("MUSIC_MIN_GIB", "2") or "2"))
+    music_fs = kv.get("MUSIC_FS", "exfat").lower()
+    if music_fs not in ("exfat", "ext4"):
+        raise ValueError(f"unsupported MUSIC_FS={music_fs!r} (expected exfat or ext4)")
+    music_label = kv.get("MUSIC_LABEL", "AM2MUSIC") or "AM2MUSIC"
+    music_mount = kv.get("MUSIC_MOUNT", "")
+    user = load_kv(user_conf).get("CAPSTAN_USER", "")
+    if not music_mount and user:
+        try:
+            music_mount = os.path.join(pwd.getpwnam(user).pw_dir, "Music")
+        except KeyError:
+            music_mount = f"/home/{user}/Music"
+    return {
+        "music_partition": music_on,
+        "root_max_gib": root_max_gib,
+        "music_min_gib": music_min_gib,
+        "music_fs": music_fs,
+        "music_label": music_label,
+        "music_mount": music_mount,
+        "user": user,
+    }
+
+
+def part_dev(disk: str, num: int) -> str:
+    return f"{disk}p{num}" if disk and disk[-1].isdigit() else f"{disk}{num}"
+
+
+def is_emmc_disk(disk: str, sys_block: str = "/sys/class/block") -> bool:
+    """Return True when disk is (or may be) an internal eMMC.
+
+    Capstan must never modify the internal eMMC GPT partition table (Android
+    bootloader/vbmeta/mcu_os/nvp live on it). Regular disk image files (used
+    by host tests) return False. For mmcblk* devices, sysfs device/type must
+    explicitly prove it is not 'MMC'; if sysfs cannot be read, fail closed
+    (return True) so growroot refuses to touch the disk.
+    """
+    if not disk:
+        return False
+    real = os.path.realpath(disk)
+    try:
+        if stat.S_ISREG(os.stat(real).st_mode):
+            return False
+    except OSError:
+        pass
+    name = os.path.basename(real)
+    type_path = Path(sys_block) / name / "device" / "type"
+    try:
+        return type_path.read_text(encoding="utf-8").strip().upper() == "MMC"
+    except OSError:
+        return name.startswith("mmcblk")
+
+
+def detect_root_disk_and_part(run=subprocess.run) -> tuple[str, int, str]:
+    src = run(["findmnt", "-no", "SOURCE", "/"], check=True, capture_output=True, text=True).stdout.strip()
+    real = os.path.realpath(src)
+    part_name = os.path.basename(real)
+    pkname = run(["lsblk", "-no", "PKNAME", real], check=True, capture_output=True, text=True).stdout.strip()
+    num = int(Path(f"/sys/class/block/{part_name}/partition").read_text().strip())
+    return f"/dev/{pkname}", num, real
+
+
+def disk_total_sectors(disk: str, sector_size: int, run=subprocess.run) -> int:
+    st = os.stat(disk)
+    if stat.S_ISREG(st.st_mode):
+        total = st.st_size // sector_size
+    else:
+        sys_size = Path(f"/sys/class/block/{os.path.basename(disk)}/size")
+        if sys_size.exists():
+            sectors_512 = int(sys_size.read_text().strip())
+            total = (sectors_512 * 512) // sector_size
+        else:
+            b = int(run(["blockdev", "--getsize64", disk], check=True, capture_output=True, text=True).stdout.strip())
+            total = b // sector_size
+    return min(total, MBR_MAX_SECTORS)
+
+
+def read_sfdisk_table(disk: str, run=subprocess.run) -> dict:
+    r = run(["sfdisk", "--json", disk], check=True, capture_output=True, text=True)
+    return json.loads(r.stdout)["partitiontable"]
+
+
+def align_up(sectors: int, align_sectors: int) -> int:
+    if align_sectors <= 1:
+        return sectors
+    return ((sectors + align_sectors - 1) // align_sectors) * align_sectors
+
+
+def plan_partitions(table: dict, total_sectors: int, root_num: int, cfg: dict[str, object], music_done: bool) -> dict:
+    """Pure partition planner: returns actions and desired partition list without mutating anything."""
+    sector_size = int(table.get("sectorsize") or 512)
+    align_sec = max(1, ALIGN_BYTES // sector_size)
+    parts = [dict(p) for p in table.get("partitions", [])]
+    if root_num < 1 or root_num > len(parts):
+        raise ValueError(f"root partition {root_num} not found in table ({len(parts)} partitions)")
+
+    p_root = parts[root_num - 1]
+    root_start = int(p_root["start"])
+    root_size = int(p_root["size"])
+    has_p3 = len(parts) >= root_num + 1
+
+    music_on = bool(cfg["music_partition"])
+    root_max_sec = (int(cfg["root_max_gib"]) * 1024 * 1024 * 1024) // sector_size
+    music_min_sec = (int(cfg["music_min_gib"]) * 1024 * 1024 * 1024) // sector_size
+    p3_type = "7" if cfg["music_fs"] == "exfat" else "83"
+
+    label = str(table.get("label") or "dos").lower()
+    if label != "dos":
+        return {"mode": "gpt-skip", "table_changed": False, "partitions": parts,
+                "resize_root": False, "create_p3": False, "grow_p3": False}
+
+    # Legacy 2-partition mode (or music partition disabled): grow root to fill disk if it is the last partition.
+    if not music_on:
+        if has_p3:
+            return {"mode": "fixed", "table_changed": False, "partitions": parts,
+                    "resize_root": True, "create_p3": False, "grow_p3": False}
+        new_root_size = max(root_size, total_sectors - root_start)
+        changed = new_root_size > root_size
+        p_root["size"] = new_root_size
+        return {"mode": "legacy", "table_changed": changed, "partitions": parts,
+                "resize_root": True, "create_p3": False, "grow_p3": False}
+
+    # Music-partition mode with p3 already present: keep p2 fixed, allow growing p3 (if last partition).
+    if has_p3:
+        p3 = parts[root_num]
+        p3_start = int(p3["start"])
+        p3_size = int(p3["size"])
+        is_last = len(parts) == root_num + 1
+        new_p3_size = max(p3_size, total_sectors - p3_start) if is_last else p3_size
+        # Only grow p3 table entry when ext4 (exFAT is not safely online-resized by exfatprogs).
+        grow_p3 = is_last and new_p3_size > p3_size
+        return {"mode": "existing-p3", "table_changed": False, "partitions": parts,
+                "resize_root": True, "create_p3": False, "grow_p3": grow_p3,
+                "p3_new_size": new_p3_size}
+
+    # Music-partition mode, no p3 yet: if music.done already exists, don't recreate p3.
+    if music_done:
+        return {"mode": "music-done", "table_changed": False, "partitions": parts,
+                "resize_root": True, "create_p3": False, "grow_p3": False}
+
+    # Compute capped p2 end and aligned p3 start. Never shrink p2.
+    desired_p2_end = max(root_start + root_size, root_start + root_max_sec)
+    p3_start = align_up(desired_p2_end, align_sec)
+    p3_size = total_sectors - p3_start
+
+    if p3_size < music_min_sec:
+        # Card too small for both ROOT_MAX_GIB and MUSIC_MIN_GIB: grow p2 to fill card cleanly.
+        new_root_size = max(root_size, total_sectors - root_start)
+        changed = new_root_size > root_size
+        p_root["size"] = new_root_size
+        return {"mode": "small-card-fallback", "table_changed": changed, "partitions": parts,
+                "resize_root": True, "create_p3": False, "grow_p3": False}
+
+    new_root_size = p3_start - root_start
+    p_root["size"] = new_root_size
+    parts.append({"start": p3_start, "size": p3_size, "type": p3_type})
+    return {"mode": "create-p3", "table_changed": True, "partitions": parts,
+            "resize_root": True, "create_p3": True, "grow_p3": False}
+
+
+def format_sfdisk_script(table: dict, partitions: list[dict]) -> str:
+    lines = [
+        f"label: {table.get('label', 'dos')}",
+    ]
+    if table.get("id"):
+        lines.append(f"label-id: {table['id']}")
+    lines.append("unit: sectors")
+    for p in partitions:
+        entry = f"start={int(p['start'])}, size={int(p['size'])}, type={p['type']}"
+        if p.get("bootable"):
+            entry += ", bootable"
+        lines.append(entry)
+    return "\n".join(lines) + "\n"
+
+
+def apply_sfdisk(disk: str, script: str, run=subprocess.run) -> None:
+    cmd = ["sfdisk", "--no-reread", "--force", "-q", disk]
+    run(cmd, input=script, text=True, check=True)
+
+
+def notify_kernel(disk: str, run=subprocess.run) -> None:
+    if stat.S_ISREG(os.stat(disk).st_mode):
+        return
+    r = run(["partx", "-u", disk], check=False)
+    if r.returncode != 0:
+        run(["partprobe", disk], check=False)
+    run(["udevadm", "settle", "--timeout=10"], check=False)
+
+
+class ProbeError(Exception):
+    """blkid failed in a way that is not 'no filesystem'. The caller must not mkfs."""
+
+
+def probe_fstype(dev: str, run=subprocess.run) -> str | None:
+    """Return the filesystem type, or None if the partition has no filesystem (blkid exit 2).
+
+    blkid exit codes: 0 = a type was found, 2 = no filesystem / no token, anything else is an
+    error (device missing, blkid crashed, usage). Only exit 2 is safe to treat as 'empty, may format'.
+    """
+    r = run(["blkid", "-o", "value", "-s", "TYPE", dev], check=False, capture_output=True, text=True)
+    if r.returncode == 0:
+        fstype = (r.stdout or "").strip().lower()
+        if not fstype:
+            raise ProbeError(f"blkid returned success but no TYPE for {dev}")
+        return fstype
+    if r.returncode == 2:
+        return None
+    err = (r.stderr or "").strip() or f"exit {r.returncode}"
+    raise ProbeError(f"blkid failed on {dev}: {err}")
+
+
+def wait_for_blockdev(dev: str, timeout_s: float = 10.0, step_s: float = 0.1, _sleep=time.sleep, _stat=os.stat) -> None:
+    """Wait until `dev` exists and is a block device, or raise. Bounded, so a missing node cannot hang first boot."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            if stat.S_ISBLK(_stat(dev).st_mode):
+                return
+        except OSError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"device node {dev} did not appear as a block device within {timeout_s:g}s")
+        _sleep(min(step_s, remaining))
+
+
+def mkfs_music(dev: str, fs: str, label: str, run=subprocess.run, wait: bool = True) -> None:
+    if wait:
+        wait_for_blockdev(dev)
+    if fs == "exfat":
+        run(["mkfs.exfat", "-L", label, dev], check=True)
+    elif fs == "ext4":
+        run(["mkfs.ext4", "-q", "-L", label, "-m", "0", "-O", "^orphan_file",
+             "-E", "lazy_itable_init=0,lazy_journal_init=0", dev], check=True)
+    else:
+        raise ValueError(f"unsupported music fs {fs!r}")
+
+
+def ensure_music_mounted_and_library(cfg: dict[str, object], run=subprocess.run) -> None:
+    """Mount the music partition and create Library/ on it. Never create Library on the root filesystem."""
+    mountpoint = str(cfg.get("music_mount") or "")
+    if not mountpoint:
+        return
+    os.makedirs(mountpoint, exist_ok=True)
+    r = run(["mountpoint", "-q", mountpoint], check=False)
+    if r.returncode != 0:
+        # Try mounting via the /etc/fstab entry (nofail).
+        run(["mount", mountpoint], check=False)
+        r = run(["mountpoint", "-q", mountpoint], check=False)
+    if r.returncode != 0:
+        log(f"music mount failed at {mountpoint}; not creating Library on the root filesystem")
+        return
+    lib = os.path.join(mountpoint, "Library")
+    os.makedirs(lib, exist_ok=True)
+    user = str(cfg.get("user") or "")
+    if user and cfg.get("music_fs") == "ext4":
+        try:
+            pw = pwd.getpwnam(user)
+            os.chown(mountpoint, pw.pw_uid, pw.pw_gid)
+            os.chown(lib, pw.pw_uid, pw.pw_gid)
+        except (KeyError, PermissionError):
+            pass
+
+
+def write_stamp(state_dir: str, name: str) -> None:
+    os.makedirs(state_dir, exist_ok=True)
+    Path(state_dir, name).write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()), encoding="utf-8")
+
+
+def run_growroot(
+    disk: str | None = None,
+    root_num: int | None = None,
+    root_dev: str | None = None,
+    conf_path: str = STORAGE_CONF,
+    user_conf: str = USER_CONF,
+    state_dir: str = STATE_DIR,
+    dry_run: bool = False,
+    run=subprocess.run,
+) -> dict:
+    cfg = load_storage_config(conf_path, user_conf)
+    if disk is None or root_num is None:
+        disk, root_num, root_dev = detect_root_disk_and_part(run=run)
+    if root_dev is None:
+        root_dev = part_dev(disk, root_num)
+
+    if is_emmc_disk(disk):
+        plan = {
+            "mode": "emmc-skip",
+            "table_changed": False,
+            "partitions": [],
+            "resize_root": False,
+            "create_p3": False,
+            "grow_p3": False,
+        }
+        log(f"{root_dev} is on internal eMMC ({disk}); refusing to modify GPT partition table")
+        if not dry_run:
+            if cfg.get("music_partition"):
+                ensure_music_mounted_and_library(cfg, run=run)
+            write_stamp(state_dir, "growroot.done")
+        return plan
+
+    table = read_sfdisk_table(disk, run=run)
+    sector_size = int(table.get("sectorsize") or 512)
+    total_sectors = disk_total_sectors(disk, sector_size, run=run)
+    music_done = Path(state_dir, "music.done").exists()
+    plan = plan_partitions(table, total_sectors, root_num, cfg, music_done)
+    log(f"{root_dev} on {disk} (part {root_num}): mode={plan['mode']} total={total_sectors} sectors")
+
+    if dry_run:
+        return plan
+
+    is_reg = stat.S_ISREG(os.stat(disk).st_mode)
+    p3_num = root_num + 1
+    p3_dev = part_dev(disk, p3_num)
+
+    if plan["mode"] == "existing-p3":
+        # probe_fstype raises ProbeError on any blkid failure other than "no filesystem" (exit 2),
+        # so a transient error can never fall through to mkfs.
+        fstype = str(cfg["music_fs"]) if is_reg else probe_fstype(p3_dev, run=run)
+        if plan["grow_p3"] and fstype == "ext4":
+            plan["partitions"][p3_num - 1]["size"] = plan["p3_new_size"]
+            script = format_sfdisk_script(table, plan["partitions"])
+            apply_sfdisk(disk, script, run=run)
+            notify_kernel(disk, run=run)
+            if not is_reg:
+                wait_for_blockdev(p3_dev)
+                run(["resize2fs", p3_dev], check=True)
+            log(f"grew existing ext4 music partition {p3_dev}")
+        elif fstype:
+            log(f"existing {fstype} music partition {p3_dev} preserved untouched")
+        else:
+            log(f"formatting unformatted existing music partition {p3_dev} as {cfg['music_fs']}")
+            if not is_reg:
+                mkfs_music(p3_dev, str(cfg["music_fs"]), str(cfg["music_label"]), run=run)
+        if not is_reg:
+            run(["resize2fs", root_dev], check=True)
+            ensure_music_mounted_and_library(cfg, run=run)
+        write_stamp(state_dir, "music.done")
+        write_stamp(state_dir, "growroot.done")
+        return plan
+
+    if plan["table_changed"]:
+        script = format_sfdisk_script(table, plan["partitions"])
+        apply_sfdisk(disk, script, run=run)
+        notify_kernel(disk, run=run)
+
+    if plan["resize_root"] and not is_reg:
+        run(["resize2fs", root_dev], check=True)
+
+    if plan["create_p3"]:
+        log(f"created music partition {p3_dev} ({cfg['music_fs']}, label {cfg['music_label']})")
+        if not is_reg:
+            mkfs_music(p3_dev, str(cfg["music_fs"]), str(cfg["music_label"]), run=run)
+            ensure_music_mounted_and_library(cfg, run=run)
+        write_stamp(state_dir, "music.done")
+
+    write_stamp(state_dir, "growroot.done")
+    return plan
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Capstan first-boot root/music partition setup")
+    ap.add_argument("--disk", help="Override target disk (e.g. /dev/mmcblk1 or image file)")
+    ap.add_argument("--root-part", type=int, help="Override root partition number (default: auto)")
+    ap.add_argument("--conf", default=STORAGE_CONF, help="Path to storage.conf")
+    ap.add_argument("--user-conf", default=USER_CONF, help="Path to user.conf")
+    ap.add_argument("--state-dir", default=STATE_DIR, help="Path to /var/lib/capstan state dir")
+    ap.add_argument("--dry-run", action="store_true", help="Print planned action as JSON without writing")
+    args = ap.parse_args(argv)
+    plan = run_growroot(
+        disk=args.disk,
+        root_num=args.root_part,
+        conf_path=args.conf,
+        user_conf=args.user_conf,
+        state_dir=args.state_dir,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        print(json.dumps(plan, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

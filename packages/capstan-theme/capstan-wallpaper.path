@@ -1,0 +1,13 @@
+[Unit]
+Description=Watch the Capstan theme reload stamp and refresh the wallpaper
+
+[Path]
+# capstan-theme replaces the stamp with an atomic rename (ATTRIB + DELETE_SELF on
+# the watched inode); capstan_ui's save_mode rewrites it in place (CLOSE_WRITE).
+# PathChanged sees each of those once. PathModified would add IN_MODIFY on
+# in-place writes, and having both directives doubled every trigger.
+PathChanged=%h/.config/capstan/theme/reload
+Unit=capstan-wallpaper-refresh.service
+
+[Install]
+WantedBy=graphical-session.target

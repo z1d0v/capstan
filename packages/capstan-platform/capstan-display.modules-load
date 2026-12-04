@@ -1,0 +1,4 @@
+# Panel + CRTC must be present before imx-drm component bind (card1).
+# Also listed here so systemd-modules-load brings them up if the initramfs did not.
+panel-sitronix-st7703
+imx-lcdifv3-crtc

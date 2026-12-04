@@ -1,0 +1,35 @@
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 23:59:28 +0000
+Subject: [PATCH] alsa: prefer DSD_U32 over DSD_U8 for native DSD
+
+Some DACs (Sony CXD3778GF on the NW-WM1AM2/WM1ZM2) accept DSD_U8 but derive
+the DSD rate from the ALSA frame rate, so DSD64 sent as DSD_U8 at 352800 Hz
+is clocked as DSD256. Try DSD_U32_LE first (DSD64 = 88200 Hz frames,
+DSD128 = 176400 Hz), then fall back to the previous order. PCM is unaffected.
+---
+--- a/src/lib/alsa/HwSetup.cxx
++++ b/src/lib/alsa/HwSetup.cxx
+@@ -78,6 +78,23 @@
+ TryFormatDsd(snd_pcm_t *pcm, snd_pcm_hw_params_t *hwparams,
+ 	     snd_pcm_format_t fmt, PcmExport::Params &params)
+ {
++#ifdef ENABLE_DSD
++	if (fmt == SND_PCM_FORMAT_DSD_U8) {
++		/* Capstan: prefer DSD_U32 over DSD_U8.  The Sony
++		   CXD3778GF/i.MX8MP SAI3 path accepts DSD_U8, but the
++		   codec derives the DSD rate from the ALSA frame rate
++		   (88200=DSD64, 176400=DSD128, 352800=DSD256), so DSD64
++		   as DSD_U8@352800 would be clocked as DSD256. */
++		const snd_pcm_format_t fmt32 = IsLittleEndian()
++			? SND_PCM_FORMAT_DSD_U32_LE
++			: SND_PCM_FORMAT_DSD_U32_BE;
++		if (TryFormatOrByteSwap(pcm, hwparams, fmt32, params) == 0) {
++			params.dsd_mode = PcmExport::DsdMode::U32;
++			return 0;
++		}
++	}
++#endif
++
+ 	int err = TryFormatOrByteSwap(pcm, hwparams, fmt, params);
+ 
+ #ifdef ENABLE_DSD

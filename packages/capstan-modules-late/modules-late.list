@@ -1,0 +1,26 @@
+# Kernel modules that boot-v8's initramfs no longer loads (boot profiling, 15 Nov 2026).
+# None is needed for the panel, touch input, keys, USB or the CXD3778GF audio path. They load here, after
+# Hyprland has started, at low priority, so nothing Android had loaded is lost after switch_root.
+# On boot-v6/v7 (rollback) the initramfs already loaded them and each line is a no-op.
+# Order is Android's /proc/modules order, as in /etc/wm-modules.load.
+# The names are the 5.4 (Android) ones. capstan-modules-late looks each one up in the running kernel and passes
+# over, quietly, the ones that kernel has built in or does not have (named once in its summary line).
+# On 6.18 (6.18.37-capstan618-*) every entry is either built in or absent, so this list loads nothing there:
+#   snd_soc_bt_sco         built in (CONFIG_SND_SOC_BT_SCO=y)
+#   hx280enc_vc8000e       5.4 Hantro VC8000E encoder; 6.18 has hantro-enc instead, built in (MXC_VIDEO_HANTRO_ENC=y)
+#   hantrodec_845s         5.4 Hantro G1/G2 decoder; 6.18 has hantro-dec instead, built in (MXC_VIDEO_HANTRO_DEC=y)
+#   fsl_imx8_ddr_perf      built in (CONFIG_FSL_IMX8_DDR_PMU=y)
+#   qca9377_bt_rfkill      Sony out-of-tree (5.4 extra/), not in 6.18. Bluetooth power there is hci_uart's QCA serdev
+#                          driver (loaded by udev from the device tree) and rfkill is built in.
+#   cyttsp5_loader         Sony/Parade out-of-tree touch firmware loader (5.4 extra/), not in 6.18
+#   cyttsp5_device_access  Sony/Parade out-of-tree touch debug interface (5.4 extra/), not in 6.18. 6.18's touch driver
+#                          is mainline cyttsp5.ko, loaded by udev before the UI starts; it needs neither helper.
+snd_soc_bt_sco
+hx280enc_vc8000e
+hantrodec_845s
+fsl_imx8_ddr_perf
+# bma4xy (BMA422 accelerometer): dropped 27 Nov 2026. Capstan has no auto-rotate and nothing reads it;
+#   it is blacklisted (capstan-accel-off.conf) and capstan-accel-off keeps the chip in suspend.
+qca9377_bt_rfkill
+cyttsp5_loader
+cyttsp5_device_access

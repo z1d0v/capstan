@@ -1,0 +1,83 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# 0.8.0-7 (box hotfix on top of 9fddda3): PlayerWindow set ctl.on_redraw to self._redraw, which does not exist (AttributeError in
+#          PlayerWindow.__init__, player-ui never ready): use _redraw_soon (the hook line 143 already sets); import time (F821, stream position).
+# 0.8.0-3 (player dev's core-top-swipe-followup): player-ui's cold-boot window arms capstan_ui's top-zone
+#          swipe (capstan_ui.topswipe) until the full player takes over; the player's shade pull is sent through
+#          capstan_ui.shadepull.default_feed (off the UI thread). Needs capstan-ui>=0.8.0-5.
+# 0.8.0-2 (wave-on): the Scope style (Sage bureau) asks capstan-levels for the waveform ("wave 512"
+#          after "hz N", one write) and draws it; other styles never ask; a daemon {"error": ...} line is not a frame
+#          (kept in SocketSource.last_error). capstan-levels 0.8.0-1 ignores the request (the scope uses the bands).
+# 0.8.0-1 (0.8.0): per-theme spectrum page styles (capstan_player_ui.spectrum_styles), picked by [look] spectrum
+#          or the theme id: modern bars, midnight-gold vu, tokyo-night neon_tube, washi ink_strokes, sage-bureau
+#          scope, atlas-liner led_ladder; glow and texture pre-baked; the feed's "peak" [L, R] drives the VU needles;
+#          no waveform request yet (WAVE_REQUEST None: the scope resynthesises from the bands).
+# 0.8.0-1 (0.8.0): the Home's Streaming row asks capstan-stream's daemon (`{"cmd":"services"}` on stream.sock, off
+#          the UI thread, 0.25 s deadline) and never opens, stats or lists ~/.config/capstan-stream; re-asks only
+#          when stream.sock, the daemon pid, services_rev or Wi-Fi change.
+# 0.8.0-1 (0.8.0): new Home for every theme (compact Now playing, Library and Streaming rows, theme fade,
+#          content ends at y 544, no stats, no seal); full-screen player with no dock; album rows at Modern size.
+# 0.8.0-1: sentence case in every theme; no home sound adjustments widget (the Sound page stays); no
+#          bio/album pages without info; spectrum timer parks when idle; spectrum layout in boxed
+#          themes and spectrum_bar in dark modes (player dev 0.8.0); home tiles fill to the pixel edge
+#          without a tile border (the thin strip).
+# 0.7.0-4 (perf/userspace-fastboot): capstan-player-ui starts through capstan_player_ui.fastboot: on a cold boot
+#          with a valid cached first frame (tag, theme stamp and player-last.json agree; player-first-frame.meta)
+#          it shows the PNG and sends READY=1 before importing the full UI, then hydrates onto the same window
+#          (port of capstan-deck 4dac227). CAPSTAN_FASTBOOT=0 turns it off.
+# 0.7.0-3 (perf/boot-tier1): player-ui Type=notify (READY=1 after the first frame), no wait for capstan-player; disk-
+#          cached paused first frame (PNG written off the main loop); NameHasOwner before GetAll; widgets After=player-ui.
+# Built from this source tree:  cd capstan-widgets && makepkg -f
+# capstan-widgets 0.7.0-1: Capstan 0.7.0 release of 0.6.2-11.
+# capstan-widgets 0.6.2-3.1 (TEST, stream1): player UI shows an active capstan-stream (gold TIDAL/QOBUZ badge, cover, controls); no SPOTIFY badge; seek ignored while streaming; no-op without capstan-stream.
+# shellcheck disable=SC2034,SC2154  # makepkg reads the variables and provides startdir and pkgdir
+# 0.6.2-11 (integ/features-20261129): the spectrum page stops its timer and level feed while the panel is off
+# (capstan-deck fix/levels-panel-off 8c95859; panel.py follows /run/capstan/screen). capstan-levels 0.1.0-3 (the tap hold)
+# stays in capstan-deck.
+# 0.6.2-10 (integ/features-20261129): 0.6.2-9 plus feat/player-sentence-case c66b0b8 (0.6.2-8 there: home widgets in
+# sentence case in modern).
+# 0.6.2-9 (integ/features-20261129): 0.6.2-8 plus test/stream1-sentence-case (stream1 UI, 0.6.2-3.1..7.1 there).
+# 0.6.2-8 (integ/features-20261129): 0.6.2-4 below plus feat/player-sentence-case (0.6.2-5..7 there: sentence case and
+# brand capitals in modern, home widget feature names).
+# 0.6.2-4 (integ/features-20261129): Sound hub PEQ/Crossfeed rows and their help texts (the device test, test/stream1 7f976a8 + 9c88dae).
+# capstan-widgets 0.7.0-2: the player's 1 s time tick stops with the panel off (PanelWatch, like the spectrum) and
+#   catches up on the first lit frame; home tile and lock-screen covers are decoded once and cached at device-pixel size.
+pkgname=capstan-widgets
+pkgver=0.8.0
+pkgrel=9
+pkgdesc="Capstan home-screen tiles, gold open-player button, and the full-screen player UI"
+arch=(any)
+license=(MIT)
+depends=('capstan-ui>=0.8.0-9' capstan-shell 'capstan-player>=0.8.0-3' gtk3 gtk-layer-shell python python-gobject python-cairo)
+optdepends=(
+  'python-pillow: decode non-PNG cover art in the tile and the full-screen player'
+  'capstan-sys>=0.1.0-18: vinyl processor on the Sound page'
+)
+conflicts=(am2-widgets)
+replaces=(am2-widgets)
+makedepends=()
+source=()
+sha256sums=()
+
+package() {
+  local root="$startdir"
+  local site
+  site="$pkgdir$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+  install -d "$site/capstan_widgets" "$site/capstan_player_ui"
+  install -m644 "$root"/capstan_widgets/*.py "$site/capstan_widgets/"
+  install -m644 "$root"/capstan_player_ui/*.py "$site/capstan_player_ui/"
+  install -d "$site/capstan_player_ui/tab_icons"
+  install -m644 "$root"/capstan_player_ui/tab_icons/*.svg "$site/capstan_player_ui/tab_icons/"
+  install -Dm755 "$root/bin/capstan-widgets" "$pkgdir/usr/bin/capstan-widgets"
+  install -Dm755 "$root/bin/capstan-player-ui" "$pkgdir/usr/bin/capstan-player-ui"
+  install -Dm644 "$root/systemd/user/capstan-widgets.service" \
+    "$pkgdir/usr/lib/systemd/user/capstan-widgets.service"
+  install -Dm644 "$root/systemd/user/capstan-player-ui.service" \
+    "$pkgdir/usr/lib/systemd/user/capstan-player-ui.service"
+  install -Dm644 "$root/hyprland/capstan-widgets.conf" \
+    "$pkgdir/usr/share/capstan-widgets/hyprland/capstan-widgets.conf"
+  local lic="$root/LICENSE"
+  if [[ -f "$lic" ]]; then
+    install -Dm644 "$lic" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+}

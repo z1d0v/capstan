@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Capstan live spectrum feed (starts on first client, exits when idle)
+Requires=capstan-levels.socket
+After=mpd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/capstan-levels
+# Never leave the MPD "levels" tap enabled after we are gone (best effort).
+ExecStopPost=-/usr/bin/capstan-levels --disable-output
+Nice=5

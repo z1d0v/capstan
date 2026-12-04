@@ -1,0 +1,50 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# capstan-ui 0.8.0-5 (player dev's core-top-swipe-followup): an upward drag from the zone is swallowed
+#   (not a scroll); a handler error delivers each event once; standing down restores GTK's handling; fastboot arms it.
+# capstan-ui 0.8.0-4 (player dev's core-top-swipe): capstan_ui.shadepull (the one top-zone swipe down ->
+#   quick settings gesture, threaded feed to the shell's ShadePull) and capstan_ui.topswipe (armed by style.py: a
+#   process-wide GTK 3 event handler gives every app the swipe; stands down in the shell, player-ui and apps with
+#   their own gesture); CAPSTAN_TOP_SWIPE=0 turns it off.
+# capstan-ui 0.8.0-3 (theme splash): splashhint writes the active theme's splash id (every shipped theme, and
+#   modern-bright for Modern's bright mode) instead of only midnight-gold; anything else stays "default".
+# capstan-ui 0.8.0-2 (cleanup): the bundled Modern fallback's description no longer names the device; no key changed.
+# capstan-ui 0.8.0-1 (0.8.0): template.py fixes the Modern layout for every theme (sizes, full width,
+#   stage player, no player navbar, home on; per-theme keys ignored); per-theme wallpaper picker (add-on 2).
+# capstan-ui 0.8.0-1: modern is the built-in default (theme_default = modern's keys), sentence case
+#   helper (capstan_ui.case), no home sound tile (homeprefs, style), bottom swipe goes home (player dev 0.8.0).
+# Built from this source tree:  cd capstan-ui && makepkg -f
+# capstan-ui 0.7.0-2 (perf/userspace-fastboot): config table lists CAPSTAN_FASTBOOT (capstan-widgets 0.7.0-4).
+# capstan-ui 0.7.0-1: Capstan 0.7.0 release of 0.6.2-2.
+# capstan-ui 0.6.2-2 (integ/features-20261129): 0.6.2-1.1 below (test/stream1), no other change.
+# capstan-ui 0.6.2-1.1 (TEST, stream1): config table lists CAPSTAN_STREAM_RUN_DIR/_SOCK/_STATUS.
+# shellcheck disable=SC2034,SC2154  # makepkg reads the variables and provides startdir and pkgdir
+# capstan-ui 0.8.0-1 (0.8.0): settings and list pages in Modern's full-width look for every theme (template.LOOK
+#   groups, row_dividers, page_title "large", radio_lists; SETTINGS_STYLE "list"); [look] spectrum key.
+pkgname=capstan-ui
+pkgver=0.8.0
+pkgrel=10
+pkgdesc="Capstan shared UI toolkit: theme client, typography, text, style, trim"
+arch=(any)
+license=(MIT)
+depends=(python python-cairo python-gobject pango)
+# capstan-osk moved here from capstan-widgets; old widgets still ships that file.
+conflicts=('capstan-widgets<0.1.0-13')
+makedepends=()
+source=()
+sha256sums=()
+
+package() {
+  local root="$startdir"
+  local site
+  site="$pkgdir$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+  install -d "$site/capstan_ui/theme_default"
+  install -m644 "$root"/capstan_ui/*.py "$site/capstan_ui/"
+  install -m644 "$root"/capstan_ui/theme_default/* "$site/capstan_ui/theme_default/"
+  # On-screen keyboard colours from the active theme (capstan-theme theme-set hook).
+  install -Dm755 "$root/bin/capstan-osk-theme" "$pkgdir/usr/bin/capstan-osk-theme"
+  local lic="$root/LICENSE"
+  if [[ -f "$lic" ]]; then
+    install -Dm644 "$lic" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+}

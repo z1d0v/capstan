@@ -1,0 +1,368 @@
+From b2d3fd9dcad794687eed005bf9628635f3e0838b Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:37:36 +0000
+Subject: [PATCH 14/60] rtc: snvs, Input: snvs_pwrkey: Trusty SMC register
+ access (lf-5.4 Trusty mode)
+
+On boards whose secure world runs Trusty and owns SNVS (NXP Android
+lf-5.4 BSP, Sony NW-WM1AM2), the lf-5.4 drivers reach SNVS through the
+Trusty SNVS service: SMC fast calls of entity 53 (PROBE, REGS_OP,
+LPCR_OP). Those are plain SMCs, so they are issued here directly with
+arm_smccc_smc(); no Trusty driver is needed.
+
+The mode is chosen as in lf-5.4: an available android,trusty-smc-v1 DT
+node plus a successful PROBE call, else MMIO through the syscon regmap.
+Each register access mirrors the lf-5.4 Trusty branch, including the
+LPCR bit operations and the MMIO write of the power-off time (BPT).
+---
+ drivers/input/keyboard/snvs_pwrkey.c | 33 ++++++++++--
+ drivers/rtc/rtc-snvs.c               | 75 ++++++++++++++++++++--------
+ include/linux/soc/imx/snvs-trusty.h  | 68 +++++++++++++++++++++++++
+ 3 files changed, 150 insertions(+), 26 deletions(-)
+ create mode 100644 include/linux/soc/imx/snvs-trusty.h
+
+diff --git a/drivers/input/keyboard/snvs_pwrkey.c b/drivers/input/keyboard/snvs_pwrkey.c
+index 3c061e560..378cb5c3a 100644
+--- a/drivers/input/keyboard/snvs_pwrkey.c
++++ b/drivers/input/keyboard/snvs_pwrkey.c
+@@ -18,6 +18,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_wakeirq.h>
+ #include <linux/mfd/syscon.h>
++#include <linux/soc/imx/snvs-trusty.h>
+ #include <linux/regmap.h>
+ 
+ #define SNVS_LPSR_REG		0x4C	/* LP Status Register */
+@@ -43,6 +44,7 @@ struct pwrkey_drv_data {
+ 	struct timer_list check_timer;
+ 	struct input_dev *input;
+ 	bool  emulate_press;
++	bool  trusty;	/* SNVS through Trusty SMCs (lf-5.4 Trusty mode) */
+ };
+ 
+ static void imx_imx_snvs_check_for_events(struct timer_list *t)
+@@ -59,7 +61,10 @@ static void imx_imx_snvs_check_for_events(struct timer_list *t)
+ 			clk_enable(pdata->clk);
+ 	}
+ 
+-	regmap_read(pdata->snvs, SNVS_HPSR_REG, &state);
++	if (pdata->trusty)
++		state = snvs_trusty_read(SNVS_HPSR_REG);
++	else
++		regmap_read(pdata->snvs, SNVS_HPSR_REG, &state);
+ 
+ 	if (pdata->clk) {
+ 		if (pdata->suspended)
+@@ -107,7 +112,10 @@ static irqreturn_t imx_snvs_pwrkey_interrupt(int irq, void *dev_id)
+ 		input_sync(input);
+ 	}
+ 
+-	regmap_read(pdata->snvs, SNVS_LPSR_REG, &lp_status);
++	if (pdata->trusty)
++		lp_status = snvs_trusty_read(SNVS_LPSR_REG);
++	else
++		regmap_read(pdata->snvs, SNVS_LPSR_REG, &lp_status);
+ 	if (lp_status & SNVS_LPSR_SPO) {
+ 		if (pdata->emulate_press) {
+ 			/*
+@@ -127,7 +135,10 @@ static irqreturn_t imx_snvs_pwrkey_interrupt(int irq, void *dev_id)
+ 	}
+ 
+ 	/* clear SPO status */
+-	regmap_write(pdata->snvs, SNVS_LPSR_REG, SNVS_LPSR_SPO);
++	if (pdata->trusty)
++		snvs_trusty_write(SNVS_LPSR_REG, SNVS_LPSR_SPO);
++	else
++		regmap_write(pdata->snvs, SNVS_LPSR_REG, SNVS_LPSR_SPO);
+ 
+ 	if (pdata->clk)
+ 		clk_disable(pdata->clk);
+@@ -167,6 +178,9 @@ static int imx_snvs_pwrkey_probe(struct platform_device *pdev)
+ 		return PTR_ERR(pdata->snvs);
+ 	}
+ 
++	pdata->trusty = snvs_trusty_mode();
++	dev_info(&pdev->dev, "%s mode\n", pdata->trusty ? "Trusty SMC" : "MMIO");
++
+ 	if (of_property_read_u32(np, "linux,keycode", &pdata->keycode)) {
+ 		pdata->keycode = KEY_POWER;
+ 		dev_warn(&pdev->dev, "KEY_POWER without setting in dts\n");
+@@ -219,10 +233,19 @@ static int imx_snvs_pwrkey_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
+-	regmap_update_bits(pdata->snvs, SNVS_LPCR_REG, SNVS_LPCR_DEP_EN, SNVS_LPCR_DEP_EN);
++	if (pdata->trusty) {
++		/* lf-5.4 Trusty mode issues this twice; harmless, kept */
++		snvs_trusty_update_lpcr(SNVS_LPCR_DEP_EN, 1);
++		snvs_trusty_update_lpcr(SNVS_LPCR_DEP_EN, 1);
++	} else {
++		regmap_update_bits(pdata->snvs, SNVS_LPCR_REG, SNVS_LPCR_DEP_EN, SNVS_LPCR_DEP_EN);
++	}
+ 
+ 	/* clear the unexpected interrupt before driver ready */
+-	regmap_write(pdata->snvs, SNVS_LPSR_REG, SNVS_LPSR_SPO);
++	if (pdata->trusty)
++		snvs_trusty_write(SNVS_LPSR_REG, SNVS_LPSR_SPO);
++	else
++		regmap_write(pdata->snvs, SNVS_LPSR_REG, SNVS_LPSR_SPO);
+ 
+ 	timer_setup(&pdata->check_timer, imx_imx_snvs_check_for_events, 0);
+ 
+diff --git a/drivers/rtc/rtc-snvs.c b/drivers/rtc/rtc-snvs.c
+index d82acf1af..b19f0a0b1 100644
+--- a/drivers/rtc/rtc-snvs.c
++++ b/drivers/rtc/rtc-snvs.c
+@@ -12,6 +12,7 @@
+ #include <linux/rtc.h>
+ #include <linux/clk.h>
+ #include <linux/mfd/syscon.h>
++#include <linux/soc/imx/snvs-trusty.h>
+ #include <linux/regmap.h>
+ 
+ #define SNVS_LPREGISTER_OFFSET	0x34
+@@ -46,15 +47,33 @@ struct snvs_rtc_data {
+ 	int offset;
+ 	int irq;
+ 	struct clk *clk;
++	bool trusty;	/* SNVS through Trusty SMCs (lf-5.4 Trusty mode) */
+ };
+ 
++/* LP register access; @reg is relative to the LP range as everywhere here */
++static void snvs_rd(struct snvs_rtc_data *data, u32 reg, u32 *val)
++{
++	if (data->trusty)
++		*val = snvs_trusty_read(SNVS_LPREGISTER_OFFSET + reg);
++	else
++		regmap_read(data->regmap, data->offset + reg, val);
++}
++
++static void snvs_wr(struct snvs_rtc_data *data, u32 reg, u32 val)
++{
++	if (data->trusty)
++		snvs_trusty_write(SNVS_LPREGISTER_OFFSET + reg, val);
++	else
++		regmap_write(data->regmap, data->offset + reg, val);
++}
++
+ /* Read 64 bit timer register, which could be in inconsistent state */
+ static u64 rtc_read_lpsrt(struct snvs_rtc_data *data)
+ {
+ 	u32 msb, lsb;
+ 
+-	regmap_read(data->regmap, data->offset + SNVS_LPSRTCMR, &msb);
+-	regmap_read(data->regmap, data->offset + SNVS_LPSRTCLR, &lsb);
++	snvs_rd(data, SNVS_LPSRTCMR, &msb);
++	snvs_rd(data, SNVS_LPSRTCLR, &lsb);
+ 	return (u64)msb << 32 | lsb;
+ }
+ 
+@@ -91,10 +110,10 @@ static int rtc_read_lp_counter_lsb(struct snvs_rtc_data *data, u32 *lsb)
+ 	s32 diff;
+ 	unsigned int timeout = 100;
+ 
+-	regmap_read(data->regmap, data->offset + SNVS_LPSRTCLR, &count1);
++	snvs_rd(data, SNVS_LPSRTCLR, &count1);
+ 	do {
+ 		count2 = count1;
+-		regmap_read(data->regmap, data->offset + SNVS_LPSRTCLR, &count1);
++		snvs_rd(data, SNVS_LPSRTCLR, &count1);
+ 		diff = count1 - count2;
+ 	} while (((diff < 0) || (diff > MAX_RTC_READ_DIFF_CYCLES)) && --timeout);
+ 	if (!timeout) {
+@@ -136,11 +155,14 @@ static int snvs_rtc_enable(struct snvs_rtc_data *data, bool enable)
+ 	int timeout = 1000;
+ 	u32 lpcr;
+ 
+-	regmap_update_bits(data->regmap, data->offset + SNVS_LPCR, SNVS_LPCR_SRTC_ENV,
+-			   enable ? SNVS_LPCR_SRTC_ENV : 0);
++	if (data->trusty)
++		snvs_trusty_update_lpcr(SNVS_LPCR_SRTC_ENV, enable);
++	else
++		regmap_update_bits(data->regmap, data->offset + SNVS_LPCR, SNVS_LPCR_SRTC_ENV,
++				   enable ? SNVS_LPCR_SRTC_ENV : 0);
+ 
+ 	while (--timeout) {
+-		regmap_read(data->regmap, data->offset + SNVS_LPCR, &lpcr);
++		snvs_rd(data, SNVS_LPCR, &lpcr);
+ 
+ 		if (enable) {
+ 			if (lpcr & SNVS_LPCR_SRTC_ENV)
+@@ -191,8 +213,8 @@ static int snvs_rtc_set_time(struct device *dev, struct rtc_time *tm)
+ 		return ret;
+ 
+ 	/* Write 32-bit time to 47-bit timer, leaving 15 LSBs blank */
+-	regmap_write(data->regmap, data->offset + SNVS_LPSRTCLR, time << CNTR_TO_SECS_SH);
+-	regmap_write(data->regmap, data->offset + SNVS_LPSRTCMR, time >> (32 - CNTR_TO_SECS_SH));
++	snvs_wr(data, SNVS_LPSRTCLR, time << CNTR_TO_SECS_SH);
++	snvs_wr(data, SNVS_LPSRTCMR, time >> (32 - CNTR_TO_SECS_SH));
+ 
+ 	/* Enable RTC again */
+ 	ret = snvs_rtc_enable(data, true);
+@@ -212,10 +234,10 @@ static int snvs_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
+ 	if (ret)
+ 		return ret;
+ 
+-	regmap_read(data->regmap, data->offset + SNVS_LPTAR, &lptar);
++	snvs_rd(data, SNVS_LPTAR, &lptar);
+ 	rtc_time64_to_tm(lptar, &alrm->time);
+ 
+-	regmap_read(data->regmap, data->offset + SNVS_LPSR, &lpsr);
++	snvs_rd(data, SNVS_LPSR, &lpsr);
+ 	alrm->pending = (lpsr & SNVS_LPSR_LPTA) ? 1 : 0;
+ 
+ 	clk_disable(data->clk);
+@@ -232,9 +254,14 @@ static int snvs_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
+ 	if (ret)
+ 		return ret;
+ 
+-	regmap_update_bits(data->regmap, data->offset + SNVS_LPCR,
+-			   (SNVS_LPCR_LPTA_EN | SNVS_LPCR_LPWUI_EN),
+-			   enable ? (SNVS_LPCR_LPTA_EN | SNVS_LPCR_LPWUI_EN) : 0);
++	if (data->trusty) {
++		snvs_trusty_update_lpcr(SNVS_LPCR_LPWUI_EN, enable);
++		snvs_trusty_update_lpcr(SNVS_LPCR_LPTA_EN, enable);
++	} else {
++		regmap_update_bits(data->regmap, data->offset + SNVS_LPCR,
++				   (SNVS_LPCR_LPTA_EN | SNVS_LPCR_LPWUI_EN),
++				   enable ? (SNVS_LPCR_LPTA_EN | SNVS_LPCR_LPWUI_EN) : 0);
++	}
+ 
+ 	ret = rtc_write_sync_lp(data);
+ 
+@@ -253,14 +280,17 @@ static int snvs_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
+ 	if (ret)
+ 		return ret;
+ 
+-	regmap_update_bits(data->regmap, data->offset + SNVS_LPCR, SNVS_LPCR_LPTA_EN, 0);
++	if (data->trusty)
++		snvs_trusty_update_lpcr(SNVS_LPCR_LPTA_EN, 0);
++	else
++		regmap_update_bits(data->regmap, data->offset + SNVS_LPCR, SNVS_LPCR_LPTA_EN, 0);
+ 	ret = rtc_write_sync_lp(data);
+ 	if (ret)
+ 		return ret;
+-	regmap_write(data->regmap, data->offset + SNVS_LPTAR, time);
++	snvs_wr(data, SNVS_LPTAR, time);
+ 
+ 	/* Clear alarm interrupt status bit */
+-	regmap_write(data->regmap, data->offset + SNVS_LPSR, SNVS_LPSR_LPTA);
++	snvs_wr(data, SNVS_LPSR, SNVS_LPSR_LPTA);
+ 
+ 	clk_disable(data->clk);
+ 
+@@ -284,7 +314,7 @@ static irqreturn_t snvs_rtc_irq_handler(int irq, void *dev_id)
+ 
+ 	clk_enable(data->clk);
+ 
+-	regmap_read(data->regmap, data->offset + SNVS_LPSR, &lpsr);
++	snvs_rd(data, SNVS_LPSR, &lpsr);
+ 
+ 	if (lpsr & SNVS_LPSR_LPTA) {
+ 		events |= (RTC_AF | RTC_IRQF);
+@@ -296,7 +326,7 @@ static irqreturn_t snvs_rtc_irq_handler(int irq, void *dev_id)
+ 	}
+ 
+ 	/* clear interrupt status */
+-	regmap_write(data->regmap, data->offset + SNVS_LPSR, lpsr);
++	snvs_wr(data, SNVS_LPSR, lpsr);
+ 
+ 	clk_disable(data->clk);
+ 
+@@ -324,6 +354,9 @@ static int snvs_rtc_probe(struct platform_device *pdev)
+ 	if (!data)
+ 		return -ENOMEM;
+ 
++	data->trusty = snvs_trusty_mode();
++	dev_info(&pdev->dev, "%s mode\n", data->trusty ? "Trusty SMC" : "MMIO");
++
+ 	data->rtc = devm_rtc_allocate_device(&pdev->dev);
+ 	if (IS_ERR(data->rtc))
+ 		return PTR_ERR(data->rtc);
+@@ -371,10 +404,10 @@ static int snvs_rtc_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, data);
+ 
+ 	/* Initialize glitch detect */
+-	regmap_write(data->regmap, data->offset + SNVS_LPPGDR, SNVS_LPPGDR_INIT);
++	snvs_wr(data, SNVS_LPPGDR, SNVS_LPPGDR_INIT);
+ 
+ 	/* Clear interrupt status */
+-	regmap_write(data->regmap, data->offset + SNVS_LPSR, 0xffffffff);
++	snvs_wr(data, SNVS_LPSR, 0xffffffff);
+ 
+ 	/* Enable RTC */
+ 	ret = snvs_rtc_enable(data, true);
+diff --git a/include/linux/soc/imx/snvs-trusty.h b/include/linux/soc/imx/snvs-trusty.h
+new file mode 100644
+index 000000000..eb8a3a328
+--- /dev/null
++++ b/include/linux/soc/imx/snvs-trusty.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * SNVS register access through the Trusty secure monitor ("Trusty mode"),
++ * for boards whose secure world owns SNVS (NXP Android lf-5.4 BSP, used by
++ * the Sony NW-WM1AM2). The calls are plain SMC fast calls handled by the
++ * Trusty OS already resident in the secure world, so no Trusty driver is
++ * needed in Linux. Trusty mode is selected, as in lf-5.4, by an available
++ * "android,trusty-smc-v1" node in the device tree.
++ */
++#ifndef __LINUX_SOC_IMX_SNVS_TRUSTY_H
++#define __LINUX_SOC_IMX_SNVS_TRUSTY_H
++
++#include <linux/arm-smccc.h>
++#include <linux/of.h>
++#include <linux/types.h>
++
++/* Trusty SMC numbering (include/linux/trusty/smcall.h in lf-5.4) */
++#define SNVS_TRUSTY_SMC_NR(entity, fn)	((1U << 31) | (((entity) & 0x3f) << 24) | ((fn) & 0xffff))
++#define SNVS_TRUSTY_ENTITY		53	/* SMC_ENTITY_SNVS_RTC */
++#define SNVS_TRUSTY_SMC_PROBE		SNVS_TRUSTY_SMC_NR(SNVS_TRUSTY_ENTITY, 0)
++#define SNVS_TRUSTY_SMC_REGS_OP		SNVS_TRUSTY_SMC_NR(SNVS_TRUSTY_ENTITY, 1)
++#define SNVS_TRUSTY_SMC_LPCR_OP		SNVS_TRUSTY_SMC_NR(SNVS_TRUSTY_ENTITY, 2)
++#define SNVS_TRUSTY_OPT_READ		0x1
++#define SNVS_TRUSTY_OPT_WRITE		0x2
++
++static inline s32 snvs_trusty_fast_call32(u32 smcnr, u32 a0, u32 a1, u32 a2)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(smcnr, a0, a1, a2, 0, 0, 0, 0, &res);
++	return (s32)res.a0;
++}
++
++/* @offset: from the SNVS base (HPSR 0x14, LPCR 0x38, LPSR 0x4c, ...) */
++static inline u32 snvs_trusty_read(u32 offset)
++{
++	return snvs_trusty_fast_call32(SNVS_TRUSTY_SMC_REGS_OP, offset, SNVS_TRUSTY_OPT_READ, 0);
++}
++
++static inline void snvs_trusty_write(u32 offset, u32 value)
++{
++	snvs_trusty_fast_call32(SNVS_TRUSTY_SMC_REGS_OP, offset, SNVS_TRUSTY_OPT_WRITE, value);
++}
++
++/* set (enable = 1) or clear (enable = 0) LPCR bit(s) @mask */
++static inline void snvs_trusty_update_lpcr(u32 mask, u32 enable)
++{
++	snvs_trusty_fast_call32(SNVS_TRUSTY_SMC_LPCR_OP, mask, enable, 0);
++}
++
++/*
++ * True when the DT has an available Trusty node and the secure world
++ * answers SMC_SNVS_PROBE with >= 0 (lf-5.4 falls back to MMIO otherwise).
++ */
++static inline bool snvs_trusty_mode(void)
++{
++	struct device_node *np;
++	bool avail;
++
++	np = of_find_compatible_node(NULL, NULL, "android,trusty-smc-v1");
++	avail = np && of_device_is_available(np);
++	of_node_put(np);
++	if (!avail || !IS_ENABLED(CONFIG_HAVE_ARM_SMCCC))
++		return false;
++	return snvs_trusty_fast_call32(SNVS_TRUSTY_SMC_PROBE, 0, 0, 0) >= 0;
++}
++
++#endif

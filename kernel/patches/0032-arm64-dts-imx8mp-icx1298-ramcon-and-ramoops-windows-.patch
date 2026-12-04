@@ -1,0 +1,44 @@
+From cd701088f0966158ddfe5e0bf327aa09165c4d50 Mon Sep 17 00:00:00 2001
+From: z1d0v <z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 17:36:10 +0000
+Subject: [PATCH 32/60] arm64: dts: imx8mp-icx1298: ramcon and ramoops windows
+ in Sony's unused DSP reservation
+
+---
+ .../boot/dts/freescale/imx8mp-icx1298.dts     | 23 +++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index aa71a37cc..20ddf2225 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -90,6 +90,29 @@ pmem@94400000 {
+ 			no-map;
+ 		};
+ 
++		/*
++		 * Capstan debug windows (bundle-618-6). Inside the 32 MiB that Sony's 5.4 DT reserves for the
++		 * (disabled) HiFi4 DSP at 0x92400000 and never touches, above our dsp_reserved_heap (ends 0x942effff),
++		 * below Sony's pmem page. 5.4 can read both after a warm reset (capstan-physdump.ko).
++		 *   0x94300000 +0x3f000  ramcon earlycon ring (earlycon=ramcon,0x94300000)
++		 *   0x9433f000 +0x1000   head.S boot markers (CONFIG_CAPSTAN_BOOT_MARKER_PA)
++		 *   0x94340000 +0xc0000  ramoops (pstore): console 512K, pmsg 64K, 3 x 64K dmesg records
++		 */
++		ramcon@94300000 {
++			reg = <0 0x94300000 0 0x40000>;
++			no-map;
++		};
++
++		ramoops@94340000 {
++			compatible = "ramoops";
++			reg = <0 0x94340000 0 0xc0000>;
++			record-size = <0x10000>;
++			console-size = <0x80000>;
++			pmsg-size = <0x10000>;
++			ecc-size = <0>;
++			no-map;
++		};
++
+ 		linux,cma {
+ 			compatible = "shared-dma-pool";
+ 			reusable;

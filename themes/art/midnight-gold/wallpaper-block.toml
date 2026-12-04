@@ -1,0 +1,12 @@
+[wallpaper]
+default = "tonearm"                  # preselected until the user picks (0.8.0 add-on 2 wallpaper picker)
+file = "backgrounds/tonearm"         # the default again: UIs and capstan-theme without options support use this
+mode = "fill"
+# Logical stems: backgrounds/<id>-portrait-720x1280.png. Order = the order in the picker.
+options = [
+  { id = "tonearm",           name = "Tonearm",           file = "backgrounds/tonearm" },
+  { id = "capstan-tape-path", name = "Capstan tape path", file = "backgrounds/capstan-tape-path" },
+  { id = "midnight-sea",      name = "Midnight sea",      file = "backgrounds/midnight-sea" },
+  { id = "groove-dunes",      name = "Groove dunes",      file = "backgrounds/groove-dunes" },
+  { id = "gold-chord",        name = "Gold chord",        file = "backgrounds/gold-chord" },
+]

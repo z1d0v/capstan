@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""capstan-osk-theme: write the on-screen keyboard colours for the active
+Capstan theme and mode to ~/.cache/capstan/osk, and stop a running wvkbd
+whose colours went stale (the next show relaunches it). Meant as a
+capstan-theme hook: ln -s /usr/bin/capstan-osk-theme ~/.config/capstan/hooks/theme-set.osk
+  capstan-osk-theme [--print] [THEME]   (THEME is ignored; the active theme is read)
+"""
+import sys
+
+from capstan_ui.osk import main
+
+sys.exit(main())

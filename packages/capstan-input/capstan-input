@@ -1,0 +1,1622 @@
+#!/usr/bin/env python3
+# capstan-input: Walkman-style input handling for the Sony NW-WM1AM2 (Arch Linux ARM + sway or Hyprland, kernel 5.4).
+#  - short power tap: screen off/on (compositor DPMS through capstan-compositor; bl_power fallback only on this
+#    explicit user tap, if DPMS does not take). A screen-on restores the backlight first, then sends DPMS on;
+#    if DRM DPMS is still Off after 0.15 s it re-sends at once (sway; Hyprland waits 1 s), with one last try
+#    before logging MISMATCH. Idle (SIGRTMIN+1 / `capstan-input off`)
+#    is DPMS-only and must not write bl_power=4 if the compositor times out.
+#  - screen off: touchscreen grabbed (media/volume keys keep working)
+#  - hold switch on: gpio-keys + touchscreen grabbed (power still toggles the screen;
+#    volume keys do not change the volume)
+#  - volume keys (115 up, 114 down): capstan-audio-route, 1 step on press,
+#    then a hold repeat of 2 steps per 100 ms after a 250 ms delay
+#  - power held >= 1.5 s: long-press -> wake the screen if off, then
+#    org.capstan.Shell.ShowPowerMenu. capstan-input builds no menu; capstan-shell
+#    shows the confirm UI and calls capstan-sys power ... --confirm. With hold
+#    ON: a 'hold' event (value true) is written to osd.event instead, since
+#    touch is grabbed. 0.8-1.5 s: nothing.
+#  - SIGRTMIN+1: screen off if on (idempotent; used by the capstan-sys screen timeout)
+#  - SIGRTMIN+2: screen on if off (idempotent; capstan-sys `display mode active`, e.g. a headphone plug), handled
+#    at once by this resident daemon: DPMS On ~60 ms after the signal instead of ~0.36 s for a `capstan-input on`
+#    CLI launch (Python start-up + compiling this file), and the touchscreen is released in the same pass instead of
+#    at the next 2 s tick (0.1.0-8). Signals wake the select loop through a wakeup pipe (before 0.1.0-8 a signal
+#    waited for the next tick: SIGRTMIN+1 was handled 1.45 s after capstan-sys sent it). The daemon's pid is in
+#    /run/capstan/input.pid.
+#  - hold on + any gpio key: wake the screen if off and emit a 'hold' event (value true)
+#  - media keys (164 play/pause, 163 next, 165 prev) and hold-switch changes
+#    write an atomic event to /run/capstan/osd.event (see INPUT.md)
+#  - edge swipes (screen on, hold off, not locked): read cyttsp5_mt without
+#    EVIOCGRAB so apps keep normal touch. Coordinates follow the compositor's
+#    monitor transform. Top-edge swipe down -> org.capstan.Shell.OpenShade;
+#    bottom-edge swipe up -> org.capstan.Shell.GoHome. Lock state is
+#    org.capstan.Shell.IsLocked (LockActive mirrors it). Thresholds in
+#    /etc/capstan/input.conf.
+# No dependencies beyond the Python standard library. Runs as root.
+# Test hooks: SIGUSR1 = simulated short power tap, SIGUSR2 = simulated long press,
+#             SIGRTMIN+1 = screen off request, SIGRTMIN+2 = screen on request.
+#             --emit-test [kind] [hold-value] writes one OSD event and exits.
+import array
+import configparser
+import errno
+import fcntl
+import glob
+import json
+import os
+import pwd
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+EVIOCGRAB = 0x40044590
+EV_FMT = "llHHi"
+EV_SIZE = struct.calcsize(EV_FMT)
+EV_KEY = 1
+KEY_POWER = 116
+KEY_VOLUMEUP = 115
+KEY_VOLUMEDOWN = 114
+KEY_NEXT = 163
+KEY_PLAYPAUSE = 164
+KEY_PREV = 165
+MEDIA_KEYS = (KEY_NEXT, KEY_PLAYPAUSE, KEY_PREV)
+VOL_SOCK = "/run/capstan/audio.sock"
+OSD_DIR = "/run/capstan"
+OSD_FILE = OSD_DIR + "/osd.event"
+OSD_TMP = OSD_DIR + "/.osd.event.tmp"
+OSD_SEQ_FILE = "/var/lib/capstan/osd.seq"
+MPD_HOST, MPD_PORT = "127.0.0.1", 6600
+MPD_TIMEOUT_S = 0.15
+VOL_REPEAT_DELAY_S = 0.25
+VOL_REPEAT_EVERY_S = 0.10
+VOL_REPEAT_STEPS = 2
+
+DEV_KEYS = "gpio-keys"
+DEV_POWER = "30370000.snvs:snvs-powerkey"   # absent on a kernel without SNVS: tolerated
+# evdev names in order of preference: Sony's 5.4 driver, then upstream cyttsp5 (6.18)
+DEV_TOUCH = ("cyttsp5_mt", "cyttsp5")
+
+HOLD_STATE = "/sys/bus/platform/devices/hold_switch/state"
+DRM_DPMS = glob.glob("/sys/class/drm/card*-DSI-1/dpms")
+DRM_DPMS = DRM_DPMS[0] if DRM_DPMS else "/sys/class/drm/card0-DSI-1/dpms"
+BL_DIR = (glob.glob("/sys/class/backlight/*") or ["/sys/class/backlight/pwm_backlight"])[0]
+USER_CONF = "/etc/capstan/user.conf"   # CAPSTAN_USER=<name>, written at image build (capstan-base default: z1d0v)
+
+
+def session_user():
+    """(name, uid, gid, home) of the Capstan session user from /etc/capstan/user.conf (default: z1d0v)."""
+    name = "z1d0v"
+    try:
+        with open(USER_CONF) as fh:
+            for line in fh:
+                key, _, val = line.strip().partition("=")
+                if key == "CAPSTAN_USER" and val.strip():
+                    name = val.strip().strip('"')
+    except OSError:
+        pass
+    try:
+        pw = pwd.getpwnam(name)
+        return name, pw.pw_uid, pw.pw_gid, pw.pw_dir
+    except KeyError:
+        return name, 1000, 1000, f"/home/{name}"
+
+
+HYPR_USER, HYPR_UID, HYPR_GID, HYPR_HOME = session_user()
+SIG_SCREEN_OFF = signal.SIGRTMIN + 1
+SIG_SCREEN_ON = signal.SIGRTMIN + 2
+PID_FILE = "/run/capstan/input.pid"   # read by capstan-sys (0.1.0-28) to signal SIGRTMIN+1/+2 without systemctl
+RUNTIME = f"/run/user/{HYPR_UID}"
+
+TAP_MAX_S = 0.8        # tap: released before this -> toggle
+LONG_MIN_S = 1.5       # long press: fires on a timer while still held
+SETTLE_S = 0.5         # ignore power presses until this long after a transition ENDS
+NOTICE_MS = 1500
+NOTICE_GAP_S = 1.0     # do not stack "Hold ON" notices
+TICK_S = 2.0
+TICK_SCREEN_OFF_S = 10.0  # panel off: no sway IPC on the tick, only a sysfs look (a panel lit by someone else)
+
+
+# --- edge-swipe gestures (system-wide, no EVIOCGRAB) ---
+# Thresholds and debug are read from /etc/capstan/input.conf (defaults below).
+# Coordinates are mapped through the current compositor monitor transform so
+# "top" and "bottom" follow the screen, not the panel.
+
+CONFIG_PATH = "/etc/capstan/input.conf"
+
+EV_SYN = 0
+EV_ABS = 3
+SYN_REPORT = 0
+ABS_MT_SLOT = 0x2F
+ABS_MT_POSITION_X = 0x35
+ABS_MT_POSITION_Y = 0x36
+ABS_MT_TRACKING_ID = 0x39
+BTN_TOUCH = 0x14A
+
+# EVIOCGABS(abs) = _IOR('E', 0x40+abs, sizeof(struct input_absinfo)=24)
+def _EVIOCGABS(code):
+    return (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + code)
+
+
+class GestureConfig:
+    """Edge-swipe thresholds, in post-transform panel pixels and milliseconds."""
+
+    def __init__(self):
+        self.edge_px = 28
+        self.travel_px = 120
+        self.max_ms = 700
+        self.axis_ratio = 2.0
+        self.panel_w = 720
+        self.panel_h = 1280
+        self.debug = False
+        self.pull_socket = True     # stream top-edge drags to capstan-shell's shade-pull.sock
+        self.path = CONFIG_PATH
+
+    def load(self, path=None):
+        path = path if path is not None else self.path
+        self.path = path
+        if not path or not os.path.isfile(path):
+            return self
+        cfg = configparser.ConfigParser()
+        try:
+            cfg.read(path)
+        except (configparser.Error, OSError) as e:
+            log(f"gesture config {path}: {e}; using defaults")
+            return self
+        sec = "gestures" if cfg.has_section("gestures") else cfg.default_section
+        def _int(key, cur):
+            if not cfg.has_option(sec, key):
+                return cur
+            try:
+                v = int(cfg.get(sec, key))
+                return v if v >= 0 else cur
+            except ValueError:
+                log(f"gesture config: bad {key!r}; keeping {cur}")
+                return cur
+        def _float(key, cur):
+            if not cfg.has_option(sec, key):
+                return cur
+            try:
+                v = float(cfg.get(sec, key))
+                return v if v > 0 else cur
+            except ValueError:
+                log(f"gesture config: bad {key!r}; keeping {cur}")
+                return cur
+        self.edge_px = _int("edge_px", self.edge_px)
+        self.travel_px = _int("travel_px", self.travel_px)
+        self.max_ms = _int("max_ms", self.max_ms)
+        self.axis_ratio = _float("axis_ratio", self.axis_ratio)
+        self.panel_w = _int("panel_w", self.panel_w) or self.panel_w
+        self.panel_h = _int("panel_h", self.panel_h) or self.panel_h
+        if cfg.has_option(sec, "pull_socket"):
+            self.pull_socket = cfg.get(sec, "pull_socket").strip().lower() not in ("0", "false", "no", "off")
+        if cfg.has_option(sec, "debug"):
+            self.debug = cfg.get(sec, "debug").strip().lower() in ("1", "true", "yes", "on")
+        if os.environ.get("CAPSTAN_INPUT_DEBUG", "").strip() in ("1", "true", "yes", "on"):
+            self.debug = True
+        return self
+
+
+def log_debug(cfg, *a):
+    # journald maps a leading <7> to debug priority (see sd-daemon).
+    # When cfg.debug is set, also print a plain line for `journalctl` without -p.
+    msg = " ".join(str(x) for x in a)
+    log("<7>gesture " + msg)
+    if cfg and cfg.debug:
+        log("gesture", msg)
+
+
+def evdev_abs_range(fd, code):
+    """Return (minimum, maximum) for an evdev ABS axis, or None."""
+    buf = array.array("i", [0] * 6)
+    try:
+        fcntl.ioctl(fd, _EVIOCGABS(code), buf)
+    except OSError as e:
+        log(f"EVIOCGABS({code}) failed: {e}")
+        return None
+    return int(buf[1]), int(buf[2])
+
+
+def scale_axis(v, vmin, vmax, out_max):
+    if vmax <= vmin:
+        return int(v)
+    if v <= vmin:
+        return 0
+    if v >= vmax:
+        return int(out_max)
+    return int(round((v - vmin) * out_max / (vmax - vmin)))
+
+
+def map_to_screen(x, y, panel_w, panel_h, transform):
+    """Map a panel-space point through a Hyprland/wlroots monitor transform.
+
+    Transform is the Wayland output transform (0 normal, 1=90° CCW, 2=180,
+    3=270° CCW, 4-7 flipped variants). Returns (sx, sy, screen_w, screen_h).
+    """
+    tr = int(transform) & 7
+    w, h = panel_w, panel_h
+    if tr == 0:
+        sx, sy = x, y
+    elif tr == 1:      # 90° counter-clockwise
+        sx, sy = y, w - 1 - x
+    elif tr == 2:      # 180°
+        sx, sy = w - 1 - x, h - 1 - y
+    elif tr == 3:      # 270° counter-clockwise
+        sx, sy = h - 1 - y, x
+    elif tr == 4:      # flipped (mirror X)
+        sx, sy = w - 1 - x, y
+    elif tr == 5:      # flipped + 90
+        sx, sy = y, x
+    elif tr == 6:      # flipped + 180
+        sx, sy = x, h - 1 - y
+    else:             # flipped + 270
+        sx, sy = h - 1 - y, w - 1 - x
+    if tr in (1, 3, 5, 7):
+        return sx, sy, h, w
+    return sx, sy, w, h
+
+
+def parse_hypr_transform(text, default_tr=0):
+    """Read the DSI-1 (else focused) monitor transform from `hyprctl monitors -j` text, or from
+    capstan-compositor's normalised outputs list (the same name/transform/focused keys)."""
+    if isinstance(text, list):
+        mons = text
+    else:
+        try:
+            mons = json.loads(text or "")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return default_tr
+    if not isinstance(mons, list) or not mons:
+        return default_tr
+    mon = None
+    for m in mons:
+        if isinstance(m, dict) and m.get("name") == "DSI-1":
+            mon = m
+            break
+    if mon is None:
+        mon = next((m for m in mons if isinstance(m, dict) and m.get("focused")), mons[0])
+    if not isinstance(mon, dict):
+        return default_tr
+    try:
+        return int(mon.get("transform") or 0) & 7
+    except (TypeError, ValueError):
+        return default_tr
+
+
+# Actions returned by the recognizer (D-Bus method names).
+GESTURE_OPEN_SHADE = "OpenShade"
+
+
+class PullSink:
+    """Finger-following shade pull: datagrams to capstan-shell's shade-pull.sock.
+
+    Protocol (capstan-shell >= 0.1.0-25, faststart HANDOFF.md): ASCII "v1 <phase> <x> <y>\n",
+    phase = begin | move | end | cancel, x/y in screen px. SOCK_DGRAM, MSG_DONTWAIT, no reply.
+    send() returns False when the socket is missing/refused, so the caller falls back to OpenShade.
+    Disable with [gestures] pull_socket = off in input.conf or CAPSTAN_SHADE_PULL=off.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.sock = None
+        self.sent = 0
+        self.dropped = 0
+        self.last_err = None
+
+    def send(self, phase, x, y):
+        msg = f"v1 {phase} {int(x)} {int(y)}\n".encode("ascii")
+        try:
+            if self.sock is None:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC)
+            self.sock.sendto(msg, socket.MSG_DONTWAIT, self.path)
+            self.sent += 1
+            self.last_err = None
+            return True
+        except BlockingIOError:
+            self.dropped += 1          # socket full: drop this report, the next one supersedes it
+            return True
+        except OSError as e:
+            if self.last_err != e.errno:
+                log(f"shade-pull: {self.path}: {e.strerror or e} (falling back to OpenShade)")
+                self.last_err = e.errno
+            return False
+
+
+GESTURE_GO_HOME = "GoHome"
+
+
+class GestureRecognizer:
+    """Single-finger edge-swipe state machine. Feed evdev (type, code, value, ts).
+
+    Fires once when the travel threshold is crossed (does not wait for lift).
+    A second finger cancels the gesture. hold / screen-off / locked skip fires.
+    """
+
+    def __init__(self, cfg=None, pull=None):
+        self.cfg = cfg or GestureConfig()
+        self.pull = pull         # PullSink-like (send(phase, x, y) -> bool) or None
+        self.transform = 0
+        self.xmin, self.xmax = 0, 719
+        self.ymin, self.ymax = 0, 1279
+        self.reset()
+
+    def cancel_pull(self, why=""):
+        """Send cancel for a live pull (second finger, hold, lock, screen off, reset)."""
+        if self.pulling and self.pull is not None:
+            x = self.last_sx if self.last_sx is not None else 0
+            y = self.last_sy if self.last_sy is not None else 0
+            self.pull.send("cancel", x, y)
+            log_debug(self.cfg, f"pull cancel {why}")
+        self.pulling = False
+
+    def reset(self):
+        if getattr(self, "pulling", False):
+            self.cancel_pull("reset")
+        self.slot = 0
+        self.slots = {}          # slot -> {tid, x, y, have_x, have_y}
+        self.fingers = set()     # slots with a live tracking id
+        self.state = "idle"      # idle | tracking | done | multi
+        self.kind = None         # "top" | "bottom"
+        self.start_sx = self.start_sy = None
+        self.start_ts = None
+        self.start_mono = None
+        self.fired = False
+        self.pulling = False     # a top-edge contact is being streamed to shade-pull.sock
+        self.last_sx = self.last_sy = None
+
+    def set_transform(self, transform):
+        self.transform = int(transform) & 7
+
+    def set_abs_range(self, xmin, xmax, ymin, ymax):
+        if xmax > xmin and ymax > ymin:
+            self.xmin, self.xmax = int(xmin), int(xmax)
+            self.ymin, self.ymax = int(ymin), int(ymax)
+            # Keep cfg.panel_* as the composed size; evdev range *is* the panel
+            # on this hardware (0..719 x 0..1279). If the range ever differs,
+            # we still scale into cfg.panel_w/h.
+            if self.xmax - self.xmin + 1 == self.cfg.panel_w and \
+               self.ymax - self.ymin + 1 == self.cfg.panel_h:
+                pass
+            else:
+                # Unusual range: still scale into the configured panel size.
+                pass
+
+    def deadline_mono(self):
+        if self.state == "tracking" and self.start_mono is not None and not self.pulling:
+            return self.start_mono + (self.cfg.max_ms / 1000.0)
+        return None
+
+    def _slot(self, n):
+        s = self.slots.get(n)
+        if s is None:
+            s = {"tid": -1, "x": 0, "y": 0, "have_x": False, "have_y": False}
+            self.slots[n] = s
+        return s
+
+    def _to_screen(self, x, y):
+        px = scale_axis(x, self.xmin, self.xmax, self.cfg.panel_w - 1)
+        py = scale_axis(y, self.ymin, self.ymax, self.cfg.panel_h - 1)
+        return map_to_screen(px, py, self.cfg.panel_w, self.cfg.panel_h, self.transform)
+
+    def _edge_kind(self, sx, sy, sw, sh):
+        edge = self.cfg.edge_px
+        if sy <= edge:
+            return "top"
+        if sy >= sh - 1 - edge:
+            return "bottom"
+        return None
+
+    def _qualify(self, sx, sy, ts):
+        if self.start_sx is None or self.start_ts is None:
+            return None
+        dx = sx - self.start_sx
+        dy = sy - self.start_sy
+        dt_ms = (ts - self.start_ts) * 1000.0
+        if dt_ms > self.cfg.max_ms:
+            return "timeout"
+        adx, ady = abs(dx), abs(dy)
+        if ady < self.cfg.travel_px:
+            return None
+        if ady <= self.cfg.axis_ratio * adx:
+            return "diagonal"
+        if self.kind == "top" and dy >= self.cfg.travel_px:
+            return GESTURE_OPEN_SHADE
+        if self.kind == "bottom" and dy <= -self.cfg.travel_px:
+            return GESTURE_GO_HOME
+        # Travelled far enough but the wrong way (e.g. up from the top edge).
+        return "wrong-way"
+
+    def _cancel(self, why, cfg_log=True):
+        self.cancel_pull(why)
+        if cfg_log and self.state in ("tracking", "pending"):
+            log_debug(self.cfg, f"cancel {why} kind={self.kind}")
+        self.state = "multi" if why == "multi" else "done"
+        self.kind = None
+
+    def check_timeout(self, now_mono):
+        """Expire a still-open swipe if no further events arrived in time."""
+        if self.state != "tracking" or self.start_mono is None or self.pulling:
+            return None
+        if now_mono - self.start_mono <= self.cfg.max_ms / 1000.0:
+            return None
+        log_debug(self.cfg, "reject timeout (idle)")
+        self.state = "done"
+        return None
+
+    def feed(self, events, hold=False, screen_on=True, locked=False, now_mono=None):
+        """Process a batch of evdev events. Returns a list of action names."""
+        fired = []
+        blocked = (not screen_on) or hold or locked
+        for ev in events:
+            t, c, v, ts = ev[0], ev[1], ev[2], ev[3]
+            action = self._one(t, c, v, ts, blocked, now_mono)
+            if action in (GESTURE_OPEN_SHADE, GESTURE_GO_HOME):
+                fired.append(action)
+        return fired
+
+    def _one(self, t, c, v, ts, blocked, now_mono):
+        if t == EV_ABS and c == ABS_MT_SLOT:
+            self.slot = int(v)
+            return None
+        if t == EV_ABS and c == ABS_MT_TRACKING_ID:
+            return self._tracking(int(v), ts, blocked)
+        if t == EV_ABS and c == ABS_MT_POSITION_X:
+            s = self._slot(self.slot)
+            s["x"], s["have_x"] = int(v), True
+            return None
+        if t == EV_ABS and c == ABS_MT_POSITION_Y:
+            s = self._slot(self.slot)
+            s["y"], s["have_y"] = int(v), True
+            return None
+        if t == EV_SYN and c == SYN_REPORT:
+            return self._report(ts, blocked, now_mono)
+        return None
+
+    def _tracking(self, tid, ts, blocked):
+        s = self._slot(self.slot)
+        if tid >= 0:
+            s["tid"] = tid
+            s["have_x"] = s["have_y"] = False
+            already = len(self.fingers)
+            is_new_slot = self.slot not in self.fingers
+            self.fingers.add(self.slot)
+            if is_new_slot and already >= 1:
+                # A second finger landed. Cancel any in-progress swipe.
+                self._cancel("multi")
+                return None
+            if self.state in ("done", "multi"):
+                # First finger of a new contact after a previous gesture: wait
+                # for all-up, unless we were in done *and* fingers had gone idle.
+                # If state is done and this is a new first finger (already==0),
+                # start fresh.
+                if already == 0 and self.state == "done":
+                    self.state = "idle"
+                else:
+                    return None
+            # Defer start (kind, position) until SYN_REPORT so x/y are in this frame.
+            if self.state == "idle":
+                self.state = "pending"
+            return None
+        # Lift
+        s["tid"] = -1
+        s["have_x"] = s["have_y"] = False
+        self.fingers.discard(self.slot)
+        if not self.fingers and self.pulling:
+            self.pull.send("end", self.last_sx, self.last_sy)
+            log_debug(self.cfg, f"pull end at ({self.last_sx},{self.last_sy})")
+            self.pulling = False
+        if not self.fingers:
+            self.state = "idle"
+            self.kind = None
+            self.start_sx = self.start_sy = self.start_ts = self.start_mono = None
+            self.fired = False
+        return None
+
+    def _report(self, ts, blocked, now_mono):
+        if self.state == "multi":
+            return None
+        if self.state == "pending":
+            if blocked:
+                self.state = "done"
+                log_debug(self.cfg, "skip (hold/lock/screen-off) at start")
+                return None
+            # Need a position for the live finger.
+            if not self.fingers:
+                self.state = "idle"
+                return None
+            slot = next(iter(self.fingers))
+            s = self._slot(slot)
+            if not (s["have_x"] and s["have_y"]):
+                return None
+            sx, sy, sw, sh = self._to_screen(s["x"], s["y"])
+            kind = self._edge_kind(sx, sy, sw, sh)
+            if kind is None:
+                log_debug(self.cfg, f"reject outside-band start=({sx},{sy})")
+                self.state = "done"
+                return None
+            self.kind = kind
+            self.start_sx, self.start_sy, self.start_ts = sx, sy, ts
+            self.start_mono = now_mono if now_mono is not None else time.monotonic()
+            self.state = "tracking"
+            self.fired = False
+            self.last_sx, self.last_sy = sx, sy
+            log_debug(self.cfg, f"start {kind} at ({sx},{sy})")
+            if kind == "top" and self.pull is not None and self.pull.send("begin", sx, sy):
+                self.pulling = True     # the shell owns this gesture; never OpenShade for it
+            return None
+        if self.state != "tracking" or self.fired:
+            return None
+        if blocked:
+            self._cancel("blocked")
+            return None
+        if not self.fingers:
+            self.state = "idle"
+            return None
+        slot = next(iter(self.fingers))
+        s = self._slot(slot)
+        if not (s["have_x"] and s["have_y"]):
+            return None
+        sx, sy, sw, sh = self._to_screen(s["x"], s["y"])
+        if self.pulling:
+            self.last_sx, self.last_sy = sx, sy
+            self.pull.send("move", sx, sy)
+            return None
+        verdict = self._qualify(sx, sy, ts)
+        if verdict is None:
+            return None
+        if verdict in (GESTURE_OPEN_SHADE, GESTURE_GO_HOME):
+            dt_ms = (ts - self.start_ts) * 1000.0
+            log_debug(self.cfg, f"fire {verdict} start=({int(self.start_sx)},{int(self.start_sy)}) "
+                      f"end=({sx},{sy}) dt_ms={dt_ms:.0f}")
+            self.fired = True
+            self.state = "done"
+            return verdict
+        log_debug(self.cfg, f"reject {verdict} start=({int(self.start_sx)},{int(self.start_sy)}) "
+                  f"end=({sx},{sy})")
+        self.state = "done"
+        return None
+
+# --- D-Bus client for org.capstan.Shell on the session user's bus ---
+SHELL_BUS_NAME = "org.capstan.Shell"
+SHELL_OBJECT_PATH = "/org/capstan/Shell"
+SHELL_IFACE = "org.capstan.Shell"
+SHELL_LOCK_CACHE_S = 0.25
+DBUS_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "XDG_RUNTIME_DIR": RUNTIME,
+    "DBUS_SESSION_BUS_ADDRESS": f"unix:path={RUNTIME}/bus",
+    "HOME": HYPR_HOME,
+    "USER": HYPR_USER,
+}
+
+
+SHADE_PULL_SOCK = os.path.join(RUNTIME, "capstan", "shade-pull.sock")
+
+
+def make_pull_sink(gcfg):
+    if os.environ.get("CAPSTAN_SHADE_PULL", "").lower() in ("off", "0", "no") or \
+            not getattr(gcfg, "pull_socket", True):
+        log("shade-pull: off (OpenShade at travel_px)")
+        return None
+    log(f"shade-pull: {SHADE_PULL_SOCK} (finger-following when the shell listens)")
+    return PullSink(SHADE_PULL_SOCK)
+
+
+def _session_dbus(args, timeout=1.0):
+    """Run dbus-send/busctl as the session user. Returns (rc, stdout, stderr)."""
+    env = dict(DBUS_ENV)
+    try:
+        r = subprocess.run(args, env=env, user=HYPR_UID, group=HYPR_GID,
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        return 1, "", str(e)
+
+
+class ShellClient:
+    """Session-bus calls to capstan-shell (org.capstan.Shell only)."""
+
+    def __init__(self):
+        self._lock_ok = None          # None = not yet probed; True/False after IsLocked
+        self._locked_cache = False
+        self._locked_cache_mono = 0.0
+
+    def probe(self):
+        """Confirm IsLocked answers and log the bus target (once at start)."""
+        locked = self.is_locked(force=True)
+        if self._lock_ok:
+            log(f"shell: target {SHELL_BUS_NAME} at {SHELL_OBJECT_PATH} "
+                f"(interface {SHELL_IFACE}); IsLocked={str(locked).lower()}")
+        else:
+            log(f"shell: target {SHELL_BUS_NAME} at {SHELL_OBJECT_PATH} "
+                f"(interface {SHELL_IFACE}); IsLocked did not answer")
+        return self._lock_ok
+
+    def is_locked(self, force=False, cache_s=SHELL_LOCK_CACHE_S):
+        """Return org.capstan.Shell.IsLocked(); cached briefly to avoid a
+        D-Bus round-trip on every touch event. Also caches failures with a
+        short backoff so a missing/starting shell never causes a fork storm."""
+        now = time.monotonic()
+        if not force and self._locked_cache_mono > 0.0:
+            ttl = cache_s if self._lock_ok else max(cache_s, 2.0)
+            if (now - self._locked_cache_mono) < ttl:
+                return self._locked_cache
+        rc, out, err = _session_dbus([
+            "dbus-send", "--session", "--type=method_call", "--print-reply",
+            "--dest=" + SHELL_BUS_NAME, SHELL_OBJECT_PATH,
+            SHELL_IFACE + ".IsLocked",
+        ])
+        text = (out + "\n" + err).lower()
+        self._locked_cache_mono = now
+        if rc != 0:
+            self._lock_ok = False
+            self._locked_cache = False
+            return False
+        self._lock_ok = True
+        # dbus-send prints: boolean true / boolean false (sometimes inside a variant)
+        self._locked_cache = "boolean true" in text
+        return self._locked_cache
+
+    def call(self, method):
+        """Call org.capstan.Shell.<method>. Returns 'ok' or 'error'."""
+        rc, out, err = _session_dbus([
+            "dbus-send", "--session", "--type=method_call", "--print-reply",
+            "--dest=" + SHELL_BUS_NAME, SHELL_OBJECT_PATH,
+            SHELL_IFACE + "." + method,
+        ])
+        if rc == 0:
+            return "ok"
+        return "error"
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def wr(path, val):
+    try:
+        with open(path, "w") as f:
+            f.write(str(val))
+        return True
+    except OSError as e:
+        log(f"write {path}={val} failed: {e}")
+        return False
+
+
+def load_osd_seq():
+    try:
+        return int(rd(OSD_SEQ_FILE, "0") or "0")
+    except ValueError:
+        return 0
+
+
+def save_osd_seq(seq):
+    tmp = f"{OSD_SEQ_FILE}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(OSD_SEQ_FILE), exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.write(fd, f"{seq}\n".encode())
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, OSD_SEQ_FILE)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        log(f"persist osd seq failed: {e}")
+
+
+def emit_osd(kind, value=None, seq=None, extra=None):
+    """Write one JSON event to /run/capstan/osd.event (tmp + rename, mode 0644)."""
+    if seq is None:
+        seq = load_osd_seq() + 1
+    obj = {"seq": int(seq), "ts": int(time.time() * 1000), "kind": kind}
+    if kind == "hold":
+        obj["value"] = bool(value)
+    elif value is not None:
+        obj["value"] = value
+    if extra:
+        obj.update(extra)
+    data = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+    os.makedirs(OSD_DIR, exist_ok=True)
+    fd = os.open(OSD_TMP, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(OSD_TMP, OSD_FILE)
+    os.chmod(OSD_FILE, 0o644)
+    save_osd_seq(obj["seq"])
+    return obj
+
+
+def mpd_state():
+    """Return MPD 'play'/'pause'/'stop', or None if it cannot be reached quickly.
+
+    MPD on this kernel is loopback TCP only (Unix sockets hit EINVAL on chmod).
+    """
+    try:
+        s = socket.create_connection((MPD_HOST, MPD_PORT), MPD_TIMEOUT_S)
+        try:
+            s.settimeout(MPD_TIMEOUT_S)
+            buf = b""
+            while b"\n" not in buf:
+                chunk = s.recv(256)
+                if not chunk:
+                    break
+                buf += chunk
+            if not buf.startswith(b"OK"):
+                return None
+            s.sendall(b"status\n")
+            buf = b""
+            while True:
+                chunk = s.recv(1024)
+                if not chunk:
+                    break
+                buf += chunk
+                if b"\nOK\n" in buf or buf.endswith(b"OK\n") or len(buf) > 8192:
+                    break
+        finally:
+            s.close()
+        for line in buf.decode(errors="replace").splitlines():
+            if line.startswith("state: "):
+                st = line[7:].strip()
+                if st in ("play", "pause", "stop"):
+                    return st
+    except OSError:
+        return None
+    return None
+
+
+def stream_state(status_glob="/run/user/*/capstan-stream/stream.json"):
+    """Return 'play' or 'pause' if an active capstan-stream daemon is running, else None."""
+    for st_path in glob.glob(status_glob):
+        try:
+            with open(st_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not data.get("active"):
+                continue
+            pid = int(data.get("pid") or 0)
+            if pid <= 0:
+                continue
+            try:
+                os.kill(pid, 0)
+            except PermissionError:
+                pass
+            except OSError:
+                continue
+            st = str(data.get("state") or "").lower()
+            if st in ("playing", "buffering"):
+                return "play"
+            if st == "paused":
+                return "pause"
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
+
+
+def play_pause_kind():
+    """Map a play/pause key to an OSD kind.
+
+    The key is a toggle. Check an active capstan-stream daemon first, then MPD,
+    and report the *intended* resulting state (play -> pause, pause/stop -> play).
+    If neither can be queried, report 'play' and leave the OSD to show a generic cue.
+    """
+    st = stream_state() or mpd_state()
+    if st == "play":
+        return "pause"
+    if st in ("pause", "stop"):
+        return "play"
+    return "play"
+
+
+def find_event(name):
+    """/dev/input/eventN of the device called @name (a str, or a tuple: first name present wins)."""
+    names = (name,) if isinstance(name, str) else tuple(name)
+    found = {}
+    for d in sorted(glob.glob("/sys/class/input/event*")):
+        n = rd(d + "/device/name")
+        if n in names and n not in found:
+            found[n] = "/dev/input/" + os.path.basename(d)
+    for n in names:
+        if n in found:
+            return found[n]
+    return None
+
+
+class Dev:
+    def __init__(self, name):
+        self.name, self.fd, self.path, self.grabbed = name, None, None, False
+        self.missing_logged = False
+        self.label = name if isinstance(name, str) else "|".join(name)   # for logs: the name actually opened
+
+    def open(self):
+        if self.fd is not None:
+            return True
+        p = find_event(self.name)
+        if not p:
+            if not self.missing_logged:         # e.g. no power key on a kernel without SNVS
+                log(f"{self.label}: no such input device yet; retrying every tick")
+                self.missing_logged = True
+            return False
+        self.missing_logged = False
+        try:
+            self.fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            self.path, self.grabbed = p, False
+            self.label = rd(f"/sys/class/input/{os.path.basename(p)}/device/name") or self.label
+            log(f"opened {self.label} at {p}")
+            return True
+        except OSError as e:
+            log(f"open {p} ({self.label}) failed: {e}")
+            return False
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        self.fd, self.grabbed = None, False
+
+    def grab(self, on):
+        on = bool(on)
+        if self.fd is None and not self.open():
+            return False
+        if self.grabbed == on:
+            return True
+        try:
+            fcntl.ioctl(self.fd, EVIOCGRAB, 1 if on else 0)
+            self.grabbed = on
+            log(f"{'grabbed' if on else 'released'} {self.label}")
+            return True
+        except OSError as e:
+            log(f"EVIOCGRAB({int(on)}) on {self.label} failed: {e}")
+            if e.errno == errno.ENODEV:
+                self.close()
+            return False
+
+    def read(self):
+        """Return a list of (type, code, value, realtime_ts); [] if nothing; None if the device vanished."""
+        out = []
+        while True:
+            try:
+                buf = os.read(self.fd, EV_SIZE * 64)
+            except BlockingIOError:
+                return out
+            except OSError as e:
+                log(f"read {self.label} failed: {e}; will reopen")
+                self.close()
+                return None
+            if not buf:
+                return out
+            for i in range(0, len(buf) - EV_SIZE + 1, EV_SIZE):
+                sec, usec, t, c, v = struct.unpack_from(EV_FMT, buf, i)
+                ts = sec + usec / 1e6
+                if abs(ts - time.time()) > 30:     # clock jump: fall back to "now"
+                    ts = time.time()
+                out.append((t, c, v, ts))
+
+
+# ---------- screen ----------
+
+def load_compositor():
+    """capstan-compositor (capstan-session) imported in-process: no interpreter start per call, and every IPC
+    call has its own timeout. The repository copy is used when running from a checkout."""
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.environ.get("CAPSTAN_COMPOSITOR_PY"), "/usr/bin/capstan-compositor",
+                 os.path.join(here, "..", "capstan-session", "capstan-compositor")):
+        if path and os.path.isfile(path):
+            try:
+                loader = importlib.machinery.SourceFileLoader("capstan_compositor", path)
+                spec = importlib.util.spec_from_loader("capstan_compositor", loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                return mod
+            except Exception as e:  # a broken helper must not stop the input daemon
+                log(f"capstan-compositor {path}: {e}")
+    return None
+
+
+COMP = load_compositor()
+# Every compositor call is bounded so a wedged compositor cannot hang the input daemon.
+COMPOSITOR_TIMEOUT_S = 2
+
+
+def compositor():
+    """The running compositor (sway or Hyprland) as a capstan-compositor backend, or None."""
+    if COMP is None:
+        return None
+    try:
+        return COMP.connect(user=str(HYPR_UID), timeout=COMPOSITOR_TIMEOUT_S)
+    except Exception as e:
+        log(f"compositor lookup failed: {e}")
+        return None
+
+
+def compositor_id():
+    """A short description of the running compositor for the log (backend and socket)."""
+    b = compositor()
+    if b is None:
+        return None
+    return f"{b.name}:{getattr(b, 'sig', None) or os.path.basename(getattr(b, 'sock', '') or '')}"
+
+
+def compositor_call(what, fn):
+    b = compositor()
+    if b is None:
+        log(f"{what}: no compositor is answering")
+        return None
+    try:
+        return fn(b)
+    except Exception as e:
+        log(f"{what} ({b.name}) failed: {e}")
+        return None
+
+
+def notify(text, ms=NOTICE_MS):
+    ok = compositor_call("notice", lambda b: b.notify(text, ms))
+    log(f"notice {text!r}: {ok!r}")
+    return bool(ok)
+
+
+def screen_is_on():
+    return rd(DRM_DPMS, "On") == "On" and rd(BL_DIR + "/bl_power", "0") == "0"
+
+
+# Screen-on timing (sway). On the AM2 the first power-on commit after a DPMS off always fails inside sway/wlroots
+# (17 Nov 2026, 16:20 WET, drm.debug 0x16: the kernel accepts both atomic checks but no commit ioctl follows; sway
+# logs only "Backend commit failed", wlroots no "Atomic commit failed", so the commit is dropped before the ioctl;
+# `output DSI-1 power on` and `output * power on` behave the same, 3/3 each). An identical second command works.
+# DRM DPMS only reads On once the blocking modeset has finished (~0.39 s after the command), so waiting on DPMS cannot
+# tell a failed attempt from a slow one: 0.1.0-3 waited 0.15 s and re-sent, DPMS On at +0.60 s, lit at +0.90 s.
+# sway runs an output command from a 10 ms timer after the IPC reply and is single-threaded, so asking sway for its
+# outputs SWAY_APPLY_S later answers it: power true (the reply waits for an in-flight modeset) or still false (that
+# attempt failed, re-send now). If sway cannot be asked, the old DPMS-timed schedule is used.
+# Hyprland keeps a single 1 s wait before its retry: a dpms dispatch to a panel that is already on blanks it.
+POLL_S = 0.02
+SWAY_ON_SCHEDULE = (0.15, 0.6, 1.0)    # fallback: seconds to wait for DRM DPMS On after attempts 1, 2, 3
+SWAY_APPLY_S = 0.03                    # ask sway this long after a power-on command (its modeset timer is 10 ms)
+SWAY_ON_TRIES = 4                      # power-on commands confirmed through sway's outputs
+SWAY_ON_WAIT_S = 1.0                   # DRM DPMS On after sway reports the output powered
+HYPR_ON_SCHEDULE = (1.0, 1.0)
+OFF_WAIT_S = 1.0
+
+
+def display_connector():
+    """The panel's DRM connector name, from the DPMS sysfs path (card0-DSI-1 -> DSI-1); DSI-1 if unknown."""
+    base = os.path.basename(os.path.dirname(DRM_DPMS))     # card0-DSI-1
+    return base.split("-", 1)[1] if base.startswith("card") and "-" in base else "DSI-1"
+
+
+def wait_dpms(on, limit):
+    """Poll DRM DPMS until it reads On (on=True) or not On (on=False), for at most limit seconds."""
+    deadline = time.monotonic() + limit
+    while True:
+        if (rd(DRM_DPMS) == "On") == on:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_S)
+
+
+def _backend_name():
+    b = compositor()
+    return getattr(b, "name", None) if b is not None else None
+
+
+def screen_on_attempts():
+    """(label, output, wait_s) for each DPMS-on attempt, for the running compositor."""
+    if _backend_name() == "hyprland":
+        return [("dpms on", None, HYPR_ON_SCHEDULE[0]), ("dpms on retry", None, HYPR_ON_SCHEDULE[1])]
+    conn = display_connector()
+    return [("dpms on", None, SWAY_ON_SCHEDULE[0]), ("dpms on retry", conn, SWAY_ON_SCHEDULE[1]),
+            ("dpms on last try", conn, SWAY_ON_SCHEDULE[2])]
+
+
+def sway_output_powered(conn):
+    """sway's own view of the panel: True once a power-on commit went through, False while the output is still off,
+    None when sway cannot be asked (no compositor, older capstan-compositor, or the connector is not listed)."""
+    outs = compositor_call("outputs", lambda b: b.outputs() if hasattr(b, "outputs") else None)
+    if not outs:
+        return None
+    for o in outs:
+        if o.get("name") == conn:
+            return bool(o.get("dpms"))
+    return None
+
+
+def sway_screen_on(t0):
+    """Sway power-on, confirmed through sway after each command and re-sent at once when it did not take. Returns
+    False, before sending anything, when sway cannot be asked, so the caller uses the DPMS-timed schedule."""
+    conn = display_connector()
+    if sway_output_powered(conn) is None:
+        return False
+    for i in range(SWAY_ON_TRIES):
+        what, output = ("dpms on", None) if i == 0 else ("dpms on retry", conn)
+        if i:
+            log(f"screen on: sway still reports {conn} off {time.monotonic() - t0:.2f}s after the first command; "
+                f"re-sending via capstan-compositor ({conn})")
+        out = compositor_call(what, lambda b, o=output: b.dpms(True, o) if o else b.dpms(True))
+        if not out:
+            log(f"compositor {what} -> {out!r}")
+        time.sleep(SWAY_APPLY_S)
+        if sway_output_powered(conn) or rd(DRM_DPMS) == "On":
+            break
+    if not wait_dpms(True, SWAY_ON_WAIT_S):
+        log(f"screen on: DRM DPMS still {rd(DRM_DPMS)!r} after {time.monotonic() - t0:.2f}s; "
+            f"last try via capstan-compositor ({conn})")
+        compositor_call("dpms on last try", lambda b: b.dpms(True, conn))
+        wait_dpms(True, SWAY_ON_SCHEDULE[2])
+    return True
+
+
+def set_screen(on, *, bl_power_fallback=False):
+    """Set screen on/off via the compositor's DPMS (sway or Hyprland).
+
+    bl_power_fallback: only for an explicit user power tap. If DPMS does
+    not take (compositor timeout or DRM still On when turning off), write
+    bl_power=4. Idle requests (SIGRTMIN+1, `capstan-input off`) must leave
+    bl_power alone so a wedged compositor cannot blank the panel.
+    Turning the screen on always restores bl_power=0 if it was left off
+    by a previous user-tap fallback, before the DPMS call, so the panel is
+    lit the moment DRM comes up.
+    """
+    # Hyprland 0.57: dispatching hl.dsp.dpms("on") while the panel is
+    # already on blanks it (bl_power=4, then DRM off). That is what
+    # darkened the panel at 15:25:23 WET during the cold-boot test, 14 s
+    # after Hyprland start — not splash handover and not the 60 s idle.
+    if on and screen_is_on():
+        log("screen on: already on, skipping dpms dispatch")
+        return True
+    want = "on" if on else "off"
+    t0 = time.monotonic()
+    if on:
+        if rd(BL_DIR + "/bl_power", "0") != "0":
+            wr(BL_DIR + "/bl_power", 0)
+        if rd(DRM_DPMS) == "On":
+            # Only the backlight was off (a user-tap bl_power fallback): lit now, and no DPMS dispatch to a
+            # panel that is already on (Hyprland blanks it).
+            attempts = []
+        elif _backend_name() == "sway" and sway_screen_on(t0):
+            attempts = []
+        else:
+            attempts = screen_on_attempts()
+        for i, (what, output, wait_s) in enumerate(attempts):
+            if i:
+                log(f"screen on: DRM DPMS still {rd(DRM_DPMS)!r} after {time.monotonic() - t0:.2f}s; "
+                    f"retrying via capstan-compositor ({output or '*'})")
+            out = compositor_call(what, lambda b, o=output: b.dpms(True, o) if o else b.dpms(True))
+            if not out:
+                log(f"compositor {what} -> {out!r}")
+            if wait_dpms(True, wait_s):
+                break
+    else:
+        out = compositor_call(f"dpms {want}", lambda b: b.dpms(False))
+        if not out:
+            log(f"compositor dpms {want} -> {out!r}")
+        if not wait_dpms(False, OFF_WAIT_S):
+            if bl_power_fallback:
+                log("screen off: compositor DPMS did not take; falling back to bl_power")
+                wr(BL_DIR + "/bl_power", 4)
+            else:
+                log("screen off: compositor DPMS did not take; leaving bl_power alone (idle is DPMS-only)")
+    ok = screen_is_on() == on
+    log(f"screen {want}: drm={rd(DRM_DPMS)} bl_power={rd(BL_DIR + '/bl_power')} "
+        f"brightness={rd(BL_DIR + '/actual_brightness')} "
+        f"bl_fallback={bl_power_fallback} in {time.monotonic() - t0:.2f}s {'OK' if ok else 'MISMATCH'}")
+    return ok
+
+
+# ---------- screen-off power (hwport 20261123, z1d0v) ----------
+# While the screen is off, slow schedutil down (rate_limit_us 500 ms) so the CPU stops hopping between
+# OPPs ~12x/s; every hop is a PCA9450 voltage write over I2C. Upscaling still works for heavy decode/DSP.
+# Also publish /run/capstan/screen ("on"/"off") so capstan-audio-route can slow its fallback poll.
+SCHED_RL = "/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us"
+SCHED_RL_SAVE = "/run/capstan/schedutil-rate-limit.orig"
+SCHED_RL_OFF_US = 500000
+SCREEN_STATE_FILE = "/run/capstan/screen"
+_screen_power_state = None
+
+
+def screen_power_hook(on):
+    global _screen_power_state
+    if on == _screen_power_state:
+        return
+    _screen_power_state = on
+    try:
+        os.makedirs("/run/capstan", exist_ok=True)
+        tmp = SCREEN_STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("on\n" if on else "off\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, SCREEN_STATE_FILE)
+    except OSError as e:
+        log(f"screen state file: {e}")
+    try:
+        with open(SCHED_RL) as f:
+            cur = int(f.read().strip())
+        if not os.path.exists(SCHED_RL_SAVE) and cur != SCHED_RL_OFF_US:
+            with open(SCHED_RL_SAVE, "w") as f:
+                f.write(f"{cur}\n")
+        if on:
+            try:
+                with open(SCHED_RL_SAVE) as f:
+                    want = int(f.read().strip())
+            except (OSError, ValueError):
+                with open("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_transition_latency") as f:
+                    want = max(1, int(f.read()) // 1000)
+        else:
+            want = SCHED_RL_OFF_US
+        if want != cur:
+            with open(SCHED_RL, "w") as f:
+                f.write(f"{want}\n")
+            log(f"screen {'on' if on else 'off'}: schedutil rate_limit_us {cur} -> {want}")
+    except (OSError, ValueError) as e:
+        log(f"schedutil rate limit: {e}")
+
+
+def write_pid_file(path=None):
+    path = path or PID_FILE
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(f"{os.getpid()}\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except OSError as e:
+        log(f"pid file: {e}")
+
+
+# ---------- daemon ----------
+
+class Daemon:
+    def __init__(self):
+        self.keys, self.power, self.touch = Dev(DEV_KEYS), Dev(DEV_POWER), Dev(DEV_TOUCH)
+        self.hold = False
+        self.screen_on = True
+        self.press_ts = None        # event timestamp (CLOCK_REALTIME) of the current press
+        self.press_mono = None      # monotonic time of that press, for the long-press timer
+        self.long_fired = False
+        self.ignore_release = False
+        self.settle_until = 0.0     # realtime; presses stamped before this are ignored
+        self.last_notice = 0.0
+        self.sig = None
+        self.pending = []
+        self.nl = None
+        self.vol_held = None        # KEY_VOLUMEUP or KEY_VOLUMEDOWN while held
+        self.vol_next = 0.0         # monotonic time of the next hold-repeat
+        self.osd_seq = load_osd_seq()
+        self.gcfg = GestureConfig().load()
+        self.gestures = GestureRecognizer(self.gcfg, pull=make_pull_sink(self.gcfg))
+        self.shell = ShellClient()
+        self.wake_r = self.wake_w = None
+
+    def open_netlink(self):
+        try:
+            s = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC, 15)
+            s.bind((0, 1))
+            self.nl = s
+        except OSError as e:
+            log(f"netlink uevent socket unavailable ({e}); polling the hold switch")
+            self.nl = None
+
+    def apply(self):
+        for d in (self.keys, self.power, self.touch):
+            d.open()
+        self.power.grab(True)                     # power is ours alone; logind ignores it anyway
+        self.keys.grab(self.hold)
+        self.touch.grab(self.hold or not self.screen_on)
+        screen_power_hook(self.screen_on)
+
+    def read_hold(self, why):
+        v = rd(HOLD_STATE, "0") == "1"
+        if v != self.hold:
+            self.hold = v
+            log(f"hold {'ON' if v else 'OFF'} ({why})")
+            if v:
+                self.vol_held = None
+                self.gestures.reset()
+            self.apply()
+            self.last_notice = time.monotonic()
+            self.osd_seq += 1
+            emit_osd("hold", value=v, seq=self.osd_seq)
+
+    def sync_screen(self):
+        on = screen_is_on()
+        sig = compositor_id()
+        if sig != self.sig:
+            log(f"compositor: {sig}")
+            self.sig = sig
+        if on != self.screen_on:
+            self.screen_on = on
+            log(f"screen state now {'on' if on else 'off'}")
+            self.apply()
+
+    def drain(self):
+        """Discard input queued while we were blocked in a transition."""
+        n = 0
+        for d in (self.power, self.keys, self.touch):
+            if d.fd is not None:
+                evs = d.read()
+                n += len(evs or [])
+        self.press_ts = self.press_mono = None
+        self.long_fired = self.ignore_release = False
+        self.gestures.reset()
+        if n:
+            log(f"discarded {n} queued input events after transition")
+
+    def transition(self, on, *, bl_power_fallback=False):
+        if not on:
+            self.screen_on = False
+            self.apply()                          # grab touch before blanking
+        set_screen(on, bl_power_fallback=bl_power_fallback)
+        self.settle_until = time.time() + SETTLE_S   # measured from transition END
+        self.drain()
+        self.sync_screen()
+        self.screen_on = screen_is_on()
+        self.apply()
+
+    def toggle(self, why):
+        if time.time() < self.settle_until:
+            log(f"toggle ignored (settling, {why})")
+            return
+        target = not screen_is_on()
+        log(f"power tap ({why}): screen -> {'on' if target else 'off'}")
+        self.transition(target, bl_power_fallback=True)
+
+    def long_press(self, why):
+        log(f"long-press ({why})")
+        if self.hold:                             # touch is grabbed under hold: a menu could not be used
+            self.osd_seq += 1
+            emit_osd("hold", value=True, seq=self.osd_seq)
+            return
+        woke = False
+        if not screen_is_on():
+            self.transition(True, bl_power_fallback=True)  # wake first, like Android
+            woke = True
+        result = self.shell.call("ShowPowerMenu")
+        log(f"shell ShowPowerMenu: {result} woke={woke}")
+
+    def screen_on_request(self, why):
+        if screen_is_on():
+            log(f"screen on request ({why}): already on")
+            self.sync_screen()                    # catch up now (touch release, /run/capstan/screen), not at the tick
+            return
+        log(f"screen on request ({why})")
+        self.transition(True, bl_power_fallback=False)
+
+    def open_wakeup(self):
+        """Self-pipe for signal.set_wakeup_fd: a signal makes select() return at once (PEP 475 would otherwise
+        resume the wait and leave the request pending until the 2 s tick)."""
+        try:
+            r, w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+            signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+            self.wake_r, self.wake_w = r, w
+        except (OSError, ValueError) as e:
+            log(f"signal wakeup pipe unavailable ({e}); signals wait for the next tick")
+            self.wake_r = self.wake_w = None
+
+    def drain_wakeup(self):
+        try:
+            while os.read(self.wake_r, 512):
+                pass
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError as e:
+            log(f"wakeup pipe: {e}")
+
+    def screen_off_request(self, why):
+        if not screen_is_on():
+            log(f"screen off request ({why}): already off")
+            return
+        log(f"screen off request ({why})")
+        self.transition(False, bl_power_fallback=False)
+
+    def on_power(self, value, ts):
+        if value == 2:
+            return
+        if value == 1:
+            if ts < self.settle_until:
+                log(f"power press ignored ({self.settle_until - ts:.2f}s inside transition/settle window)")
+                self.press_ts, self.ignore_release = None, True
+                return
+            self.press_ts, self.long_fired, self.ignore_release = ts, False, False
+            self.press_mono = time.monotonic() - min(max(0.0, time.time() - ts), 2.0)
+        elif value == 0:
+            if self.ignore_release or self.press_ts is None:
+                self.ignore_release, self.press_ts = False, None
+                return
+            held = ts - self.press_ts
+            self.press_ts = self.press_mono = None
+            if self.long_fired:
+                return
+            if held < TAP_MAX_S:
+                self.toggle(f"held {held:.2f}s")
+            elif held < LONG_MIN_S:
+                log(f"power released after {held:.2f}s: between tap and long press, ignored")
+            else:
+                self.long_fired = True
+                self.long_press(f"held {held:.2f}s, seen on release")
+
+    def check_long(self, now_mono):
+        if self.press_mono is not None and not self.long_fired and now_mono - self.press_mono >= LONG_MIN_S:
+            self.long_fired = True
+            self.long_press(f"held >= {LONG_MIN_S}s")
+
+    def on_key_while_hold(self, code):
+        if not screen_is_on():
+            log(f"key {code} while hold: waking screen")
+            self.transition(True, bl_power_fallback=True)
+            self.last_notice = time.monotonic()
+            self.osd_seq += 1
+            emit_osd("hold", value=True, seq=self.osd_seq)
+        elif time.monotonic() - self.last_notice >= NOTICE_GAP_S:
+            self.last_notice = time.monotonic()
+            self.osd_seq += 1
+            emit_osd("hold", value=True, seq=self.osd_seq)
+
+    def on_media(self, code):
+        if code == KEY_PLAYPAUSE:
+            kind = play_pause_kind()
+        elif code == KEY_NEXT:
+            kind = "next"
+        elif code == KEY_PREV:
+            kind = "prev"
+        else:
+            return
+        self.osd_seq += 1
+        obj = emit_osd(kind, seq=self.osd_seq)
+        log(f"osd {kind} (key {code}): {obj}")
+
+    def vol_cmd(self, op, n=1):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(0.8)
+            s.connect(VOL_SOCK)
+            s.sendall((json.dumps({"cmd": "vol", "op": op, "n": n}) + "\n").encode())
+            try:
+                s.recv(4096)
+            except OSError:
+                pass
+            s.close()
+        except OSError as e:
+            log(f"volume {op} {n}: {e}")
+
+    def on_volume(self, code, value):
+        if self.hold:
+            return
+        if value == 2:                       # kernel typematic; we run our own repeat
+            return
+        if value == 0:
+            if self.vol_held == code:
+                self.vol_held = None
+            return
+        if value != 1:
+            return
+        op = "up" if code == KEY_VOLUMEUP else "down"
+        self.vol_cmd(op, 1)
+        self.vol_held = code
+        self.vol_next = time.monotonic() + VOL_REPEAT_DELAY_S
+
+    def check_vol_repeat(self, now_mono):
+        if self.vol_held is None or now_mono < self.vol_next:
+            return
+        if self.hold:
+            self.vol_held = None
+            return
+        op = "up" if self.vol_held == KEY_VOLUMEUP else "down"
+        self.vol_cmd(op, VOL_REPEAT_STEPS)
+        self.vol_next = now_mono + VOL_REPEAT_EVERY_S
+
+    def handle_uevent(self, data):
+        parts = data.split(b"\0")
+        head = parts[0].decode(errors="replace")
+        if head.endswith("/hold_switch") or b"HOLD_STATE" in data:
+            self.read_hold("uevent " + head)
+        elif "/input/" in head and head.split("@")[0] in ("add", "remove"):
+            log(f"input hotplug: {head}")
+            for d in (self.keys, self.power, self.touch):
+                if d.fd is not None and not os.path.exists(d.path):
+                    d.close()
+            self.apply()
+
+    def refresh_touch_geometry(self):
+        """Read evdev abs ranges and the compositor's monitor transform."""
+        if self.touch.fd is not None:
+            rx = evdev_abs_range(self.touch.fd, ABS_MT_POSITION_X)
+            ry = evdev_abs_range(self.touch.fd, ABS_MT_POSITION_Y)
+            if rx and ry:
+                self.gestures.set_abs_range(rx[0], rx[1], ry[0], ry[1])
+        out = compositor_call("outputs", lambda b: b.outputs())
+        tr = parse_hypr_transform(out, self.gestures.transform) if out else self.gestures.transform
+        if tr != self.gestures.transform:
+            log(f"monitor transform: {self.gestures.transform} -> {tr}")
+        self.gestures.set_transform(tr)
+
+    def on_touch(self, evs):
+        screen_on = self.screen_on and screen_is_on()
+        locked = False
+        # Query IsLocked only while the screen is on and hold is off.
+        # ShellClient caches the answer briefly so ordinary touches do not
+        # each pay a D-Bus round-trip.
+        # While a pull is streaming, skip the IsLocked refresh (a dbus-send would stall the moves);
+        # the lock was checked when the contact started and hold / screen-off still cancel it.
+        if not self.hold and screen_on and not self.gestures.pulling:
+            try:
+                locked = self.shell.is_locked()
+            except Exception as e:
+                log(f"shell IsLocked failed: {e}")
+        actions = self.gestures.feed(
+            evs,
+            hold=self.hold,
+            screen_on=screen_on,
+            locked=locked,
+            now_mono=time.monotonic(),
+        )
+        for action in actions:
+            self.fire_gesture(action)
+
+    def fire_gesture(self, action):
+        result = self.shell.call(action)
+        log(f"shell {action}: {result}")
+
+    def run(self):
+        signal.signal(signal.SIGUSR1, lambda *_: self.pending.append("short"))
+        signal.signal(signal.SIGUSR2, lambda *_: self.pending.append("long"))
+        signal.signal(SIG_SCREEN_OFF, lambda *_: self.pending.append("off"))
+        signal.signal(SIG_SCREEN_ON, lambda *_: self.pending.append("on"))
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        self.open_wakeup()
+        write_pid_file()
+        self.open_netlink()
+        self.hold = rd(HOLD_STATE, "0") == "1"
+        self.screen_on = screen_is_on()
+        self.sig = compositor_id()
+        log(f"start: hold={'ON' if self.hold else 'OFF'} screen={'on' if self.screen_on else 'off'} "
+            f"compositor={self.sig} backlight={BL_DIR} dpms={DRM_DPMS}")
+        self.apply()
+        self.refresh_touch_geometry()
+        self.shell.probe()
+        log(f"gestures: edge_px={self.gcfg.edge_px} travel_px={self.gcfg.travel_px} "
+            f"max_ms={self.gcfg.max_ms} axis_ratio={self.gcfg.axis_ratio} "
+            f"transform={self.gestures.transform} "
+            f"abs={self.gestures.xmin}..{self.gestures.xmax}x{self.gestures.ymin}..{self.gestures.ymax} "
+            f"config={self.gcfg.path}")
+        last_tick = time.monotonic()
+        while True:
+            while self.pending:
+                p = self.pending.pop(0)
+                if p == "short":
+                    self.toggle("SIGUSR1")
+                elif p == "long":
+                    self.long_press("SIGUSR2")
+                elif p == "off":
+                    self.screen_off_request("SIGRTMIN+1")
+                elif p == "on":
+                    self.screen_on_request("SIGRTMIN+2")
+            fds = [d.fd for d in (self.keys, self.power, self.touch) if d.fd is not None]
+            if self.nl:
+                fds.append(self.nl.fileno())
+            if self.wake_r is not None:
+                fds.append(self.wake_r)
+            all_devs_open = all(d.fd is not None for d in (self.keys, self.power, self.touch))
+            tick_s = TICK_SCREEN_OFF_S if (not self.screen_on and self.nl and all_devs_open) else TICK_S
+            timeout = tick_s
+            now_mono = time.monotonic()
+            if self.press_mono is not None and not self.long_fired:
+                timeout = max(0.0, min(timeout, self.press_mono + LONG_MIN_S - now_mono))
+            if self.vol_held is not None:
+                timeout = max(0.0, min(timeout, self.vol_next - now_mono))
+            gdead = self.gestures.deadline_mono()
+            if gdead is not None:
+                timeout = max(0.0, min(timeout, gdead - now_mono))
+            try:
+                r, _, _ = select.select(fds, [], [], timeout)
+            except InterruptedError:
+                continue
+            except OSError as e:
+                log(f"select: {e}")
+                for d in (self.keys, self.power, self.touch):
+                    d.close()
+                time.sleep(1)
+                self.apply()
+                continue
+            if self.wake_r is not None and self.wake_r in r:
+                self.drain_wakeup()
+                if self.pending:
+                    continue
+            for fd in r:
+                if self.nl and fd == self.nl.fileno():
+                    while True:
+                        try:
+                            self.handle_uevent(self.nl.recv(8192))
+                        except BlockingIOError:
+                            break
+                        except OSError as e:
+                            log(f"netlink recv: {e}")
+                            break
+                    continue
+                for d in (self.keys, self.power, self.touch):
+                    if d.fd != fd:
+                        continue
+                    evs = d.read()
+                    if evs is None:
+                        self.apply()
+                    elif d is self.power:
+                        for t, c, v, ts in evs:
+                            if t == EV_KEY and c == KEY_POWER:
+                                self.on_power(v, ts)
+                    elif d is self.keys:
+                        if evs and self.hold and d.grabbed:
+                            for t, c, v, _ts in evs:
+                                if t == EV_KEY and v == 1:
+                                    self.on_key_while_hold(c)
+                                    break
+                        elif evs:
+                            for t, c, v, _ts in evs:
+                                if t == EV_KEY and c in (KEY_VOLUMEUP, KEY_VOLUMEDOWN):
+                                    self.on_volume(c, v)
+                                elif t == EV_KEY and c in MEDIA_KEYS and v == 1:
+                                    self.on_media(c)
+                    elif d is self.touch:
+                        if evs:
+                            self.on_touch(evs)
+                    break
+            now = time.monotonic()
+            self.check_long(now)
+            self.check_vol_repeat(now)
+            self.gestures.check_timeout(now)
+            if now - last_tick >= tick_s:
+                last_tick = now
+                self.read_hold("poll" if not self.nl else "tick")
+                if self.screen_on:
+                    self.sync_screen()
+                    self.refresh_touch_geometry()
+                elif screen_is_on():
+                    # Lit without us (no signal reached this process): full sync, then the touch geometry.
+                    self.sync_screen()
+                    if self.screen_on:
+                        self.refresh_touch_geometry()
+                if any(d.fd is None for d in (self.keys, self.power, self.touch)):
+                    self.apply()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("on", "off"):      # manual: capstan-input on|off
+        # CLI off is also capstan-sys's idle fallback: DPMS-only, no bl_power.
+        sys.exit(0 if set_screen(sys.argv[1] == "on", bl_power_fallback=False) else 1)
+    if len(sys.argv) > 2 and sys.argv[1] == "notify":            # manual: capstan-input notify TEXT
+        sys.exit(0 if notify(" ".join(sys.argv[2:])) else 1)
+    if len(sys.argv) > 1 and sys.argv[1] == "--emit-test":
+        kind = sys.argv[2] if len(sys.argv) > 2 else "play"
+        if kind not in ("play", "pause", "next", "prev", "hold", "power"):
+            log(f"unknown kind {kind!r}; use play|pause|next|prev|hold|power")
+            sys.exit(1)
+        value = None
+        if kind == "power":
+            value = "long"
+        elif kind == "hold":
+            if len(sys.argv) > 3:
+                value = sys.argv[3].lower() in ("1", "true", "on", "yes")
+            else:
+                value = rd(HOLD_STATE, "0") == "1"
+        obj = emit_osd(kind, value=value)
+        print(json.dumps(obj, separators=(",", ":")))
+        sys.exit(0)
+    Daemon().run()

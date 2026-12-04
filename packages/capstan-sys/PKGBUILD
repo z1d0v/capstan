@@ -1,0 +1,127 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# capstan-sys 0.7.0-1: Capstan 0.7.0 release of 0.6.0-11.
+# 0.6.0-11 (integ/features-20261129): 0.6.0-10 below plus test/sh23-pause-sleep (0.6.0-8 there): pause-sleep,
+# off by default ([suspend] pause_sleep_s = 0).
+# 0.6.0-10 (integ/features-20261129): 0.6.0-9.4 below plus hold/dsd-remaster-8fs (7.2 test build; there 0.6.0-4):
+# the opt-in "remaster" output is user-chosen like "bluetooth" (the dsp guard no longer flips it back). Needs
+# capstan-dsp 0.1.0-10 and capstan-audio 0.6.0-5.
+# 0.6.0-9.4 (TEST build, test/stream1): 0.6.0-9.3 plus a generic playback hook for players other than MPD:
+# /run/capstan/playback.d/ (tmpfiles, 1770 root:capstan). A file there whose first line is a live PID holds off
+# auto-suspend like MPD "play"; stale entries (dead PID) are ignored. No player is named in capstan-sys; any
+# player (capstan-stream is the first) manages its own entry. Screen timeout unchanged. Not a release.
+# 0.6.0-9.3 (TEST build, test/sh23-screen-dim-peq): 0.6.0-7.3 (PEQ/crossfeed) + 0.6.0-9 below. Not a release.
+# 0.6.0-9 (test/sh23-screen-dim, SH-23 item 7; -8 is test/sh23-pause-sleep): screen timeout default 60 s on fresh
+# installs (was 120; a stored value is kept; 60 is one of Settings' choices), and the dim stage before it is a
+# setting: `capstan-sys display idle-dim-before S` (default 15 s, was a fixed 10 s; at most half the timeout; 0 = no
+# dim stage), persisted in /var/lib/capstan/idle_dim_before, reported as display status dim_before_s.
+# 0.6.0-7.3 (TEST build, test/dsp-peq-crossfeed): `dsp peq` help says preamp -24..0 (was -24..+12; the preamp is
+# headroom only and the code always clamped to -24..0). 7.2 is the dsd-remaster test set.
+# 0.6.0-7.1 (TEST build, test/dsp-peq-crossfeed): main's 0.6.0-7 plus hold/dsp-peq-crossfeed's dsp peq / dsp
+# crossfeed verbs (Parametric EQ with AutoEQ import, BS2B crossfeed; needs capstan-dsp 0.1.0-7.1 (the test build)). Not a release.
+# 0.6.0-8 (test/sh23-pause-sleep, SH-23 item 2): pause-sleep, off by default ([suspend] pause_sleep_s = 0): deep sleep
+# N s after MPD paused or stopped with the panel off and on battery; stays awake while Bluetooth is connected (an ACL
+# link in /sys/class/bluetooth), Wi-Fi is busy (a radio-hold file of a live process, or wlan0 above
+# pause_sleep_wifi_kbps) or idle-inhibit is set. Armed as a transient systemd timer with AccuracySec=100ms (the
+# default 1 min made a 4 s timer fire 25 s late on the player); its `capstan-sys power pause-sleep` makes the daemon
+# check everything again before it suspends. capstan_dsp keeps the time of the last MPD state change (no MPD poll).
+# 0.6.0-7: merges the device's low-power line (feat/m7-lowpower, 0.6.0-2..6 there, never on main): the LP switches
+# follow the lowpower output's own clock (audible boundary, resume where heard), light sleep (s2idle) and M7 refill
+# wakes while the M7 plays, DDR FSP1 while LP plays with the panel off (lowpower_ddr_fsp1, default no), and the
+# spectrum tap no longer blocks LP (levels.hold). Needs capstan-audio 0.6.0-3 (32 s LP buffer). Review fixes:
+# mem_sleep goes back to sleep_mode after every resume (a light sleep no longer sticks for the next manual
+# suspend), DDR is raised before any deep suspend (also lowpower_sleep = deep), the FSP1 state file is written
+# before cpus go offline (a crash in between left them offline), and `dsp lowpower` waits as long as an LP drain.
+# 0.6.0-3: `capstan-sys dsp lowpower off|screen-off|on|get`: persist [lowpower] mode in /etc/capstan/audio.conf,
+# report `lowpower.available` (kernel pcm2p presence) in `dsp status`, and refuse enabling on non-LPA kernels (exit 4).
+# 0.6.0-2: `capstan-sys battery drain [reset]`: in-memory drain telemetry ring (A/B battery benchmarking: kernel, LPA, screen on/off) with a
+# live current_ma/power_mw estimate. The estimate is deliberately NOT in system.json: it changes at every charge_counter step and
+# would rewrite the file and wake every inotify watcher (the player UI). Local only: nothing is written to disk or sent anywhere.
+# Unreleased (next pkgrel): system.json "capabilities" lists the socket commands, so Settings skips its `usb`
+# probe (the boot-time "unknown cmd 'usb'").
+# 0.6.0-1 (Capstan 0.6.0): low-power switches (experimental, off by default) only at a track boundary while
+# playing: screen off/on arms the switch and it happens as the next song starts (from 0:00 on the new output);
+# paused or stopped, at once; the screen flipping back before the boundary cancels it.
+# Also button wake on 6.18: the resume policy matched the IRQ names "gpio-keys" and "cyttsp5" only, so on 6.18
+# (one IRQ per key, named by its label: play, volume_up, volume_down, ff, fr, hold_switch; touch "tt21000") a button or
+# touch wake left the panel off. Both kernels' names are matched now, as whole words. Low-power playback,
+# experimental and off by default (needs capstan-audio 0.1.0-17's lowpower output and the LPA kernel/DT): with
+# audio.conf [lowpower] mode = screen-off, plain stereo PCM moves to the Cortex-M7 output while the panel is off and a
+# button wake leaves the panel off; power.conf [suspend] while_lowpower_s. Tests for the Wi-Fi suspend, status churn,
+# Vinyl and Bluetooth guard paths the 0.5.0-1 build already carried.
+# capstan-sys 0.5.0-1 (Capstan 0.5.0; was going to be 0.1.0-29): daemon start waits up to 3 s (0.1 s steps) for the backlight class device and its brightness
+# file instead of exiting "no backlight device" when it starts before pwm-backlight registers (boot race, NRestarts 1);
+# no unit ordering added.
+# 0.1.0-28: screen on (`display mode active`, resume) signals the resident capstan-input daemon
+# (SIGRTMIN+2; capstan-input 0.1.0-8 handles it, checked through /run/capstan/input.pid and SigCgt) instead of
+# launching `capstan-input on`: DRM DPMS On ~0.06 s after the request instead of ~0.42 s; the CLI stays the fallback.
+# 0.1.0-27: device.json display.touch_alt: the 6.18 kernel's touchscreen (cyttsp5) counts as idle activity too.
+# Bluetooth on a 6.x kernel (mainline hci_qca owns the UART and the enable GPIO): `bluetooth on` unblocks hci0's
+# rfkill, starts bluetoothd and restarts bluetooth.target (BlueALSA); `off` powers it down, stops bluetoothd and
+# blocks hci0's rfkill (chip off). `wifi status` reports ssid/bssid (`iw dev wlan0 link`, when connected) and
+# `wifi scan` entries keep iw's "-- associated" marker. 5.4 paths unchanged.
+# 0.1.0-21: dsp guard and Bluetooth: while MPD's "bluetooth" output (capstan-bluealsa) is enabled the guard neither
+# puts bitperfect/dsp back nor resumes an output-error pause, so a dropped A2DP link never moves music to the jack;
+# capstan-bt-codec owns the switch to and from Bluetooth.
+# 0.1.0-19: Wi-Fi fully off for suspend (power.conf [suspend] wifi_off_in_suspend = yes, the default): the `wifi off`
+# path runs before every suspend (own auto-suspend, `power suspend`, and others' via a logind delay inhibitor) without
+# changing the saved choice, and `wifi on` plus `networkctl reload` runs after the resume. The QCA9377's oob_irq woke
+# every suspend within 2-8 s while Wi-Fi stayed associated.
+# 0.1.0-18: Vinyl Processor as a standalone sound adjustment next to DSEE and the DC Phase Linearizer (like Sony's):
+# `capstan-sys dsp vinyl off|on|N` (socket {"cmd":"dsp","op":"vinyl","value":...}), status vinyl {type,
+# preferred_type, available} and active_effects; fixed level trim for type 14 in chain.conf trim_db (internal).
+# (The sound-signature presets of the 0.1.0-16/-17 test builds, never installed, are gone.)
+# Wi-Fi on a 6.x kernel (mainline ath10k_sdio, capstan-firmware-qca9377): `wifi on` binds the SDIO host,
+# waits for wlan0, applies the country and the AF_ALG modules and starts iwd; `off` stops iwd and unbinds the host
+# (WLAN_EN off). The 5.4 (stock wlan.ko) path is unchanged; the kernel is told apart by /proc/sys/kernel/osrelease.
+# 0.1.0-15: dsp guard: pause/switch/resume at DSD <-> PCM track changes (MPD self-paused on "Failed to open audio
+# output"), bounded recovery of an output-error pause with a live route, a resume check, MPD state-change logging.
+# 0.1.0-14: device.json (capstan_device.py): battery, backlight, jack and input names read from the device
+# description with the NW-WM1AM2 values as fallbacks; `capstan-sys device [--json]`; AM2-only verbs refused (exit 5)
+# on other hardware.
+# 0.7.0-2: system.json leaves out the volatile idle_s (still in the sys.sock answers), so identical battery
+#          snapshots no longer rewrite it and wake its inotify readers. power.conf unchanged.
+# 0.7.0-3: shipped power.conf pause_sleep_s = 30, auto_suspend_min = 10.
+# 0.8.0-1 (SH-65): no suspend within 1 s of an unplug (UNPLUG_SETTLE_S), so the USB-C port finishes its 500 ms
+#          SNK_UNATTACHED hold and restarts DRP toggling before the freeze; pause-sleep/auto-suspend wait for it,
+#          others' suspends are held on PrepareForSleep. Checked on the AM2 1 Dec 2026 (T1b, a userspace 1.5 s hold
+#          of the same kind): suspend 1.6 s after the unplug, the replug into the Mac woke it on IRQ 45 (fusb307).
+pkgname=capstan-sys
+pkgver=0.8.0
+pkgrel=5
+pkgdesc="Capstan battery, charger, backlight, screen timeout, power, DSP and radio control helper (NW-WM1AM2 / WM1ZM2)"
+arch=('any')
+license=('MIT')
+depends=('python' 'capstan-base' 'sudo')
+optdepends=('capstan-device: the device description in /usr/share/capstan/device.json (built-in NW-WM1AM2 without it)'
+            'capstan-levels: spectrum feed (0.1.0-3 honours the panel-off levels hold)'
+            'capstan-input: screen-timeout signal to capstan-input (0.1.0-8 for the fast screen-on signal)'
+            'capstan-dsp: the DSP output and its effects (0.1.0-7 for the Vinyl slot and signature trims)'
+            'capstan-effects-am2: NW-WM1AM2 sound effects (DC Phase Linearizer, EQ, Normalizer, Vinyl, DSEE)'
+            'capstan-session: session compositor (capstan-compositor)'
+            'capstan-radio: the wifi and bluetooth verbs (iwd, bluez, capstan-bt-uart)')
+backup=('etc/sudoers.d/10-capstan-sys' 'etc/capstan/power.conf')
+source=('capstan-sys' 'capstan_device.py' 'capstan_dsp.py' 'capstan_quiet.py' 'capstan_radio.py' 'capstan-sys.service' 'sudoers' 'power.conf' 'LICENSE' 'capstan-sys.tmpfiles')
+sha256sums=('765164289e9df90a6e415265e0a20490c33dd6c3fe69f1b1c5dc02fa19b2790d'
+            '2d34340ca39a2e5d7c3eb476d93fa4dbac433dd19b315a824aeca74b84d5ed2d'
+            '68bf8b9d9c9e0734c3748e32894fa16385fe2003c7fd32a0b6de5598b5284e8e'
+            '11924a010c780741b9b584d667f26d84af71dcf6e0059c0c41f6b9959bf405fe'
+            '8833ad5b1ca1ca05c088d5677c4ac3ddf787a45d25ec5689531fe1e83765de19'
+            '4f5a8f0bca471cf5ba13297f56d918ae55f639a611065c1760d44894d0221950'
+            '90f6d5f7934deadf2b2864f1d0b52fff1a4dc6f1800fc8a3b894f6c6b9a0aea7'
+            '74bc2a7a8610e039acc3465820e618158e1eb3be9d422a55a400960c9bbb2739'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968'
+            '338259a9a282c5f62b5329924e07060f06b2cc06f17aa1f2126f07ec319b334e')
+
+package() {
+  install -Dm755 capstan-sys "$pkgdir/usr/bin/capstan-sys"
+  install -Dm644 capstan_device.py "$pkgdir/usr/lib/capstan-sys/capstan_device.py"
+  install -Dm644 capstan_dsp.py "$pkgdir/usr/lib/capstan-sys/capstan_dsp.py"
+  install -Dm644 capstan_quiet.py "$pkgdir/usr/lib/capstan-sys/capstan_quiet.py"
+  install -Dm644 capstan_radio.py "$pkgdir/usr/lib/capstan-sys/capstan_radio.py"
+  install -Dm644 capstan-sys.service "$pkgdir/usr/lib/systemd/system/capstan-sys.service"
+  install -Dm440 sudoers "$pkgdir/etc/sudoers.d/10-capstan-sys"
+  install -Dm644 power.conf "$pkgdir/etc/capstan/power.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 capstan-sys.tmpfiles "$pkgdir/usr/lib/tmpfiles.d/capstan-sys.conf"
+}

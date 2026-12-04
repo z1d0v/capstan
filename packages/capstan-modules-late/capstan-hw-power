@@ -1,0 +1,244 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""capstan-hw-power apply|status|revert: per-hardware power toggles from /etc/capstan/hw-power.conf, every one off
+by default (SH-23 item 4). Never fails the boot: a missing node is reported and skipped.
+
+  micfil_off              unbind the micfil sound card and its MICFIL DAI (revert: bind). Held (not applied) unless
+                          the kernel marks the SDMA fix: /sys/module/imx_sdma/parameters/free_wakes_engine = Y
+                          (6.18.37-capstan618-27+). Older kernels panic (SError) on this unbind before the first
+                          playback of the boot.
+  codec_suspend_full_off  snd_soc_cxd3778gf suspend_full_off = Y (revert: N)
+  typec_sink_only         /sys/class/typec/port0/port_type = sink (revert: dual)
+  skip_ddr_perf/skip_vpu  read by capstan-modules-late (modules not loaded at boot; nothing to apply live). apply and
+                          status say when the running kernel has those modules built in or not at all, so the skip
+                          does nothing there: on 6.18 fsl_imx8_ddr_perf is built in and the 5.4 VPU modules
+                          (hx280enc_vc8000e, hantrodec_845s) do not exist (its hantro-dec/hantro-enc are built in).
+"""
+import configparser
+import json
+import os
+import sys
+
+ROOT = os.environ.get("CAPSTAN_SYSFS_ROOT", "")
+CONF = os.environ.get("CAPSTAN_HW_POWER_CONF", "/etc/capstan/hw-power.conf")
+ITEMS = ("micfil_off", "codec_suspend_full_off", "typec_sink_only", "skip_ddr_perf", "skip_vpu")
+MICFIL_DEVICES = ("sound-micfil", "30ca0000.audio-controller")   # machine card first on unbind, last on bind
+CODEC_PARAM = "/sys/module/snd_soc_cxd3778gf/parameters/suspend_full_off"
+TYPEC_PORT = "/sys/class/typec/port0/port_type"
+PLATFORM_DRIVERS = "/sys/bus/platform/drivers"
+SDMA_FIX = "/sys/module/imx_sdma/parameters/free_wakes_engine"
+STATE = os.environ.get("CAPSTAN_HW_POWER_STATE", "/run/capstan/hw-power.json")
+# Modules each skip item leaves out at boot. Keep in step with SKIP in capstan-modules-late.
+SKIP_MODULES = {"skip_ddr_perf": ("fsl_imx8_ddr_perf",), "skip_vpu": ("hx280enc_vc8000e", "hantrodec_845s")}
+KREL = os.environ.get("CAPSTAN_KERNEL_RELEASE") or os.uname().release
+
+
+def p(path):
+    return ROOT + path
+
+
+def log(msg):
+    print("capstan-hw-power: " + msg, flush=True)
+
+
+def load_conf(path=None):
+    cfg = {k: False for k in ITEMS}
+    cp = configparser.ConfigParser()
+    try:
+        cp.read(path or CONF)
+    except configparser.Error as e:
+        log(f"{path or CONF}: {e}; all items off")
+        return cfg
+    for k in ITEMS:
+        try:
+            cfg[k] = cp.getboolean("hw", k, fallback=False)
+        except ValueError:
+            log(f"{k}: not yes/no; off")
+    return cfg
+
+
+def rd(path):
+    try:
+        with open(p(path)) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def wr(path, value):
+    with open(p(path), "w") as f:
+        f.write(value)
+
+
+def find_driver(dev):
+    """Platform driver directory a device is bound to (its symlink sits in the driver's directory), or None."""
+    base = p(PLATFORM_DRIVERS)
+    try:
+        drivers = sorted(os.listdir(base))
+    except OSError:
+        return None
+    for d in drivers:
+        if os.path.lexists(os.path.join(base, d, dev)):
+            return d
+    return None
+
+
+class Held(Exception):
+    """The item is not safe on this kernel: nothing was changed and it is not recorded as applied."""
+
+
+def micfil(on, state):
+    """on=True: unbind (power off). Remembers the drivers in state so revert can bind again."""
+    if on and rd(SDMA_FIX) != "Y":
+        raise Held("held: this kernel's SDMA faults (SError panic) when micfil releases its channels; "
+                   "needs 6.18.37-capstan618-27+ (imx_sdma free_wakes_engine=Y)")
+    done = []
+    order = MICFIL_DEVICES if on else tuple(reversed(MICFIL_DEVICES))
+    for dev in order:
+        if on:
+            drv = find_driver(dev)
+            if drv is None:
+                done.append(f"{dev}: not bound")
+                continue
+            state.setdefault("micfil", {})[dev] = drv
+            wr(f"{PLATFORM_DRIVERS}/{drv}/unbind", dev)
+            done.append(f"{dev}: unbound from {drv}")
+        else:
+            drv = state.get("micfil", {}).get(dev)
+            if find_driver(dev) is not None:
+                done.append(f"{dev}: bound")
+                continue
+            if not drv:
+                done.append(f"{dev}: driver unknown (reboot restores it)")
+                continue
+            wr(f"{PLATFORM_DRIVERS}/{drv}/bind", dev)
+            done.append(f"{dev}: bound to {drv}")
+    return "; ".join(done)
+
+
+def codec(on, _state):
+    if rd(CODEC_PARAM) is None:
+        return "suspend_full_off not offered by this kernel (needs 6.18.37-capstan618-25+)"
+    wr(CODEC_PARAM, "Y" if on else "N")
+    return f"suspend_full_off = {rd(CODEC_PARAM)}"
+
+
+def typec(on, _state):
+    cur = rd(TYPEC_PORT)
+    if cur is None:
+        return "no typec port0"
+    want = "sink" if on else "dual"
+    if f"[{want}]" in cur.split():
+        return f"port_type already {want}"
+    wr(TYPEC_PORT, want)
+    return f"port_type {cur} -> {rd(TYPEC_PORT)}"
+
+
+def _modnames(path, dep=False):
+    """Module names in modules.builtin (one path per line) or modules.dep ("path: deps"), "-" as "_"."""
+    names = set()
+    with open(p(path)) as f:
+        for line in f:
+            line = line.split(":", 1)[0].strip() if dep else line.strip()
+            if line:
+                base = os.path.basename(line).split(".ko", 1)[0]
+                names.add(base.replace("-", "_"))
+    return names
+
+
+def module_kinds(mods):
+    """{module: "module" | "built in" | "not in this kernel"} for the running kernel; None if its module index
+    cannot be read (then nothing is claimed)."""
+    d = f"/lib/modules/{KREL}"
+    try:
+        dep = _modnames(f"{d}/modules.dep", dep=True)
+    except OSError:
+        return None
+    try:
+        builtin = _modnames(f"{d}/modules.builtin")
+    except OSError:
+        builtin = set()
+    return {m: "module" if m in dep else "built in" if m in builtin else "not in this kernel" for m in mods}
+
+
+def skip_effect(item):
+    """How a skip item acts on this kernel: "" when it leaves out a real module at the next boot, otherwise why it
+    is a no-op here."""
+    kinds = module_kinds(SKIP_MODULES[item])
+    if kinds is None or "module" in kinds.values():
+        return ""
+    return "no effect on this kernel (" + "; ".join(f"{m}: {k}" for m, k in kinds.items()) + ")"
+
+
+LIVE = {"micfil_off": micfil, "codec_suspend_full_off": codec, "typec_sink_only": typec}
+
+
+def load_state():
+    try:
+        with open(p(STATE)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    try:
+        os.makedirs(os.path.dirname(p(STATE)), exist_ok=True)
+        with open(p(STATE), "w") as f:
+            json.dump(state, f)
+    except OSError as e:
+        log(f"state: {e}")
+
+
+def apply(cfg, revert=False):
+    state = load_state()
+    out = {}
+    for k, fn in LIVE.items():
+        want = False if revert else cfg[k]
+        if not want and not state.get("applied", {}).get(k):
+            out[k] = "off (untouched)"            # never touched since boot: nothing to put back
+            continue
+        try:
+            out[k] = fn(want, state)
+        except Held as e:
+            out[k] = str(e)
+            continue
+        except OSError as e:
+            out[k] = f"error: {e}"
+        state.setdefault("applied", {})[k] = bool(want)
+    for k in SKIP_MODULES:
+        eff = skip_effect(k)
+        tail = ", " + eff if eff else " (capstan-modules-late, next boot)"
+        out[k] = ("on" if cfg[k] and not revert else "off") + tail
+    save_state(state)
+    for k, v in out.items():
+        log(f"{k}: {v}")
+    return out
+
+
+def status(cfg):
+    return {"conf": cfg,
+            "micfil_bound": {d: find_driver(d) for d in MICFIL_DEVICES},
+            "micfil_off_safe": rd(SDMA_FIX) == "Y",
+            "codec_suspend_full_off": rd(CODEC_PARAM),
+            "typec_port_type": rd(TYPEC_PORT),
+            "skip_effect": {k: skip_effect(k) or "leaves out a module at the next boot" for k in SKIP_MODULES}}
+
+
+def main(argv):
+    op = argv[1] if len(argv) > 1 else "status"
+    cfg = load_conf()
+    if op == "apply":
+        apply(cfg)
+    elif op == "revert":
+        apply(cfg, revert=True)
+    elif op == "status":
+        print(json.dumps(status(cfg), indent=1))
+    else:
+        print("usage: capstan-hw-power apply|status|revert", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

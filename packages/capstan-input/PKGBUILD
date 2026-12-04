@@ -1,0 +1,42 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# capstan-input 0.1.0-8: SIGRTMIN+2 = screen-on request for the resident daemon (capstan-sys 0.1.0-28 `display mode
+# active`, e.g. a headphone plug): DPMS On ~60 ms after the signal instead of ~0.36 s for a `capstan-input on` CLI
+# launch, touchscreen released in the same pass; signals wake the select loop (wakeup pipe) instead of waiting for
+# the 2 s tick (SIGRTMIN+1 waited 1.45 s); pid in /run/capstan/input.pid (hwport 23 Nov 2026).
+# 0.1.0-7: screen off slows schedutil (rate_limit_us 500 ms, restored on screen on) and publishes
+# /run/capstan/screen; screen-off wakeups 463-541/s -> 210-249/s on 6.18 (hwport 23 Nov 2026).
+# 0.1.0-6: finger-following top-edge shade (begin/move/end/cancel datagrams to capstan-shell shade-pull.sock, OpenShade fallback);
+# missing input device is logged once and retried; logs name the device actually opened.
+# 0.1.0-10: with the panel off (and netlink + all input devices open) the housekeeping tick is 10 s instead of 2 s
+#          and asks sway nothing: only DRM DPMS/bl_power are read, and a panel lit by someone else gets the full
+#          sync. Panel on: unchanged (2 s, compositor outputs + touch geometry).
+# 0.7.0-1 (Capstan 0.7.0): release version, was 0.1.0-10; same files as 0.1.0-10.
+pkgname=capstan-input
+pkgver=0.7.0
+pkgrel=2
+pkgdesc="Capstan input handler: power, hold switch, volume keys, screen on/off, edge gestures (NW-WM1AM2 / WM1ZM2)"
+arch=('any')
+license=('MIT')
+depends=('python' 'capstan-base' 'capstan-session')  # capstan-session: capstan-compositor (DPMS, outputs)
+optdepends=('capstan-audio: volume keys through capstan-audio-route'
+            'capstan-sys: screen timeout and power helpers')
+checkdepends=('python')
+backup=('etc/capstan/input.conf')
+source=('capstan-input' 'capstan-input.service' 'input.conf' 'LICENSE')
+sha256sums=('e31d19911b378de0b4fc4ffe799dfa930dcb15c7802265490f71f8fdd2fc8ba6'
+            '13fc6574e84e88fa23dee47ad813e5987a7f44abf482cef1deddd5be163492c1'
+            'd25a7e0161ef1197647c6b621b14123d16f31acc2593e07c719fcc77cd5e92bd'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+check() {
+  # The tests import ../capstan-input relative to their own (resolved) path.
+  python -m unittest discover -s "$startdir/tests" -p 'test_*.py'
+}
+
+package() {
+  install -Dm755 capstan-input "$pkgdir/usr/bin/capstan-input"
+  install -Dm644 capstan-input.service "$pkgdir/usr/lib/systemd/system/capstan-input.service"
+  install -Dm644 input.conf "$pkgdir/etc/capstan/input.conf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

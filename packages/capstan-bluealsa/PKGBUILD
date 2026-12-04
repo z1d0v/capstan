@@ -1,0 +1,68 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Capstan: BlueALSA for the NW-WM1AM2 (A2DP source only; SBC, AAC, aptX, aptX HD, LDAC) + codec policy + MPD output switching
+# 5.0.0-3: capstan-bt-codec switches MPD to the bluetooth output on connect and pauses + returns to bitperfect on a
+#          disconnect ([output] auto_switch, pause_on_disconnect); PYTHONUNBUFFERED for journal logging. Needs
+#          capstan-sys >= 0.1.0-21 (its dsp guard leaves the outputs alone while bluetooth is enabled).
+# 5.0.0-4: AVRCP absolute volume published as volume/volume_ui/muted, saved per device in /var/lib/capstan/bt-volume
+#          and restored on connect, capstan-audio-route poked on every change (audio.json follows); the headphone's
+#          AVRCP buttons are grabbed and sent to MPD (play/pause/next/previous, only while bluetooth is MPD's output).
+#          Needs capstan-audio >= 0.1.0-7 (it must understand "target": "bluetooth").
+# 5.0.0-5: ships /etc/capstan/mpd/bluetooth.conf (the MPD "bluetooth" output block, disabled by default; the user's
+#          mpd.conf pulls it in with include_optional). Same binaries and scripts as -4. On a device that has the
+#          hand-made copy, move it aside before pacman -U (pacman refuses to overwrite an unowned file).
+# 5.0.0-6: pinned sha256sums for the Capstan files (were SKIP), so the image build verifies them like the tarball.
+#          Same sources and configure flags as -5 (built in a clean ALARM chroot, ci/build-packages.sh).
+# 5.0.0-7: bluetooth.conf's [devices] example uses the placeholder address 00:11:22:33:44:55 (was a real headphone's).
+#          Comment only; /etc/capstan/bluetooth.conf is a backup file, so an installed copy is kept.
+# 5.0.0-8: bluealsa (drop-in) and capstan-bt-codec are Requisite=bluetooth.service, so the bluetooth.target udev
+#          reaches for a blocked hci0 at boot no longer starts them; capstan-bt-codec is WantedBy=bluetooth.service.
+# 5.0.0-9 (SH-49): ships /usr/lib/systemd/system/bluetooth.service.d/capstan-bluealsa.conf (Wants=bluealsa.service
+#          capstan-bt-codec.service), so bluetoothd itself pulls the audio stack in and nothing depends on enable links
+#          (the hand-made capstan-late.target links on the NW-WM1AM2 and a lost bluetooth.target link on an upgraded
+#          root no longer matter). Every other file is byte-identical to -8 (same tarball, flags and Capstan files).
+pkgname=capstan-bluealsa
+pkgver=5.0.0
+pkgrel=10
+pkgdesc="Bluetooth Audio ALSA Backend (bluez-alsa) built for Capstan: A2DP source with SBC, AAC, aptX, aptX HD, LDAC, plus the capstan-bt-codec policy"
+arch=('aarch64')
+url="https://github.com/arkq/bluez-alsa"
+license=('MIT')
+depends=('alsa-lib' 'bluez' 'bluez-libs' 'glib2' 'dbus' 'sbc' 'libfdk-aac' 'libldac' 'libfreeaptx' 'python' 'python-gobject' 'capstan-sys>=0.1.0-21' 'capstan-audio>=0.1.0-7')
+makedepends=('glib2-devel' 'autoconf' 'automake' 'libtool' 'pkgconf')
+provides=("bluez-alsa=$pkgver")
+conflicts=('bluez-alsa' 'bluez-alsa-git')
+backup=('etc/capstan/bluetooth.conf')
+source=("bluez-alsa-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz"
+        'capstan-bt-codec' 'capstan-bt-codec.service' 'bluealsa-capstan.conf' 'bluetooth.conf' 'mpd-bluetooth.conf'
+        'bluetooth-capstan.conf')
+sha256sums=('e1249cbebd24925c977814f62adab71f2ebd771e28e6a4ac58bb1ac97ce3beb5'
+            '05c0f1709596ecde593934c1d4f23918f24c494de88c295872546ec7ee0cb390'
+            'a8c049c2bea22cdcddcafa8db653b12565a3aa39d78f75cee324438ce9743c6a'
+            'b086ba03d480693779bbdb114a1db55de997924f199ab363009097584be4ffef'
+            'b171488005cf7c1d7bc259d55c11d62c8ae92bf153f7355372b10dc4fda424bc'
+            '58ec820c108211ffb4da7aab2c045de275d4b47ba289e81b32376f3d0aba1c44'
+            '6371849bef1dcc56c470664c9dfb0dba97e05f024e7ac98e636fc58588dc7ef3')
+
+build() {
+  cd bluez-alsa-$pkgver
+  [ -x configure ] || autoreconf --install --force
+  ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
+    --enable-aac --enable-aptx --enable-aptx-hd --with-libfreeaptx --enable-ldac \
+    --enable-systemd --with-systemdsystemunitdir=/usr/lib/systemd/system \
+    --with-systemdbluealsadargs="-S -p a2dp-source --all-codecs --initial-volume=40" \
+    --disable-manpages --disable-test
+  make
+}
+
+package() {
+  cd bluez-alsa-$pkgver
+  make DESTDIR="$pkgdir" install
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm755 "$srcdir/capstan-bt-codec" "$pkgdir/usr/bin/capstan-bt-codec"
+  install -Dm644 "$srcdir/capstan-bt-codec.service" "$pkgdir/usr/lib/systemd/system/capstan-bt-codec.service"
+  install -Dm644 "$srcdir/bluealsa-capstan.conf" "$pkgdir/usr/lib/systemd/system/bluealsa.service.d/capstan.conf"
+  install -Dm644 "$srcdir/bluetooth.conf" "$pkgdir/etc/capstan/bluetooth.conf"
+  install -Dm644 "$srcdir/mpd-bluetooth.conf" "$pkgdir/etc/capstan/mpd/bluetooth.conf"
+  install -Dm644 "$srcdir/bluetooth-capstan.conf" "$pkgdir/usr/lib/systemd/system/bluetooth.service.d/capstan-bluealsa.conf"
+}

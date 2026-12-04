@@ -1,0 +1,45 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# The compositor-neutral part of the Capstan session: capstan-session.target (user), capstan-session-start (the
+# start hook a compositor runs once it serves Wayland) and capstan-compositor, the helper that wraps the few
+# compositor calls Capstan makes (outputs, DPMS, reload, notices, hiding windows, choosing the session) for sway
+# and Hyprland. The compositors themselves are capstan-session-sway (default) and capstan-session-hyprland.
+# 0.1.0-6: export and import NO_AT_BRIDGE=1 into the user session in capstan-session-start.
+# 0.1.0-7: capstan-session-start no longer starts capstan-wallpaper-wayland.path (wallpaper after player-ui).
+# 0.7.0-1 (Capstan 0.7.0): release version, was 0.1.0-7; same files as 0.1.0-7.
+pkgname=capstan-session
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Capstan session base: capstan-session.target, capstan-session-start and the capstan-compositor helper"
+arch=('any')
+license=('MIT')
+depends=('python' 'capstan-platform' 'seatd')
+optdepends=('capstan-settings: preloaded hidden with the session (capstan-session.target.wants)'
+            'capstan-widgets: capstan-player-ui, preloaded hidden with the session (capstan-session.target.wants)'
+            'capstan-session-sway: the default session (sway, pixman renderer)'
+            'capstan-session-hyprland: the Hyprland fallback session'
+            'capstan-theme: wallpaper user units started by capstan-session-start'
+            'libnotify: notify-send, for capstan-compositor notify on sway')
+source=('capstan-session.target' 'capstan-session-start' 'capstan-compositor' 'LICENSE')
+sha256sums=('5b863dda8e25e555b8cd72edb53c0699a6b877ccb308cc6dce7e0e092767963a'
+            '6548b729d28abf7c83ca219076033e15cdcb954ec67210b7c335d2728ff85623'
+            '93f5f76432ad3c273cf6b9e0e336310ce5bdcbd1a64f9903bdd2faad88a09e03'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+check() {
+  python -m unittest discover -s "$startdir/tests" -p 'test_*.py'
+}
+
+package() {
+  install -Dm644 capstan-session.target "$pkgdir/usr/lib/systemd/user/capstan-session.target"
+  install -Dm755 capstan-session-start "$pkgdir/usr/lib/capstan/capstan-session-start"
+  install -Dm755 capstan-compositor "$pkgdir/usr/bin/capstan-compositor"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  # Preload capstan-settings and capstan-player-ui (both started --hidden) with the session so they open at once
+  # (~70 MB RSS each). Plain Wants links: systemd ignores one while its package isn't installed, and the unit files
+  # stay with their packages (capstan-settings, capstan-widgets).
+  install -d "$pkgdir/usr/lib/systemd/user/capstan-session.target.wants"
+  for u in capstan-settings.service capstan-player-ui.service; do
+    ln -s "../$u" "$pkgdir/usr/lib/systemd/user/capstan-session.target.wants/$u"
+  done
+}

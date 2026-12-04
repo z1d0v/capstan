@@ -1,0 +1,77 @@
+From 2d1ff2f49fff4992ef432cdee327bbe1d5410a24 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:12:19 +0000
+Subject: [PATCH 05/60] ASoC: fsl_sai: optional LSB-first bit order for PDM/DSD
+ (fsl,pdm-lsb-first)
+
+lf-5.4 cleared MF and used FBT=0 for every DSD stream; lf-6.18 shifts
+PDM data MSB first. The NW-WM1AM2 player stack (CXD3778GF behind the
+LIF-MD6000) was validated with the 5.4 order, so let a board ask for it.
+PCM modes and boards without the property are unchanged.
+---
+ Documentation/devicetree/bindings/sound/fsl,sai.yaml | 7 +++++++
+ sound/soc/fsl/fsl_sai.c                              | 6 +++++-
+ sound/soc/fsl/fsl_sai.h                              | 1 +
+ 3 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/sound/fsl,sai.yaml b/Documentation/devicetree/bindings/sound/fsl,sai.yaml
+index 83b5ea5f3..0a6ec0572 100644
+--- a/Documentation/devicetree/bindings/sound/fsl,sai.yaml
++++ b/Documentation/devicetree/bindings/sound/fsl,sai.yaml
+@@ -174,6 +174,13 @@ properties:
+       is transmitted first.
+     type: boolean
+ 
++  fsl,pdm-lsb-first:
++    description: |
++      In PDM/DSD mode (SND_SOC_DAIFMT_PDM) transmit the LSB of each FIFO
++      word first (MF cleared, FBT = 0), as the lf-5.4 driver did for DSD.
++      PCM modes are not affected. If absent, PDM data is MSB first.
++    type: boolean
++
+   "#sound-dai-cells":
+     const: 0
+     description: optional, some dts node didn't add it.
+diff --git a/sound/soc/fsl/fsl_sai.c b/sound/soc/fsl/fsl_sai.c
+index 04d4c0ee1..8fbdb1f43 100644
+--- a/sound/soc/fsl/fsl_sai.c
++++ b/sound/soc/fsl/fsl_sai.c
+@@ -356,6 +356,9 @@ static int fsl_sai_set_dai_fmt_tr(struct snd_soc_dai *cpu_dai,
+ 	case SND_SOC_DAIFMT_PDM:
+ 		val_cr2 |= FSL_SAI_CR2_BCP;
+ 		sai->is_pdm_mode = true;
++		/* fsl,pdm-lsb-first: DSD shifted LSB first, as the lf-5.4 driver did for every DSD stream */
++		if (sai->is_pdm_lsb_first)
++			val_cr4 &= ~FSL_SAI_CR4_MF;
+ 		break;
+ 	case SND_SOC_DAIFMT_RIGHT_J:
+ 		/* To be done */
+@@ -639,7 +642,7 @@ static int fsl_sai_hw_params(struct snd_pcm_substream *substream,
+ 	val_cr5 |= FSL_SAI_CR5_WNW(slot_width);
+ 	val_cr5 |= FSL_SAI_CR5_W0W(slot_width);
+ 
+-	if (sai->is_lsb_first)
++	if (sai->is_lsb_first || (sai->is_pdm_mode && sai->is_pdm_lsb_first))
+ 		val_cr5 |= FSL_SAI_CR5_FBT(0);
+ 	else
+ 		val_cr5 |= FSL_SAI_CR5_FBT(word_width - 1);
+@@ -1496,6 +1499,7 @@ static int fsl_sai_probe(struct platform_device *pdev)
+ 	sai->soc_data = of_device_get_match_data(dev);
+ 
+ 	sai->is_lsb_first = of_property_read_bool(np, "lsb-first");
++	sai->is_pdm_lsb_first = of_property_read_bool(np, "fsl,pdm-lsb-first");
+ 
+ 	base = devm_platform_get_and_ioremap_resource(pdev, 0, &sai->res);
+ 	if (IS_ERR(base))
+diff --git a/sound/soc/fsl/fsl_sai.h b/sound/soc/fsl/fsl_sai.h
+index 5d9b2da0d..03ea75fdb 100644
+--- a/sound/soc/fsl/fsl_sai.h
++++ b/sound/soc/fsl/fsl_sai.h
+@@ -291,6 +291,7 @@ struct fsl_sai {
+ 
+ 	bool is_consumer_mode[2];
+ 	bool is_lsb_first;
++	bool is_pdm_lsb_first;
+ 	bool is_dsp_mode[2];
+ 	bool is_pdm_mode;
+ 	bool is_multi_fifo_dma;

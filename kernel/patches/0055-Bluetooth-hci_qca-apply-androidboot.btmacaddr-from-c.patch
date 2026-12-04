@@ -1,0 +1,102 @@
+From f196b4ee5b6c5608cb0961104823e87061b259ac Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 22:08:41 +0000
+Subject: [PATCH 55/60] Bluetooth: hci_qca: apply androidboot.btmacaddr from
+ /chosen/bootargs
+
+---
+ drivers/bluetooth/hci_qca.c | 67 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 67 insertions(+)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index 3d3cbd39c..0fca7c049 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -23,6 +23,7 @@
+ #include <linux/devcoredump.h>
+ #include <linux/device.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/hex.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -1909,6 +1910,60 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
+ 	return 0;
+ }
+ 
++static bool qca_read_cmdline_bdaddr(bdaddr_t *bdaddr)
++{
++	const char *key = "androidboot.btmacaddr=";
++	const size_t key_len = strlen(key);
++	struct device_node *chosen;
++	const char *bootargs = NULL;
++	const char *p, *val = NULL;
++	bool all_zero = true, all_ff = true;
++	u8 mac[6];
++	int i;
++
++	if (!IS_ENABLED(CONFIG_OF))
++		return false;
++
++	chosen = of_find_node_by_path("/chosen");
++	if (!chosen)
++		return false;
++
++	if (of_property_read_string(chosen, "bootargs", &bootargs) || !bootargs) {
++		of_node_put(chosen);
++		return false;
++	}
++
++	p = bootargs;
++	while ((p = strstr(p, key)) != NULL) {
++		if (p == bootargs || p[-1] == ' ' || p[-1] == '\t')
++			val = p + key_len;
++		p += key_len;
++	}
++
++	if (!val || strlen(val) < 17 ||
++	    (val[17] != '\0' && val[17] != ' ' && val[17] != '\t' && val[17] != '\n') ||
++	    !mac_pton(val, mac)) {
++		of_node_put(chosen);
++		return false;
++	}
++	of_node_put(chosen);
++
++	for (i = 0; i < 6; i++) {
++		if (mac[i] != 0x00)
++			all_zero = false;
++		if (mac[i] != 0xff)
++			all_ff = false;
++	}
++	if (all_zero || all_ff)
++		return false;
++
++	/* Bluetooth bdaddr_t is LSB-first (reverse of colon-hex display order). */
++	for (i = 0; i < 6; i++)
++		bdaddr->b[i] = mac[5 - i];
++
++	return true;
++}
++
+ static int qca_setup(struct hci_uart *hu)
+ {
+ 	struct hci_dev *hdev = hu->hdev;
+@@ -2078,6 +2133,18 @@ static int qca_setup(struct hci_uart *hu)
+ 	else
+ 		hu->hdev->set_bdaddr = qca_set_bdaddr;
+ 
++	if (!bacmp(&hdev->public_addr, BDADDR_ANY) &&
++	    (!hu->serdev || !device_property_present(&hu->serdev->dev, "local-bd-address"))) {
++		bdaddr_t cmdline_bdaddr;
++
++		if (qca_read_cmdline_bdaddr(&cmdline_bdaddr)) {
++			bacpy(&hdev->public_addr, &cmdline_bdaddr);
++			hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
++			bt_dev_info(hdev, "QCA: using androidboot.btmacaddr %pMR",
++				    &hdev->public_addr);
++		}
++	}
++
+ 	if (soc_type == QCA_QCA2066)
+ 		qca_configure_hfp_offload(hdev);
+ 

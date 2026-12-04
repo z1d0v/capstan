@@ -1,0 +1,28 @@
+# Maintainer: z1d0v <142060150+z1d0v@users.noreply.github.com>
+# SPDX-License-Identifier: MIT
+# Hyprland fallback session: capstan-hyprland.service (system unit, runs as the session user),
+# capstan-start-hyprland and the skel hyprland.lua start hook. Until 0.1.0-1 these were in capstan-session.
+# Choose it with `capstan-sys session compositor hyprland` (takes effect at the next session start).
+# 0.7.0-1 (Capstan 0.7.0): release version, was 0.1.0-1; same files as 0.1.0-1.
+pkgname=capstan-session-hyprland
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Capstan Hyprland fallback session (capstan-hyprland.service, capstan-start-hyprland, hyprland.lua)"
+arch=('any')
+license=('MIT')
+depends=('capstan-session' 'capstan-platform' 'hyprland' 'seatd')
+optdepends=('capstan-aquamarine: aquamarine without the renderer retry on the KMS-only panel'
+            'capstan-theme: wallpaper user units started from the Hyprland hook'
+            'capstan-splash: boot splash handed over to Hyprland')
+source=('capstan-start-hyprland' 'capstan-hyprland.service' 'hyprland.lua' 'LICENSE')
+sha256sums=('0ec5c5064f3bc94c37e3794b5e952b9db091ccd9bf3d05282370a8f9f98d4f11'
+            'c7ad732daa2d7af5390b13a18489b65f603c7d8c0ecc35ef26db4248f4b70d83'
+            '6bc6448aff8715edfd4c6aef7f30a3efc192c9ce9a9eeab78e07c99ce2c5b6f9'
+            '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
+
+package() {
+  install -Dm755 capstan-start-hyprland "$pkgdir/usr/bin/capstan-start-hyprland"
+  install -Dm644 capstan-hyprland.service "$pkgdir/usr/lib/systemd/system/capstan-hyprland.service"
+  install -Dm644 hyprland.lua "$pkgdir/etc/skel/.config/hypr/hyprland.lua"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

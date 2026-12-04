@@ -1,0 +1,282 @@
+From 7fd1b567f69d777514fb1d57eaec28fb3b39f0a1 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 15:57:08 +0000
+Subject: [PATCH 21/60] arm64: dts: imx8mp-icx1298: Type-C port, charger
+ extcons, charger variant
+
+FUSB251 + FUSB307 (connector, PDOs, timings as on 5.4), CBTU02043 SS mux,
+OTG_EN VBUS source, Sony nop phy, dwc3 dual role through the TCPM role
+switch (SuperSpeed again), USB3 PHY vbus supply and swing tuning, and
+the BQ25898 extcon links. The charger stays disabled in
+imx8mp-icx1298.dtb; imx8mp-icx1298-charger.dtb enables it.
+---
+ arch/arm64/boot/dts/freescale/Makefile        |   1 +
+ .../dts/freescale/imx8mp-icx1298-charger.dts  |  12 ++
+ .../boot/dts/freescale/imx8mp-icx1298.dts     | 173 ++++++++++++++++--
+ 3 files changed, 169 insertions(+), 17 deletions(-)
+ create mode 100644 arch/arm64/boot/dts/freescale/imx8mp-icx1298-charger.dts
+
+diff --git a/arch/arm64/boot/dts/freescale/Makefile b/arch/arm64/boot/dts/freescale/Makefile
+index cb423f5ad..956967903 100644
+--- a/arch/arm64/boot/dts/freescale/Makefile
++++ b/arch/arm64/boot/dts/freescale/Makefile
+@@ -276,6 +276,7 @@ dtb-$(CONFIG_ARCH_MXC) += imx8mp-dhcom-pdk3.dtb
+ dtb-$(CONFIG_ARCH_MXC) += imx8mp-dhcom-picoitx.dtb
+ dtb-$(CONFIG_ARCH_MXC) += imx8mp-edm-g-wb.dtb
+ dtb-$(CONFIG_ARCH_MXC) += imx8mp-icx1298.dtb
++dtb-$(CONFIG_ARCH_MXC) += imx8mp-icx1298-charger.dtb
+ dtb-$(CONFIG_ARCH_MXC) += imx8mp-evk.dtb imx8mp-evk-rm67191.dtb imx8mp-evk-it6263-lvds-dual-channel.dtb \
+ 			  imx8mp-evk-rpmsg.dtb imx8mp-evk-ecspi-slave.dtb \
+ 			  imx8mp-evk-jdi-wuxga-lvds-panel.dtb imx8mp-evk-flexcan2.dtb \
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298-charger.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-charger.dts
+new file mode 100644
+index 000000000..2ca2d3a0a
+--- /dev/null
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-charger.dts
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * NW-WM1AM2 (ICX1298) 6.18 test variant: imx8mp-icx1298.dts with the
++ * BQ25898 charger enabled (bq25898_icx_charger, limit_54=1 by default).
++ * Use only after the base DTB passed the Type-C checks (TEST.md 5c).
++ */
++
++#include "imx8mp-icx1298.dts"
++
++&charger1 {
++	status = "okay";
++};
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+index 23a7f8681..1ff7b0b98 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298.dts
+@@ -142,6 +142,43 @@ reg_audio_pwr: regulator-audio-pwr {
+ 		regulator-always-on;
+ 	};
+ 
++	/* VBUS source (BQ25898 OTG boost enable), used by the FUSB307 TCPC. */
++	reg_otg_en: regulator-otg-en {
++		compatible = "regulator-fixed";
++		regulator-name = "OTG_EN";
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_otg_en>;
++		regulator-min-microvolt = <5062000>;
++		regulator-max-microvolt = <5062000>;
++		gpio = <&gpio1 17 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	/* CBTU02043 SuperSpeed orientation mux (Sony cbtu02043-icx-switch). */
++	cbtu02043 {
++		compatible = "shes,cbtu02043-icx";
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_typec_mux>;
++		/* hiz-fix: absent = follow the connection state (as on 5.4) */
++		/* hiz-gpios ACTIVE_HIGH: high = Hi-Z, low = on */
++		hiz-gpios = <&gpio1 12 GPIO_ACTIVE_HIGH>;
++		/* switch-gpios ACTIVE_LOW: low = CC1 (normal), high = CC2 (reverse) */
++		switch-gpios = <&gpio1 13 GPIO_ACTIVE_LOW>;
++		orientation-switch;
++		status = "okay";
++
++		port {
++			usbc_bus_sel_acxab: endpoint {
++				remote-endpoint = <&typec_con_ss>;
++			};
++		};
++	};
++
++	/* Sony virtual USB phy: forwards the gadget's vbus_draw to the charger. */
++	usbphynop1: usbphynop1 {
++		compatible = "svs,usb-nop-xceiv-icx";
++	};
++
+ 	/* Panel rails: Sony drives LCD_PWRP / LCD_PWRN as plain GPIOs (pwrp first, then pwrn). */
+ 	reg_lcd_pwrp: regulator-lcd-pwrp {
+ 		compatible = "regulator-fixed";
+@@ -415,10 +452,9 @@ &i2c2 {
+ 	status = "okay";
+ 
+ 	/*
+-	 * Only the fuel gauge is described. FUSB307 TCPC, FUSB251 protector
+-	 * and the CBTU02043 mux on this bus stay untouched (no nodes) until
+-	 * the Type-C port; 5.4's settings stay latched.
+-	 * lc709204_icx runs read_only=1 by default (no writes to the gauge).
++	 * Fuel gauge + the Type-C port (FUSB251 CC protector, FUSB307 TCPC),
++	 * as on 5.4. lc709204_icx runs read_only=1 by default (no writes to
++	 * the gauge).
+ 	 */
+ 	gauge: fuel-gauge@b {
+ 		compatible = "shes,lc709204";
+@@ -447,6 +483,93 @@ gauge: fuel-gauge@b {
+ 		status_interval = <1800>; /* sec */
+ 		full_battery_capacity = <3000000>; /* uAh */
+ 	};
++
++	/* FUSB251 Type-C CC line protector */
++	fusb251_0: fusb251@28 {
++		compatible = "shes,fusb251";
++		reg = <0x28>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_typec_cc_protector0>;
++		interrupt-parent = <&gpio1>;
++		interrupts = <14 IRQ_TYPE_LEVEL_LOW>;	/* GPIO1_IO14 */
++		status = "okay";
++	};
++
++	/* FUSB307 Type-C port controller (Sony fusb307_icx + tcpm_icx). */
++	fusb307: fusb307@50 {
++		compatible = "shes,fusb307_icx";
++		pinctrl-names = "default";
++		pinctrl-0 = <&pinctrl_typec>;
++		reg = <0x50>;
++		interrupt-parent = <&gpio1>;
++		interrupts = <15 IRQ_TYPE_LEVEL_LOW>;	/* GPIO1_IO15 */
++		/* orient-by-tcpm: absent, orientation is driven by the CBTU02043 GPIOs */
++		toggling-restart = <0x00000001>;	/* restart toggling when CCx are open */
++		snk-default-current-limit = <500>;	/* mA */
++		vbus-src-suspend;
++		vbus-src-supply = <&reg_otg_en>;
++		status = "okay";
++
++		port {
++			typec_dr_sw: endpoint {
++				remote-endpoint = <&usb3_drd_sw>;
++			};
++		};
++
++		usb_con: connector {
++			compatible = "usb-c-connector";
++			label = "USB-C";
++			power-role = "dual";
++			data-role = "dual";
++			try-power-role = "sink";
++			pr-swap-cc-debounce =   <200>; /* ms */
++			src-vbus-ramped-up =    <250>; /* ms */
++			caps-count-max =        < 10>; /* times */
++			caps-count-enough =     < 10>; /* times */
++			typec-send-source-cap = <150>; /* ms */
++			snk-try-wait-vbus =     <250>; /* ms */
++			unattached-snk-hold =   <500>; /* ms */
++			unattached-src-hold =     <0>; /* ms */
++			src-attach-wait-hold =  <160>; /* ms */
++			src-attach-wait-hold-to-try =  <150>; /* ms */
++			src_trywait_debounce =  <160>; /* ms */
++			try-role-unattached = <0>;	/* 0: Try.SNK */
++			reject-pr-swap-source;
++			disable-pr-set-source;
++			request-max-ma;
++			vconn-to-open;
++			source-pdos = <PDO_FIXED(5000, 900,
++					PDO_FIXED_USB_COMM |
++					PDO_FIXED_SUSPEND |
++					PDO_FIXED_DUAL_ROLE |
++					PDO_FIXED_DATA_SWAP)>;
++			sink-pdos = <PDO_FIXED(5000, 500,
++					PDO_FIXED_USB_COMM |
++					PDO_FIXED_DUAL_ROLE |
++					PDO_FIXED_DATA_SWAP)>;
++			/*
++			 * Discover Identity response, values of 5.4's
++			 * VDO_ID_HEADER(host, device, UFP PDUSB peripheral,
++			 * no modal, DFP undefined, connector 0, VID 0x054c),
++			 * Cert STAT 0, VDO_PRODUCT(0x0e00, 0x0100).
++			 */
++			discover-identity-vdo = <0xd000054c 0x00000000 0x0e000100>;
++			op-sink-microwatt = <2500000>;
++			self-powered;
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@1 {
++					reg = <1>;
++					typec_con_ss: endpoint {
++						remote-endpoint = <&usbc_bus_sel_acxab>;
++					};
++				};
++			};
++		};
++	};
+ };
+ 
+ &i2c3 {
+@@ -527,8 +650,9 @@ led@0 {
+ 	/*
+ 	 * Not described: BMA422 accelerometer @0x19 (Bosch bma4xy).
+ 	 * BQ25898 charger @0x6b: Sony's node as on 5.4 (PVT2 boards use the
+-	 * dmp1 values), driver ported, status disabled until the Type-C
+-	 * extcon sources exist and the probe-time writes are reviewed.
++	 * dmp1 values) with its extcon sources. Disabled in this DTB; the
++	 * imx8mp-icx1298-charger.dtb variant enables it. The driver resets
++	 * the chip on probe and clamps to the 5.4 maxima (limit_54=1).
+ 	 */
+ 
+ 	charger1: charger@6b {
+@@ -543,11 +667,7 @@ charger1: charger@6b {
+ 		/* Link from extcon sources USB AC detector,
+ 		 *	Type-C detector, and USB PHY (USB state).
+ 		 */
+-		/*
+-		 * 5.4: extcon = <&usb3_phy0>, <&fusb307>, <&usbphynop1>;
+-		 * (USB3 PHY extcon, FUSB307 Type-C, Sony nop PHY). None of them
+-		 * exists on 6.18 yet; restore it together with the Type-C port.
+-		 */
++		extcon = <&usb3_phy0>, <&fusb307>, <&usbphynop1>;
+ 		ti,charge-current = <(1984 * 1000)>;
+ 		ti,charge-current-warm = <(1377 * 1000)>;
+ 		ti,precharge-current = <(256 * 1000)>;
+@@ -822,6 +942,8 @@ bluetooth {
+ 
+ &usb3_phy0 {
+ 	fsl,phy-tx-preemp-amp-tune-microamp = <1800>;
++	fsl,phy-pcs-tx-swing-full-percent = <100>;	/* 5.4: fsl,phy-pcs-tx-swing-full = <0x7f> */
++	vbus-power-supply = <&fusb307>;			/* 5.4: vbus-power-source */
+ 	status = "okay";
+ };
+ 
+@@ -831,20 +953,37 @@ &usb3_0 {
+ 
+ &usb_dwc3_0 {
+ 	/*
+-	 * Device mode only, no Type-C stack: the FUSB307/TCPM/CBTU02043 mux are
+-	 * Sony drivers. USB 2.0 only, since the SuperSpeed lanes go through the
+-	 * CBTU02043 orientation mux that nothing drives here. Gadget = NCM
+-	 * (10.55.0.1) set up by the initramfs / rootfs as today.
++	 * As on 5.4: dual role through Sony's TCPM (usb-role-switch, FUSB307
++	 * graph link), SuperSpeed through the CBTU02043 mux. Until tcpm_icx
++	 * sets a role, dwc3 stays in its default (peripheral) role, so the
++	 * NCM gadget (10.55.0.1) works as before.
+ 	 */
+-	dr_mode = "peripheral";
+-	maximum-speed = "high-speed";
++	dr_mode = "otg";
++	hnp-disable;
++	srp-disable;
++	adp-disable;
++	usb-role-switch;
++	role-switch-default-mode = "peripheral";
+ 	snps,usb2-lpm-disable;
+ 	snps,has-lpm-erratum;
+ 	snps,lpm-nyet-threshold = /bits/ 8 <0x0f>;
++	shes,nop-phy = <&usbphynop1>;
++	/*
++	 * extcon index 2 = FUSB307 (used by 5.4's gadget PD-adaptive code);
++	 * 0 cells are placeholders, dwc3 ignores them (as on 5.4).
++	 */
++	extcon = <0>, <0>, <&fusb307>;
++	max-power-ss5g = <900>; /* mA, 5.4 gadget SS MaxPower (not ported) */
+ 	assigned-clocks = <&clk IMX8MP_CLK_HSIO_AXI>;
+ 	assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_800M>;
+ 	assigned-clock-rates = <400000000>;
+ 	status = "okay";
++
++	port {
++		usb3_drd_sw: endpoint {
++			remote-endpoint = <&typec_dr_sw>;
++		};
++	};
+ };
+ 
+ /* QCA9377 Wi-Fi, SDIO (ath10k_sdio + ath10k/QCA9377/hw1.0/firmware-sdio-5.bin) */

@@ -1,0 +1,31 @@
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 12:00:00 +0000
+Subject: [PATCH] drm: stop retrying the renderer on a primary GPU without an EGL device
+
+On a KMS-only primary node with no matching EGL device (e.g. imx-drm without a
+render node, software GL), initMgpu() fails on every commit, flooding the log
+and wasting CPU. Log once and continue without an aquamarine renderer, the way
+evdi is handled.
+---
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+index 688ed97..ef5e2ff 100644
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -899,7 +899,16 @@ bool Aquamarine::CDRMBackend::updateSecondaryRendererState(DRMFBList* deferred)
+         if (rendererState.renderer && rendererState.allocator)
+             return true;
+ 
+-        return initMgpu();
++        if (initMgpu())
++            return true;
++
++        // Capstan: no EGL device matches this KMS-only node (e.g. imx-drm without a render node, software GL).
++        // Retrying on every commit only floods the log and wastes CPU; behave like evdi (no aq renderer) instead.
++        backend->log(AQ_LOG_WARNING, std::format("drm: no EGL renderer for primary gpu {}, disabling renderer retries", gpu->path));
++        rendererRequired = false;
++        rendererState.renderer.reset();
++        rendererState.allocator.reset();
++        return true;
+     }
+ 
+     const bool hasEnabledOutputs = std::ranges::any_of(connectors, [](const auto& c) { return c->status == DRM_MODE_CONNECTED && c->output && c->output->enabledState; });

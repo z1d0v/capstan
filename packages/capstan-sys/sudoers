@@ -1,0 +1,3 @@
+# capstan-sys: members of the "capstan" group (the session user) may run the
+# battery/backlight/power helper without a password when its daemon socket is down.
+%capstan ALL=(root) NOPASSWD: /usr/bin/capstan-sys

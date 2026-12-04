@@ -1,0 +1,355 @@
+#!/usr/bin/python3 -u
+# SPDX-License-Identifier: MIT
+"""capstan-bt-uart: bring up the QCA9377 (ROME) Bluetooth UART and hand it to the kernel as a plain H4 adapter.
+
+Why not hci_qca: Linux 5.4's built-in hci_qca loads the patch and NVM fine, but the generic HCI init then sends
+Read Default Erroneous Data Reporting (0x0c5a). This controller advertises it and answers "Unknown HCI Command",
+so init fails and the adapter never shows up. Newer kernels have a quirk for it; this one doesn't, and the
+Bluetooth core is built in. hci_qca also refuses a pty (no modem-control lines).
+
+So this program does what hci_qca's setup does, in userspace (same steps as drivers/bluetooth/btqca.c):
+  1. UART at 115200 with RTS/CTS, then QCA's set-baudrate command (0xfc48) and 3 Mbaud on both ends,
+  2. read the SoC version (EDL 0x19) and pick the patch and NVM for it (qca/rampatch_<ver>.bin and qca/nvm_<ver>.bin,
+     or the player's own rampatch_tlv_3.2.tlv and nvm_tlv_3.2.bin),
+  3. download both as 243-byte TLV segments (EDL 0x1e). The NVM is edited on the way like btqca does
+     (HCI tag 17: baud), except that in-band sleep and deep sleep are switched OFF, because plain H4 has no IBS,
+  4. HCI Reset, then set the board's public address (NVM tag 2) from the kernel command line
+     (androidboot.btmacaddr), if there is one.
+Then it creates a pty, attaches it with `btattach -P h4`, and relays bytes between the pty and the UART. The only
+change on the way is clearing the 0x0c5a bit in the Read Local Supported Commands reply.
+
+Usage: capstan-bt-uart [--tty /dev/ttymxc2] [--fw-dir /usr/lib/firmware] [--speed 3000000] [--setup-only]
+Exit codes: 0 stopped cleanly, 2 setup failed, 3 btattach failed.
+"""
+import argparse
+import errno
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+QCA_BAUD_IDX = {115200: 0, 230400: 5, 460800: 7, 921600: 10, 1000000: 11, 2000000: 13, 3000000: 14}
+IBS = (0xFC, 0xFD, 0xFE)
+OP_EDL = 0xFC00
+OP_NVM_ACCESS = 0xFC0B
+OP_SET_BAUD = 0xFC48
+OP_RESET = 0x0C03
+OP_READ_LOCAL_COMMANDS = 0x1002
+EV_CC, EV_CS, EV_VENDOR = 0x0E, 0x0F, 0xFF
+EDL_VER_REQ, EDL_TLV_REQ = 0x19, 0x1E
+EDL_APP_VER_RES, EDL_TLV_DNLD_RES, EDL_NVM_ACCESS_RES = 0x02, 0x04, 0x0B
+SEG = 243
+TAG_BDADDR, TAG_HCI, TAG_DEEP_SLEEP = 2, 17, 27
+# commands[] octet 18 bit 1: Read Default Erroneous Data Reporting (what Linux 5.4 hci_core.c tests)
+ERR_DATA_OCTET, ERR_DATA_BIT = 18, 0x02
+
+
+class SetupError(Exception):
+    pass
+
+
+def log(*a):
+    print("capstan-bt-uart:", *a, file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ pure helpers (unit-tested)
+
+class H4:
+    """Incremental H4 framer: feed(bytes) -> list of complete packets (type byte first)."""
+    HDR = {0x01: (3, lambda h: h[2]), 0x02: (4, lambda h: h[2] | h[3] << 8),
+           0x03: (3, lambda h: h[2]), 0x04: (2, lambda h: h[1])}
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.junk = 0
+
+    def feed(self, data):
+        self.buf += data
+        out = []
+        while self.buf:
+            t = self.buf[0]
+            if t in IBS or t not in self.HDR:
+                if t not in IBS:
+                    self.junk += 1
+                out.append(bytes(self.buf[:1]))
+                del self.buf[:1]
+                continue
+            hl, plen = self.HDR[t]
+            if len(self.buf) < 1 + hl:
+                break
+            n = 1 + hl + plen(self.buf[1:1 + hl])
+            if len(self.buf) < n:
+                break
+            out.append(bytes(self.buf[:n]))
+            del self.buf[:n]
+        return out
+
+
+def hci_cmd(opcode, params=b""):
+    return struct.pack("<BHB", 0x01, opcode, len(params)) + bytes(params)
+
+
+def patch_event(pkt):
+    """Clear the Read Default Erroneous Data Reporting bit in the Read Local Supported Commands reply."""
+    # 04 0e plen ncmd op_lo op_hi status commands[64]
+    if len(pkt) >= 7 + 64 and pkt[0] == 0x04 and pkt[1] == EV_CC and (pkt[4] | pkt[5] << 8) == OP_READ_LOCAL_COMMANDS:
+        b = bytearray(pkt)
+        b[7 + ERR_DATA_OCTET] &= ~ERR_DATA_BIT & 0xFF
+        return bytes(b)
+    return pkt
+
+
+def tlv_tags(nvm):
+    """[(offset of the tag header, tag_id, tag_len)] of an NVM TLV file."""
+    type_len = struct.unpack_from("<I", nvm, 0)[0]
+    if type_len & 0xFF != 2:
+        raise SetupError("not an NVM TLV file")
+    end, i, tags = 4 + (type_len >> 8), 4, []
+    while i + 12 <= end:
+        tag, ln = struct.unpack_from("<HH", nvm, i)
+        tags.append((i, tag, ln))
+        i += 12 + ln
+    return tags
+
+
+def edit_nvm(nvm, baud_idx):
+    """btqca's NVM edits for a plain-H4 host: UART baud set, in-band sleep and deep sleep off."""
+    b = bytearray(nvm)
+    for off, tag, ln in tlv_tags(b):
+        d = off + 12
+        if tag == TAG_HCI and ln >= 3:
+            b[d] &= 0x7F          # no software in-band sleep (H4 has no IBS)
+            b[d + 2] = baud_idx   # UART baud
+        elif tag == TAG_DEEP_SLEEP and ln >= 1:
+            b[d] &= 0xFE          # no deep sleep (it needs the IBS wake-up)
+    return bytes(b)
+
+
+def parse_bdaddr(cmdline):
+    m = re.search(r"androidboot\.btmacaddr=([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})", cmdline)
+    if not m:
+        return None
+    a = bytes(int(x, 16) for x in m.group(1).split(":"))
+    if a in (bytes(6), b"\xff" * 6):
+        return None
+    return a[::-1]  # HCI byte order (little endian)
+
+
+def firmware_paths(fw_dir, ver, exists=os.path.exists):
+    """Linux's names (qca/rampatch_<ver>.bin, qca/nvm_<ver>.bin) first, then the names the player's own firmware
+    uses (rampatch_tlv_<rom>.tlv, nvm_tlv_<rom>.bin, e.g. 3.2 for ROM 0x0302)."""
+    rom = ver & 0xFFFF
+    cands = [(f"{fw_dir}/qca/rampatch_{ver:08x}.bin", f"{fw_dir}/qca/nvm_{ver:08x}.bin"),
+             (f"{fw_dir}/rampatch_tlv_{rom >> 8}.{rom & 0xFF}.tlv", f"{fw_dir}/nvm_tlv_{rom >> 8}.{rom & 0xFF}.bin")]
+    for patch, nvm in cands:
+        if exists(patch) and exists(nvm):
+            return patch, nvm
+    raise SetupError(f"no firmware for QCA version 0x{ver:08x} (looked for {cands[0][0]} and {cands[1][0]})")
+
+
+def soc_version(vse_params):
+    # params: cresp rtype product_id(4) patch_ver(2) rom_ver(2) soc_id(4)
+    if len(vse_params) < 14 or vse_params[0] != 0x00 or vse_params[1] != EDL_APP_VER_RES:
+        raise SetupError(f"bad version reply {vse_params.hex()}")
+    _pid, _patch, rom, soc = struct.unpack_from("<IHHI", vse_params, 2)
+    return (soc << 16) | (rom & 0xFFFF)
+
+
+# ------------------------------------------------------------------ UART
+
+def set_uart(fd, speed):
+    tty.setraw(fd)
+    attr = termios.tcgetattr(fd)
+    b = getattr(termios, f"B{speed}")
+    attr[4] = attr[5] = b
+    attr[2] = (attr[2] & ~(termios.CSIZE | termios.PARENB | termios.CSTOPB)) | termios.CS8 | termios.CLOCAL \
+        | termios.CREAD | termios.CRTSCTS
+    termios.tcsetattr(fd, termios.TCSANOW, attr)
+
+
+def write_all(fd, data):
+    while data:
+        try:
+            data = data[os.write(fd, data):]
+        except BlockingIOError:
+            select.select([], [fd], [], 1.0)
+        except InterruptedError:
+            pass
+
+
+class Ctrl:
+    def __init__(self, fd):
+        self.fd = fd
+        self.h4 = H4()
+        self.queue = []
+
+    def events(self, timeout):
+        end = time.monotonic() + timeout
+        while True:
+            while self.queue:
+                yield self.queue.pop(0)
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            r, _, _ = select.select([self.fd], [], [], left)
+            if r:
+                try:
+                    self.queue += [p for p in self.h4.feed(os.read(self.fd, 4096)) if p[0] == 0x04]
+                except BlockingIOError:
+                    pass
+
+    def send(self, pkt):
+        write_all(self.fd, pkt)
+
+    def wait(self, match, timeout=2.0, what="event"):
+        for ev in self.events(timeout):
+            code, params = ev[1], ev[3:]
+            if match(code, params):
+                return params
+        raise SetupError(f"timeout waiting for {what}")
+
+    def cmd_cc(self, opcode, params=b"", timeout=2.0):
+        self.send(hci_cmd(opcode, params))
+        p = self.wait(lambda c, p: c == EV_CC and len(p) >= 4 and (p[1] | p[2] << 8) == opcode, timeout,
+                      f"command complete 0x{opcode:04x}")
+        if p[3] != 0:
+            raise SetupError(f"0x{opcode:04x} failed with status 0x{p[3]:02x}")
+        return p
+
+    def edl_vse(self, payload, rtype, opcode=OP_EDL, timeout=2.0):
+        self.send(hci_cmd(opcode, payload))
+        # rtype None: any vendor event (the NVM-access reply format differs between ROM versions)
+        return self.wait(lambda c, p: c == EV_VENDOR and (rtype is None or (len(p) >= 2 and p[1] == rtype)),
+                         timeout, "vendor event" if rtype is None else f"vendor event 0x{rtype:02x}")
+
+
+def download(ctrl, blob, name):
+    for i in range(0, len(blob), SEG):
+        seg = blob[i:i + SEG]
+        p = ctrl.edl_vse(bytes([EDL_TLV_REQ, len(seg)]) + seg, EDL_TLV_DNLD_RES)
+        if p[0] != 0x00 or (len(p) > 2 and p[2] != 0):
+            raise SetupError(f"{name}: segment {i // SEG} rejected ({p.hex()})")
+    log(f"downloaded {name} ({len(blob)} bytes)")
+
+
+def setup(fd, fw_dir, speed, bdaddr):
+    ctrl = Ctrl(fd)
+    set_uart(fd, 115200)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+    baud_idx = QCA_BAUD_IDX[speed]
+    if speed != 115200:
+        ctrl.send(hci_cmd(OP_SET_BAUD, bytes([baud_idx])))
+        termios.tcdrain(fd)
+        time.sleep(0.3)
+        set_uart(fd, speed)
+        list(ctrl.events(0.2))  # drop the baud-rate vendor event (sent at either speed)
+        ctrl.queue.clear()
+    ver = soc_version(ctrl.edl_vse(bytes([EDL_VER_REQ]), EDL_APP_VER_RES))
+    log(f"QCA controller version 0x{ver:08x}")
+    patch_path, nvm_path = firmware_paths(fw_dir, ver)
+    with open(patch_path, "rb") as f:
+        patch = f.read()
+    with open(nvm_path, "rb") as f:
+        nvm = edit_nvm(f.read(), baud_idx)
+    download(ctrl, patch, "rampatch")
+    time.sleep(0.01)
+    download(ctrl, nvm, "nvm")
+    ctrl.cmd_cc(OP_RESET, timeout=3.0)
+    if bdaddr:
+        # Same as btqca's qca_set_bdaddr_rome: NVM tag 2, answered by a vendor event.
+        try:
+            ctrl.send(hci_cmd(OP_NVM_ACCESS, bytes([0x01, TAG_BDADDR, 6]) + bdaddr))
+            p = ctrl.wait(lambda c, p: c == EV_VENDOR or (c in (EV_CC, EV_CS) and OP_NVM_ACCESS in (
+                p[1] | p[2] << 8 if c == EV_CC and len(p) >= 3 else -1,
+                p[2] | p[3] << 8 if c == EV_CS and len(p) >= 4 else -1)), 2.0, "NVM access reply")
+            log(f"public address set (reply {p[:4].hex()})")
+        except SetupError as e:
+            log(f"public address not set: {e}")  # not fatal; the controller keeps its default address
+    list(ctrl.events(0.1))
+    return ver
+
+
+# ------------------------------------------------------------------ main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="capstan-bt-uart")
+    ap.add_argument("--tty", default="/dev/ttymxc2")
+    ap.add_argument("--fw-dir", default="/usr/lib/firmware")
+    ap.add_argument("--speed", type=int, default=3000000, choices=sorted(QCA_BAUD_IDX))
+    ap.add_argument("--btattach", default="/usr/bin/btattach")
+    ap.add_argument("--setup-only", action="store_true")
+    args = ap.parse_args(argv)
+
+    with open("/proc/cmdline") as f:
+        bdaddr = parse_bdaddr(f.read())
+    uart = os.open(args.tty, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        setup(uart, args.fw_dir, args.speed, bdaddr)
+    except (SetupError, OSError, termios.error) as e:
+        log(f"setup failed: {e}")
+        return 2
+    if args.setup_only:
+        return 0
+
+    master, slave = os.openpty()
+    tty.setraw(slave)
+    os.set_blocking(master, False)
+    slave_path = os.ttyname(slave)
+    child = subprocess.Popen([args.btattach, "-B", slave_path, "-P", "h4", "-S", str(args.speed)])
+    log(f"relaying {args.tty} <-> {slave_path} (btattach pid {child.pid})")
+
+    stop = False
+
+    def on_signal(*_):
+        nonlocal stop
+        stop = True
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    up, down = H4(), H4()
+    while not stop and child.poll() is None:
+        try:
+            r, _, _ = select.select([uart, master], [], [], 1.0)
+        except InterruptedError:
+            continue
+        if master in r:
+            try:
+                data = os.read(master, 65536)
+            except BlockingIOError:
+                data = b""
+            except OSError as e:
+                if e.errno != errno.EIO:
+                    raise
+                time.sleep(0.05)
+                data = b""
+            for pkt in up.feed(data):
+                write_all(uart, pkt)
+        if uart in r:
+            try:
+                data = os.read(uart, 65536)
+            except BlockingIOError:
+                data = b""
+            for pkt in down.feed(data):
+                write_all(master, patch_event(pkt))
+    rc = 0
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+    elif not stop:
+        rc = 3
+    os.close(slave)
+    log(f"stopped: btattach exit {child.returncode} (unparsed bytes host={up.junk} ctrl={down.junk})")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

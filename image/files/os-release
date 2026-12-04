@@ -1,0 +1,7 @@
+NAME="Capstan"
+PRETTY_NAME="Capstan (NW-WM1AM2)"
+ID=capstan
+ID_LIKE=arch
+VERSION="0.7.0"
+VERSION_ID=0.7.0
+BUILD_ID=rolling

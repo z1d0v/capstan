@@ -1,0 +1,179 @@
+--- a/PKGBUILD
++++ b/PKGBUILD
+@@ -18,16 +18,13 @@
+ pkgbase=systemd
+ pkgname=('systemd'
+          'systemd-libs'
+-         'systemd-resolvconf'
+-         'systemd-sysvcompat'
+-         'systemd-tests'
+-         'systemd-ukify')
++         'systemd-sysvcompat')
+ # Upstream versioning is incompatible with pacman's version comparisons, one
+ # way or another. We use proper version for pacman here (no dash for rc
+ # release!), and change in source array below.
+ pkgver=259.5
+ pkgrel=1
+-arch=('x86_64')
++arch=('x86_64' 'aarch64')
+ license=('LGPL-2.1-or-later')
+ url='https://www.github.com/systemd/systemd'
+ makedepends=('acl' 'apparmor' 'cryptsetup' 'docbook-xsl' 'gperf' 'lz4' 'xz' 'pam' 'libelf'
+@@ -36,7 +33,7 @@
+              'python-jinja' 'python-lxml' 'quota-tools' 'shadow' 'git'
+              'meson' 'libseccomp' 'pcre2' 'audit' 'kexec-tools' 'libxkbcommon'
+              'bash-completion' 'p11-kit' 'systemd' 'libfido2' 'tpm2-tss' 'rsync'
+-             'bpf' 'libbpf' 'clang' 'llvm' 'curl' 'gnutls' 'python-pyelftools'
++             'curl' 'gnutls' 'python-pyelftools'
+              'libpwquality' 'qrencode' 'python-pefile')
+ options=('!distcc')
+ conflicts=("mkinitcpio<38-1")
+@@ -66,7 +63,8 @@
+         '30-systemd-daemon-reload-user.hook'
+         '35-systemd-restart-marked.hook'
+         '35-systemd-udev-reload.hook'
+-        '35-systemd-update.hook')
++        '35-systemd-update.hook'
++        'capstan-sbsign-openssl4.patch')
+ sha512sums=('9a08b35fd71b4377bac7ff6d592e3890006d3633665ec86c679665d7b2ece0ffcffc2ac3ff6477d288633aed2ca5a0051fde3391e880abc307339b43d974ef66'
+             'ddb9401e47d0bf01874f255803a4b2167ec631484189d29d03694101fd9c77724e735f16d99c5f4ffd8061ae78839b2826ff0e0a925a6f0dbca25f2cfb271a82'
+             '61032d29241b74a0f28446f8cf1be0e8ec46d0847a61dadb2a4f096e8686d5f57fe5c72bcf386003f6520bc4b5856c32d63bf3efe7eb0bc0deefc9f68159e648'
+@@ -84,7 +82,8 @@
+             '190112e38d5a5c0ca91b89cd58f95595262a551530a16546e1d84700fc9644aa2ca677953ffff655261e8a7bff6e6af4e431424df5f13c00bc90b77c421bc32d'
+             'f6b154fdc612916d7788720cf703e34255b43ba2d19413de5f3f63f07508f4ce561ca138f987c2118c7128e1dfb01976b0ac7d5efee4d9ebaadd180e70fa013e'
+             'a50d202a9c2e91a4450b45c227b295e1840cc99a5e545715d69c8af789ea3dd95a03a30f050d52855cabdc9183d4688c1b534eaa755ebe93616f9d192a855ee3'
+-            '825b9dd0167c072ba62cabe0677e7cd20f2b4b850328022540f122689d8b25315005fa98ce867cf6e7460b2b26df16b88bb3b5c9ebf721746dce4e2271af7b97')
++            '825b9dd0167c072ba62cabe0677e7cd20f2b4b850328022540f122689d8b25315005fa98ce867cf6e7460b2b26df16b88bb3b5c9ebf721746dce4e2271af7b97'
++            '9f3d54614e570737d09b0861ef1226e04d9c47e2da9d758c151c9a413e528b832468bf2d0ecf7a477cfae83cc460e11f34a4690e8abf9917068f81a487005425')
+ 
+ _meson_version="${pkgver}-${pkgrel}"
+ _systemd_src_dir="${pkgbase}"
+@@ -113,6 +112,8 @@
+ 
+   # Replace cdrom/dialout/tape groups with optical/uucp/storage
+   patch -Np1 -i ../0001-Use-Arch-Linux-device-access-groups.patch
++  # Capstan: OpenSSL 4 made ASN1_STRING opaque
++  patch -Np1 -i ../capstan-sbsign-openssl4.patch
+ 
+   # return if not a git repository
+   if ! git status >/dev/null 2>&1; then
+@@ -149,7 +150,7 @@
+   )
+ 
+   LDFLAGS+=" -Wl,-fuse-ld=bfd"
+-  CFLAGS+=" -fno-lto"
++  CFLAGS+=" -fno-lto -Wno-error=discarded-qualifiers"
+   CXXFLAGS+=" -fno-lto"
+ 
+   local _meson_options=(
+@@ -161,12 +162,14 @@
+     -Dapparmor=enabled
+     -Dbootloader=enabled
+     -Dxenctrl=disabled
+-    -Dbpf-framework=enabled
++    -Dbpf-framework=disabled
++    -Dp11kit=disabled
+     -Dima=false
+-    -Dinstall-tests=true
++    -Dinstall-tests=false
++    -Dtests=false
+     -Dlibidn2=enabled
+     -Dlz4=enabled
+-    -Dman=enabled
++    -Dman=disabled
+     -Dselinux=disabled
+     -Dsshdprivsepdir=/usr/share/empty.sshd
+     -Dsysupdated=enabled
+@@ -261,31 +264,31 @@
+   mv "$pkgdir"/usr/lib/lib{nss,systemd,udev}*.so* systemd-libs/lib/
+   mv "$pkgdir"/usr/lib/pkgconfig systemd-libs/lib/pkgconfig
+   mv "$pkgdir"/usr/include systemd-libs/include
+-  mv "$pkgdir"/usr/share/man/man3 systemd-libs/man3
++  mv "$pkgdir"/usr/share/man/man3 systemd-libs/man3 || true
+ 
+   # ukify shipped in separate package
+   if [[ $CARCH != "armv7h" ]]; then
+     install -d -m0755 systemd-ukify/{bin,systemd,man1,install.d}
+     mv "$pkgdir"/usr/bin/ukify systemd-ukify/bin/
+     mv "$pkgdir"/usr/lib/systemd/ukify systemd-ukify/systemd/
+-    mv "$pkgdir"/usr/share/man/man1/ukify.1 systemd-ukify/man1/
++    mv "$pkgdir"/usr/share/man/man1/ukify.1 systemd-ukify/man1/ || true
+     # we move the ukify hook itself, but keep 90-uki-copy.install in place,
+     # because there are other ways to generate UKIs w/o ukify, e.g. w/ mkinitcpio
+     mv "$pkgdir"/usr/lib/kernel/install.d/60-ukify.install systemd-ukify/install.d
+   fi
+ 
+   # manpages shipped with systemd-sysvcompat
+-  rm "$pkgdir"/usr/share/man/man8/{halt,poweroff,reboot,shutdown}.8
++  rm "$pkgdir"/usr/share/man/man8/{halt,poweroff,reboot,shutdown}.8 || true
+ 
+   # executable (symlinks) shipped with systemd-sysvcompat
+   rm "$pkgdir"/usr/bin/{halt,init,poweroff,reboot,shutdown}
+ 
+   # files shipped with systemd-resolvconf
+-  rm "$pkgdir"/usr/{bin/resolvconf,share/man/man1/resolvconf.1}
++  rm "$pkgdir"/usr/{bin/resolvconf,share/man/man1/resolvconf.1} || true
+ 
+   # tests shipped with systemd-tests (for upstream)
+   install -d -m0755 systemd-tests/
+-  mv "$pkgdir"/usr/lib/systemd/tests systemd-tests/
++  install -d systemd-tests/tests
+ 
+   # avoid a potential conflict with [core]/filesystem
+   rm "$pkgdir"/usr/share/factory/etc/{issue,nsswitch.conf}
+@@ -321,7 +324,7 @@
+ 
+   # symlink kernel-install to installkernel
+   ln -s kernel-install "$pkgdir"/usr/bin/installkernel
+-  ln -s kernel-install.8.gz "$pkgdir"/usr/share/man/man8/installkernel.8.gz
++  ln -s kernel-install.8.gz "$pkgdir"/usr/share/man/man8/installkernel.8.gz || true
+ }
+ 
+ package_systemd-libs() {
+@@ -335,10 +338,10 @@
+   conflicts=('libsystemd')
+   replaces=('libsystemd')
+ 
+-  install -d -m0755 "$pkgdir"/usr/share/man
++  install -d -m0755 "$pkgdir"/usr/share/man || true
+   mv systemd-libs/lib "$pkgdir"/usr/lib
+   mv systemd-libs/include "$pkgdir"/usr/include
+-  mv systemd-libs/man3 "$pkgdir"/usr/share/man/man3
++  mv systemd-libs/man3 "$pkgdir"/usr/share/man/man3 || true
+ }
+ 
+ package_systemd-resolvconf() {
+@@ -350,8 +353,8 @@
+   install -d -m0755 "$pkgdir"/usr/bin
+   ln -s resolvectl "$pkgdir"/usr/bin/resolvconf
+ 
+-  install -d -m0755 "$pkgdir"/usr/share/man/man1
+-  ln -s resolvectl.1.gz "$pkgdir"/usr/share/man/man1/resolvconf.1.gz
++  install -d -m0755 "$pkgdir"/usr/share/man/man1 || true
++  ln -s resolvectl.1.gz "$pkgdir"/usr/share/man/man1/resolvconf.1.gz || true
+ }
+ 
+ package_systemd-sysvcompat() {
+@@ -360,7 +363,7 @@
+   depends=("systemd=${pkgver}")
+ 
+   install -D -m0644 -t "$pkgdir"/usr/share/man/man8 \
+-    build/man/{halt,poweroff,reboot,shutdown}.8
++    build/man/{halt,poweroff,reboot,shutdown}.8 || true
+ 
+   install -d -m0755 "$pkgdir"/usr/bin
+   ln -s ../lib/systemd/systemd "$pkgdir"/usr/bin/init
+@@ -384,11 +387,11 @@
+   optdepends=('python-pillow: Show the size of splash image'
+               'sbsigntools: Sign the embedded kernel')
+ 
+-  install -d -m0755 "$pkgdir"/usr/{lib/kernel,share/man}
++  install -d -m0755 "$pkgdir"/usr/{lib/kernel,share/man} || true
+   if [[ $CARCH != "armv7h" ]]; then
+     mv systemd-ukify/bin "$pkgdir"/usr/bin
+     mv systemd-ukify/systemd "$pkgdir"/usr/lib/systemd
+-    mv systemd-ukify/man1 "$pkgdir"/usr/share/man/man1
++    mv systemd-ukify/man1 "$pkgdir"/usr/share/man/man1 || true
+     mv systemd-ukify/install.d "$pkgdir"/usr/lib/kernel/install.d
+   fi
+ }

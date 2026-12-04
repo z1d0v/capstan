@@ -1,0 +1,34 @@
+# Units enabled on a Capstan image (applied by `systemctl preset-all` at image build).
+enable systemd-networkd.service
+enable systemd-resolved.service
+# capstan-clock restores the saved clock at boot and syncs SNTP on Wi-Fi connect (60 min rate limit);
+# systemd-timesyncd is kept disabled so it does not fire offline DNS retry bursts every ~31 s without internet.
+disable systemd-timesyncd.service
+# capstan-clock: the time restored at boot and set from the computer (USB) or NTP (Wi-Fi) on connect.
+enable capstan-clock.service
+enable sshd.service
+enable seatd.service
+enable serial-getty@.service ttyGS0
+enable capstan-usb-gadget.service
+enable capstan-display.service
+enable capstan-sway.service
+# The Hyprland fallback (capstan-session-hyprland) is chosen with `capstan-sys session compositor hyprland`.
+disable capstan-hyprland.service
+enable capstan-input.service
+enable capstan-dac-tables.service
+enable capstan-audio-route.service
+enable capstan-sys.service
+enable capstan-splash.service
+enable capstan-splash-timings.service
+enable capstan-modules-late.service
+enable capstan-growroot.service
+enable capstan-boot-success.service
+# Radios stay off until `capstan-sys wifi|bluetooth on` starts these (capstan-radio).
+disable iwd.service
+disable bluetooth.service
+# Bluetooth audio (capstan-bluealsa): bluealsa is WantedBy=bluetooth.target, capstan-bt-codec WantedBy=bluetooth.service,
+# both Requisite=bluetooth.service: they start only with `capstan-sys bluetooth on` (not on the hci0 target udev reaches
+# at boot) and stop with bluetooth.service. bluealsa-aplay stays off.
+enable bluealsa.service
+enable capstan-bt-codec.service
+enable capstan-bootlog.timer

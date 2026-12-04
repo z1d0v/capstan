@@ -1,0 +1,116 @@
+# Capstan theme manifest. Keys a theme omits fall back along inherits, then to tokyo-night (base). The active default is midnight-gold.
+[theme]
+id = "midnight-gold"
+name = "Midnight Gold"
+description = "Gold-lit night: deep navy, gold accents, cream text and brushed-silver details, painted vinyl and tape motifs glowing on navy, from a tonearm to record-groove dunes; full width like Modern."
+author = "Capstan"
+version = "2"
+license = "CC0 1.0"
+inherits = "tokyo-night"
+
+# Font sizes and [layout] lengths are density-independent pixels (dp):
+# 1 dp = 1 px at 160 dpi. capstan-theme multiplies by the live panel
+# scale (dpi/160) and writes metrics.json plus resolved.json.
+[fonts]
+ui = "DejaVu Sans"
+ui_size = 12
+ui_weight = 400
+mono = "DejaVu Sans Mono"
+mono_size = 11
+mono_weight = 400
+display = "DejaVu Sans"
+display_size = 18
+display_weight = 700
+
+# Type scale in design px (1 dp = 1 px at the AM2 design width). Overridable
+# per theme; the player, widgets, osd, bar, shade and lock all read these.
+[type]
+caption = 16
+body = 20
+title = 24
+display = 64
+
+# Lengths are in dp, except tile_cols, tile_rows and button_style.
+# min_touch_px is the same unit (historical name); prefer min_touch.
+[layout]
+radius = 3
+radius_small = 2
+radius_large = 8
+gap = 8
+gap_tight = 4
+gap_loose = 14
+pad = 12
+pad_tight = 8
+border_size = 2
+button_style = "bezel"
+button_height = 48
+icon_size = 24
+icon_size_sm = 16
+icon_size_lg = 32
+progress_height = 4
+tile_cols = 3
+tile_rows = 3
+min_touch = 48
+min_touch_px = 48
+
+[wallpaper]
+file = "backgrounds/01-panel"
+mode = "fill"
+# file is a logical stem; capstan-theme prefers SVG, then the
+# best-fit portrait/landscape raster for the current panel.
+
+
+[cursor]
+theme = "Adwaita"
+size = 24
+
+[icons]
+play = "icons/play.svg"
+pause = "icons/pause.svg"
+play_pause = "icons/play_pause.svg"
+stop = "icons/stop.svg"
+next = "icons/next.svg"
+previous = "icons/previous.svg"
+seek_forward = "icons/seek_forward.svg"
+seek_back = "icons/seek_back.svg"
+shuffle = "icons/shuffle.svg"
+repeat = "icons/repeat.svg"
+repeat_one = "icons/repeat_one.svg"
+volume = "icons/volume.svg"
+volume_low = "icons/volume_low.svg"
+volume_high = "icons/volume_high.svg"
+volume_mute = "icons/volume_mute.svg"
+battery = "icons/battery.svg"
+battery_charging = "icons/battery_charging.svg"
+battery_low = "icons/battery_low.svg"
+battery_full = "icons/battery_full.svg"
+hold = "icons/hold.svg"
+hold_off = "icons/hold_off.svg"
+power = "icons/power.svg"
+jack = "icons/jack.svg"
+jack_3_5 = "icons/jack_3_5.svg"
+jack_4_4 = "icons/jack_4_4.svg"
+jack_unplugged = "icons/jack_unplugged.svg"
+hires = "icons/hires.svg"
+dsd = "icons/dsd.svg"
+bitperfect = "icons/bitperfect.svg"
+back = "icons/back.svg"
+menu = "icons/menu.svg"
+settings = "icons/settings.svg"
+home = "icons/home.svg"
+search = "icons/search.svg"
+library = "icons/library.svg"
+eq = "icons/eq.svg"
+sound = "icons/sound.svg"
+folder = "icons/folder.svg"
+album = "icons/album.svg"
+artist = "icons/artist.svg"
+track = "icons/track.svg"
+playlist = "icons/playlist.svg"
+favorite = "icons/favorite.svg"
+favorite_off = "icons/favorite_off.svg"
+more = "icons/more.svg"
+
+[sounds]
+# Optional UI sounds. A missing file, or an omitted key,
+# falls back to the default theme (which ships none).

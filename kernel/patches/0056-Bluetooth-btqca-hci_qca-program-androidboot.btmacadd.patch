@@ -1,0 +1,168 @@
+From 5af91e1a08285126b7519fb3b8a9f2014a7214fe Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:27:34 +0000
+Subject: [PATCH 56/60] Bluetooth: btqca/hci_qca: program androidboot.btmacaddr
+ through NVM tag 2 on ROME
+
+The first version (f196b4ee5) set HCI_QUIRK_INVALID_BDADDR so the core
+called qca_set_bdaddr_rome() (EDL_NVM_ACCESS_SET, tag 2) after setup,
+right before the init HCI_Reset. On the ICX1298 (ROME 0x00230302, IBS +
+deep sleep enabled in NVM) that HCI_Reset intermittently timed out on
+warm boot (hci0: Opcode 0x0c03 failed: -110, 1 of 3 boots), leaving hci0
+unregistered from mgmt.
+
+The board NVM (nvm_00230302.bin) has no tag 2, so the address is not
+part of the download. Instead of a late vendor write, parse the cmdline
+address before qca_uart_setup() into hdev->public_addr (no quirk) and
+have btqca insert a tag 2 entry at the head of the NVM TLV (or patch an
+existing one) before download, as Qualcomm's libbt-vendor does. The
+controller boots with the board address; the HCI sequence is identical
+to the stock driver (no extra vendor command, no set_bdaddr).
+
+Tested on 6.18.37-capstan618-28 with the modules swapped: 13/13 module
+reloads and 4/4 warm boots, hci0 = cmdline address, no 0x0c03 timeouts.
+---
+ drivers/bluetooth/btqca.c   | 60 ++++++++++++++++++++++++++++++++++++-
+ drivers/bluetooth/hci_qca.c | 30 +++++++++++--------
+ 2 files changed, 77 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/bluetooth/btqca.c b/drivers/bluetooth/btqca.c
+index 4eb21e61d..412265565 100644
+--- a/drivers/bluetooth/btqca.c
++++ b/drivers/bluetooth/btqca.c
+@@ -430,6 +430,15 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
+ 
+ 				memcpy(&config->bdaddr, tlv_nvm->data, sizeof(bdaddr_t));
+ 
++				/* Board address supplied by the transport driver
++				 * (e.g. androidboot.btmacaddr): program it with the
++				 * NVM rather than by a later vendor command.
++				 */
++				if (soc_type == QCA_ROME &&
++				    bacmp(&hdev->public_addr, BDADDR_ANY))
++					memcpy(tlv_nvm->data, &hdev->public_addr,
++					       sizeof(bdaddr_t));
++
+ 				break;
+ 
+ 			case EDL_TAG_ID_HCI:
+@@ -567,6 +576,51 @@ static int qca_inject_cmd_complete_event(struct hci_dev *hdev)
+ 	return hci_recv_frame(hdev, skb);
+ }
+ 
++/* ROME: add an NVM tag 2 (BD address) carrying hdev->public_addr when the
++ * board NVM file has none, so the controller boots with the board address
++ * instead of needing EDL_NVM_ACCESS_SET after setup. @data must have room
++ * for QCA_NVM_BDADDR_TAG_LEN more bytes. Returns the new size.
++ */
++#define QCA_NVM_BDADDR_TAG_LEN	(sizeof(struct tlv_type_nvm) + sizeof(bdaddr_t))
++
++static int qca_nvm_add_bdaddr(struct hci_dev *hdev, u8 *data, int size)
++{
++	struct tlv_type_hdr *tlv = (struct tlv_type_hdr *)data;
++	struct tlv_type_nvm *tag;
++	u32 type_len, length;
++	unsigned int idx = 0;
++
++	if (size < (int)sizeof(*tlv))
++		return size;
++
++	type_len = le32_to_cpu(tlv->type_len);
++	length = type_len >> 8;
++	if ((type_len & 0xff) != 2 || length + sizeof(*tlv) > (u32)size)
++		return size;
++
++	while (idx + sizeof(*tag) <= length) {
++		tag = (struct tlv_type_nvm *)(tlv->data + idx);
++		if (le16_to_cpu(tag->tag_id) == EDL_TAG_ID_BD_ADDR)
++			return size;	/* patched in qca_tlv_check_data() */
++		idx += sizeof(*tag) + le16_to_cpu(tag->tag_len);
++	}
++
++	memmove(tlv->data + QCA_NVM_BDADDR_TAG_LEN, tlv->data,
++		size - sizeof(*tlv));
++	tag = (struct tlv_type_nvm *)tlv->data;
++	tag->tag_id = cpu_to_le16(EDL_TAG_ID_BD_ADDR);
++	tag->tag_len = cpu_to_le16(sizeof(bdaddr_t));
++	tag->reserve1 = 0;
++	tag->reserve2 = 0;
++	memcpy(tag->data, &hdev->public_addr, sizeof(bdaddr_t));
++
++	length += QCA_NVM_BDADDR_TAG_LEN;
++	tlv->type_len = cpu_to_le32((length << 8) | 2);
++	bt_dev_info(hdev, "QCA NVM: added BD address tag");
++
++	return size + QCA_NVM_BDADDR_TAG_LEN;
++}
++
+ static int qca_download_firmware(struct hci_dev *hdev,
+ 				 struct qca_fw_config *config,
+ 				 enum qca_btsoc_type soc_type,
+@@ -618,7 +672,7 @@ static int qca_download_firmware(struct hci_dev *hdev,
+ 	}
+ 
+ 	size = fw->size;
+-	data = vmalloc(fw->size);
++	data = vmalloc(fw->size + QCA_NVM_BDADDR_TAG_LEN);
+ 	if (!data) {
+ 		bt_dev_err(hdev, "QCA Failed to allocate memory for file: %s",
+ 			   config->fwname);
+@@ -629,6 +683,10 @@ static int qca_download_firmware(struct hci_dev *hdev,
+ 	memcpy(data, fw->data, size);
+ 	release_firmware(fw);
+ 
++	if (config->type == TLV_TYPE_NVM && soc_type == QCA_ROME &&
++	    bacmp(&hdev->public_addr, BDADDR_ANY))
++		size = qca_nvm_add_bdaddr(hdev, data, size);
++
+ 	ret = qca_tlv_check_data(hdev, config, data, size, soc_type);
+ 	if (ret)
+ 		goto out;
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index 0fca7c049..06b8622e0 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -2082,6 +2082,24 @@ static int qca_setup(struct hci_uart *hu)
+ 			goto out;
+ 	}
+ 
++	/* ROME: take the factory address from androidboot.btmacaddr and let
++	 * btqca write it into NVM tag 2 while the NVM is downloaded (as
++	 * Qualcomm's libbt-vendor does), instead of a separate
++	 * EDL_NVM_ACCESS_SET after setup. The late vendor write left the
++	 * controller intermittently deaf to the following HCI_Reset
++	 * (0x0c03 -110 on warm boot).
++	 */
++	if (soc_type == QCA_ROME && !bacmp(&hdev->public_addr, BDADDR_ANY) &&
++	    (!hu->serdev || !device_property_present(&hu->serdev->dev, "local-bd-address"))) {
++		bdaddr_t cmdline_bdaddr;
++
++		if (qca_read_cmdline_bdaddr(&cmdline_bdaddr)) {
++			bacpy(&hdev->public_addr, &cmdline_bdaddr);
++			bt_dev_info(hdev, "QCA: using androidboot.btmacaddr %pMR (NVM tag 2)",
++				    &hdev->public_addr);
++		}
++	}
++
+ 	/* Setup patch / NVM configurations */
+ 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
+ 			firmware_name, rampatch_name);
+@@ -2133,18 +2151,6 @@ static int qca_setup(struct hci_uart *hu)
+ 	else
+ 		hu->hdev->set_bdaddr = qca_set_bdaddr;
+ 
+-	if (!bacmp(&hdev->public_addr, BDADDR_ANY) &&
+-	    (!hu->serdev || !device_property_present(&hu->serdev->dev, "local-bd-address"))) {
+-		bdaddr_t cmdline_bdaddr;
+-
+-		if (qca_read_cmdline_bdaddr(&cmdline_bdaddr)) {
+-			bacpy(&hdev->public_addr, &cmdline_bdaddr);
+-			hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
+-			bt_dev_info(hdev, "QCA: using androidboot.btmacaddr %pMR",
+-				    &hdev->public_addr);
+-		}
+-	}
+-
+ 	if (soc_type == QCA_QCA2066)
+ 		qca_configure_hfp_offload(hdev);
+ 

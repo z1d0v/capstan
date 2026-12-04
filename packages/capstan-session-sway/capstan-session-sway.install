@@ -1,0 +1,5 @@
+# Nothing is enabled or started here: the image preset enables capstan-sway.service, and on an installed system
+# `capstan-sys session compositor sway` switches at the next session start.
+post_install() {
+  echo ">>> choose this session with: capstan-sys session compositor sway (takes effect at the next session start)"
+}
