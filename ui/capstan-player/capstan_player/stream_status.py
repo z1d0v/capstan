@@ -126,6 +126,24 @@ class StreamStatus:
         )
 
 
+def takes_precedence(stream: Any, local_np: Any = None) -> bool:
+    """True when capstan-stream should override local MPD in UI and transport.
+
+    An actively playing/buffering stream always takes precedence. A paused
+    stream stays shown while local MPD is paused or stopped, but yields
+    immediately whenever local MPD is actively playing.
+    """
+    if stream is None or not getattr(stream, "active", False):
+        return False
+    if getattr(stream, "is_playing", False):
+        return True
+    local_playing = bool(
+        local_np is not None
+        and (getattr(local_np, "playing", False) or getattr(local_np, "status", "") == "Playing")
+    )
+    return not local_playing
+
+
 def read(path: str | os.PathLike | None = None) -> StreamStatus:
     p = status_path(path)
     try:

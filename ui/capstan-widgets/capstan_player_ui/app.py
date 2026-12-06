@@ -332,6 +332,8 @@ class PlayerWindow:
         st = self.st
         st.stream = stream
         self._stream_read_at = time.monotonic()
+        self._last_file = None
+        self._last_album_key = None
         st.np = stream.to_now_playing()
         st.art_path = stream.cover_path or ""
         st.file = ""
@@ -346,15 +348,18 @@ class PlayerWindow:
         from capstan_player import stream_status
 
         new = stream_status.read() if status is None else status
+        local_np = getattr(getattr(self, "client", None), "np", None)
+        effective = new if stream_status.takes_precedence(new, local_np) else stream_status.StreamStatus()
         old = getattr(self.st, "stream", None)
-        if new == old:
+        if effective == old:
             return False
-        if new.active:
-            self._apply_active_stream(new)
+        if effective.active:
+            self._apply_active_stream(effective)
             self._cover_update(animate=self.st.nav.visible)
         else:
-            self.st.stream = new
-            self._last_file = None  # force full MPD restore now that stream ended
+            self.st.stream = effective
+            self._last_file = None  # force full MPD restore now that stream ended or yielded
+            self._last_album_key = None
             self._sync_body(full=True)
             return True
         self._update_tick()
@@ -640,16 +645,13 @@ class PlayerWindow:
         from capstan_player import stream_status
 
         stream = stream_status.read()
-        if stream.active:
+        local_np = getattr(getattr(self, "client", None), "np", None)
+        if stream_status.takes_precedence(stream, local_np):
             self._apply_active_stream(stream)
         else:
-            self.st.stream = stream
-            if getattr(self, "client", None) is not None:
-                try:
-                    if getattr(self.client, "np", None) is not None:
-                        self.st.np = self.client.np
-                except Exception:
-                    pass
+            self.st.stream = stream_status.StreamStatus()
+            if local_np is not None:
+                self.st.np = local_np
         if not self.st.nav.open_view(view, has_track=self.st.has_track):
             return
         if self.st.nav.screen != "search" and self.st.search.focused:
@@ -936,14 +938,15 @@ class PlayerWindow:
 
         st, c = self.st, self.client
         st.audio = audio_status.read()
-        st.stream = stream_status.read()
-        if st.stream.active:
-            self._apply_active_stream(st.stream)
+        raw_stream = stream_status.read()
+        if stream_status.takes_precedence(raw_stream, c.np):
+            self._apply_active_stream(raw_stream)
             self._cover_update(animate=st.nav.visible)
             self._update_tick()
             if st.nav.visible:
                 self.da.queue_draw()
             return
+        st.stream = stream_status.StreamStatus()
         st.np = c.np
         st.np.position_s = c.live_position(st.audio)
         if c.file != self._last_file:

@@ -181,8 +181,11 @@ def _play_pause_handler(np_tile):
         from capstan_player import audio_status, stream_status
         from capstan_player_ui.client import play_pause as mpris_play_pause
 
+        cur_np = getattr(np_tile, "nowplaying", None) or getattr(np_tile, "np", None)
+        sources = getattr(np_tile, "sources", None)
+        local_playing = getattr(sources, "active", None) == "library" if sources is not None else False
         stream = stream_status.read()
-        if stream.active:
+        if stream.active and (stream.is_playing or not local_playing):
             if stream.is_playing:
                 stream_status.send_command_async("pause")
                 return
@@ -193,7 +196,6 @@ def _play_pause_handler(np_tile):
             stream_status.send_command_async("resume")
             return
 
-        cur_np = getattr(np_tile, "np", None)
         is_playing = bool(cur_np is not None and (getattr(cur_np, "playing", False) or getattr(cur_np, "status", "") == "Playing"))
         if not is_playing:
             st = audio_status.read()

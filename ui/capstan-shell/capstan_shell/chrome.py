@@ -482,9 +482,15 @@ class ChromeApp:
         return out
 
     def _active_np(self) -> NowPlaying:
-        """Active stream NowPlaying when capstan-stream is active, else local MPRIS."""
+        """Active stream NowPlaying when capstan-stream takes precedence, else local MPRIS."""
         snp = getattr(self, "_stream_np", None)
-        return snp if snp is not None else self.np
+        if snp is None:
+            return self.np
+        stream_playing = bool(getattr(snp, "playing", False) or getattr(snp, "status", "") == "Playing")
+        local_playing = bool(getattr(self.np, "playing", False) or getattr(self.np, "status", "") == "Playing")
+        if local_playing and not stream_playing:
+            return self.np
+        return snp
 
     def _on_stream_file(self) -> None:
         try:

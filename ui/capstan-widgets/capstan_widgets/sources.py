@@ -310,17 +310,18 @@ def home_state(np: NowPlaying | None, stream: Any = None, services: tuple[str, .
     While capstan-stream is active (stream.json with a live PID) the stream is
     the track; otherwise MPD's (MPRIS) track."""
     local = np or NowPlaying()
-    if stream is not None and getattr(stream, "active", False):
+    local_playing = bool(local.has_track and (local.playing or local.status == "Playing"))
+    stream_active = bool(stream is not None and getattr(stream, "active", False))
+    stream_playing = bool(stream is not None and getattr(stream, "is_playing", False))
+    if stream_active and (stream_playing or not local_playing):
         shown = stream.to_now_playing()
         svc = str(getattr(stream, "service", "") or "")
-        playing = bool(getattr(stream, "is_playing", False))
-        src = SourceState(active="streaming" if playing else None,
-                          title=shown.title if playing else "", artist=shown.artist if playing else "",
+        src = SourceState(active="streaming" if stream_playing else None,
+                          title=shown.title if stream_playing else "", artist=shown.artist if stream_playing else "",
                           services=tuple(services), online=bool(online), streaming=True, service=svc)
         return shown, src
-    playing = bool(local.has_track and (local.playing or local.status == "Playing"))
-    src = SourceState(active="library" if playing else None,
-                      title=local.display_title if playing else "", artist=local.artist if playing else "",
+    src = SourceState(active="library" if local_playing else None,
+                      title=local.display_title if local_playing else "", artist=local.artist if local_playing else "",
                       services=tuple(services), online=bool(online))
     return local, src
 

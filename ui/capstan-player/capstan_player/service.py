@@ -284,8 +284,25 @@ class PlayerRuntime:
         if not st.can_play:
             raise queueops.OpError(st.play_block_message or st.message)
 
+    def _stop_stream_for_local_play(self) -> None:
+        """Stop an active (playing or paused) optional capstan-stream before local MPD play.
+
+        Clears stream.json and releases the DAC synchronously so MPD never races on ALSA
+        and the player / mini-player UI immediately follows local playback.
+        """
+        try:
+            from capstan_player import stream_status
+        except Exception:
+            return
+        st = stream_status.read()
+        if not st.active:
+            return
+        rep = stream_status.send_command("stop", timeout=2.0)
+        log.info("local playback: stopped capstan-stream (state=%s) ok=%s", st.state, rep.get("ok"))
+
     def play_position(self, pos: int):
         self._gate()
+        self._stop_stream_for_local_play()
         return self._with_client(lambda c: queueops.play_position(c, pos))
 
     def remove_position(self, pos: int):
@@ -339,11 +356,13 @@ class PlayerRuntime:
             start = next((i for i, t in enumerate(items) if start_file in (t["file"], t["path"])), 0)
         else:  # play bar: from the first track this player can play
             start = next((i for i, t in enumerate(items) if t.get("playable")), 0)
+        self._stop_stream_for_local_play()
         return self._with_client(lambda c: libraryops.play_list(c, items, start, shuffle))
 
     def play_playlist(self, name: str, index: int = 0, shuffle: bool = False):
         self._gate()
         items = self.playlist_page(name)["tracks"]
+        self._stop_stream_for_local_play()
         return self._with_client(lambda c: libraryops.play_list(c, items, int(index), shuffle))
 
     def enqueue(self, uri: str, where: str):
@@ -470,6 +489,8 @@ class PlayerRuntime:
             return False
         st = stream_status.read()
         if not st.active:
+            return False
+        if not st.is_playing and self._playback_word() == "play":
             return False
         cmd = {
             "toggle": "pause" if st.is_playing else "resume",
