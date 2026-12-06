@@ -891,6 +891,8 @@ def probe_wifi_connect(
             err.startswith("unknown request") and "wifi" in err
         ):
             return "unavailable"
+        if "wifi needs " in err and "connect" not in err:
+            return "unavailable"
         if "unknown" in err and "connect" in err:
             return "unavailable"
         if res.get("ok", True) or err in WIFI_CONNECT_ERRORS or "known" in res or "state" in res:

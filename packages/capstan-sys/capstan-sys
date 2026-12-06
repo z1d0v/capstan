@@ -583,12 +583,12 @@ class Sys:
             self._radio = capstan_radio.Radio()
         return self._radio
 
-    def radio_cmd(self, radio, op, value=None):
+    def radio_cmd(self, radio, op, value=None, req=None):
         """wifi/bluetooth verbs. Serialised (switching a radio takes seconds); the daemon runs them off its main
         loop. Every switch rewrites /run/capstan/radio.json ({"wifi": {...}, "bluetooth": {...}})."""
         with self.radio_lock:
-            st = self.radio.handle(radio, op, value)
-            if op != "status" and not (op == "country" and value in (None, "", "status", "suggest")):
+            st = self.radio.handle(radio, op, value, req=req)
+            if op not in ("status", "known") and not (op == "country" and value in (None, "", "status", "suggest")):
                 try:
                     full = self.radio.status()
                     for k in ("scan", "scan_count"):
@@ -1283,7 +1283,7 @@ def handle_cmd(s, req):
     if cmd == "dsp":
         return handle_dsp(s, req)
     if cmd in RADIO_CMDS:
-        return s.radio_cmd(cmd, op or "status", req.get("value"))
+        return s.radio_cmd(cmd, op or "status", req.get("value"), req=req)
     if cmd == "power":
         action = str(req.get("action") or req.get("value") or op or "")
         if action == "pause-sleep":     # the pause-sleep timer: check everything again, suspend only if still due
@@ -2866,8 +2866,32 @@ def parse_argv(argv):
             if len(args) == 3:
                 req["value"] = args[2]
             return "client", req, flags
+        if radio == "wifi" and sub == "known":
+            if len(args) > 2:
+                raise ValueError("wifi known takes no arguments")
+            return "client", {"cmd": radio, "op": "known"}, flags
+        if radio == "wifi" and sub == "connect":
+            if len(args) < 3 or len(args) > 4:
+                raise ValueError("wifi connect SSID [--hidden]")
+            hidden = False
+            if len(args) == 4:
+                if args[3] != "--hidden":
+                    raise ValueError("wifi connect SSID [--hidden]")
+                hidden = True
+            return "client", {"cmd": radio, "op": "connect", "ssid": args[2], "hidden": hidden}, flags
+        if radio == "wifi" and sub == "forget":
+            if len(args) != 3:
+                raise ValueError("wifi forget SSID")
+            return "client", {"cmd": radio, "op": "forget", "ssid": args[2]}, flags
+        if radio == "wifi" and sub == "autoconnect":
+            if len(args) != 4 or args[3] not in ("on", "off"):
+                raise ValueError("wifi autoconnect SSID on|off")
+            return "client", {"cmd": radio, "op": "autoconnect", "ssid": args[2], "on": args[3] == "on"}, flags
         if len(args) > 2 or sub not in ("status", "on", "off", "scan"):
-            raise ValueError(f"{radio} needs status|on|off|scan" + ("|country" if radio == "wifi" else ""))
+            raise ValueError(
+                f"{radio} needs status|on|off|scan"
+                + ("|country|known|connect|forget|autoconnect" if radio == "wifi" else "")
+            )
         return "client", {"cmd": radio, "op": sub}, flags
     if op == "device":
         if args[1:] not in ([], ["--json"]):

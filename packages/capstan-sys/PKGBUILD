@@ -88,7 +88,7 @@
 #          of the same kind): suspend 1.6 s after the unplug, the replug into the Mac woke it on IRQ 45 (fusb307).
 pkgname=capstan-sys
 pkgver=0.8.0
-pkgrel=5
+pkgrel=6
 pkgdesc="Capstan battery, charger, backlight, screen timeout, power, DSP and radio control helper (NW-WM1AM2 / WM1ZM2)"
 arch=('any')
 license=('MIT')
@@ -102,11 +102,11 @@ optdepends=('capstan-device: the device description in /usr/share/capstan/device
             'capstan-radio: the wifi and bluetooth verbs (iwd, bluez, capstan-bt-uart)')
 backup=('etc/sudoers.d/10-capstan-sys' 'etc/capstan/power.conf')
 source=('capstan-sys' 'capstan_device.py' 'capstan_dsp.py' 'capstan_quiet.py' 'capstan_radio.py' 'capstan-sys.service' 'sudoers' 'power.conf' 'LICENSE' 'capstan-sys.tmpfiles')
-sha256sums=('765164289e9df90a6e415265e0a20490c33dd6c3fe69f1b1c5dc02fa19b2790d'
+sha256sums=('c2c4852ccaa342e7ea6f0d396718b25d47ba0b2f3e95b7d5126193887482419a'
             '2d34340ca39a2e5d7c3eb476d93fa4dbac433dd19b315a824aeca74b84d5ed2d'
             '68bf8b9d9c9e0734c3748e32894fa16385fe2003c7fd32a0b6de5598b5284e8e'
             '11924a010c780741b9b584d667f26d84af71dcf6e0059c0c41f6b9959bf405fe'
-            '8833ad5b1ca1ca05c088d5677c4ac3ddf787a45d25ec5689531fe1e83765de19'
+            'd476a2758a17287306251eda47fe6336ce4d7f761aaf8a1bbc2d6db82173b998'
             '4f5a8f0bca471cf5ba13297f56d918ae55f639a611065c1760d44894d0221950'
             '90f6d5f7934deadf2b2864f1d0b52fff1a4dc6f1800fc8a3b894f6c6b9a0aea7'
             '74bc2a7a8610e039acc3465820e618158e1eb3be9d422a55a400960c9bbb2739'
