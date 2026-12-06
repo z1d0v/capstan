@@ -490,7 +490,8 @@ class PlayerRuntime:
         st = stream_status.read()
         if not st.active:
             return False
-        if not st.is_playing and self._playback_word() == "play":
+        playback_fn = getattr(self, "_playback_word", None)
+        if not st.is_playing and callable(playback_fn) and playback_fn() == "play":
             return False
         cmd = {
             "toggle": "pause" if st.is_playing else "resume",
