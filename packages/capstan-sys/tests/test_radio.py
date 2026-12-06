@@ -554,7 +554,10 @@ class WifiJoinTest(unittest.TestCase):
             "            Hidden\n"
             "         *  AutoConnect         yes\n"
         )
-        self.ip_out = "3: wlan0    inet 192.168.10.161/24 brd 192.168.10.255 scope global dynamic wlan0\\       valid_lft 86400sec\n"
+        self.ip_out = (
+            "3: wlan0    inet 192.168.10.161/24 brd 192.168.10.255 "
+            "scope global dynamic wlan0\\ valid_lft 86400sec\n"
+        )
         self.link_out = "Connected to 22:bd:9c:cd:e6:63 (on wlan0)\n\tSSID: P1\n"
         self.connect_attempts = 0
         self.retry_succeeds = False
