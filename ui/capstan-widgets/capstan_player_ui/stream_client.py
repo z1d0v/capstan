@@ -185,13 +185,15 @@ class StreamBrowseClient:
                 continue
             ids.append(tid)
             raw_tracks.append({
+                "service": svc,
                 "id": tid,
                 "title": str(t.get("title") or ""),
                 "artist": str(t.get("artist") or ""),
                 "album": str(t.get("album") or ""),
-                "cover_url": t.get("cover_url") or None,
                 "duration_s": int(t.get("duration_s") or t.get("duration") or 0),
-                "quality": t.get("quality") or None,
+                "cover_url": t.get("cover_url") or None,
+                "quality_tag": t.get("quality_tag") or t.get("quality") or None,
+                "track_number": int(t["track_no"]) if t.get("track_no") else None,
             })
         if not ids:
             return {"ok": False, "error": "no tracks"}

@@ -235,6 +235,8 @@ class UnifiedStreamingTests(unittest.TestCase):
                 self.assertEqual(len(st_tracks), 1)
                 rep = cli.play_tracks("tidal", st_tracks, 0)
                 self.assertTrue(rep["ok"])
+                pq = next(r for r in srv.requests if r.get("cmd") == "play_queue")
+                self.assertEqual(pq["tracks"][0]["service"], "tidal")
         finally:
             srv.close()
 
