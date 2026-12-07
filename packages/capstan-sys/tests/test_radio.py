@@ -485,14 +485,14 @@ class CliTest(unittest.TestCase):
         self.assertEqual(m.parse_argv(["wifi", "country"])[1], {"cmd": "wifi", "op": "country"})
         self.assertEqual(m.parse_argv(["wifi", "country", "US"])[1], {"cmd": "wifi", "op": "country", "value": "US"})
         self.assertEqual(m.parse_argv(["wifi", "known"])[1], {"cmd": "wifi", "op": "known"})
-        self.assertEqual(m.parse_argv(["wifi", "connect", "P1"])[1],
-                         {"cmd": "wifi", "op": "connect", "ssid": "P1", "hidden": False})
-        self.assertEqual(m.parse_argv(["wifi", "connect", "P1", "--hidden"])[1],
-                         {"cmd": "wifi", "op": "connect", "ssid": "P1", "hidden": True})
-        self.assertEqual(m.parse_argv(["wifi", "forget", "P1"])[1],
-                         {"cmd": "wifi", "op": "forget", "ssid": "P1"})
-        self.assertEqual(m.parse_argv(["wifi", "autoconnect", "P1", "off"])[1],
-                         {"cmd": "wifi", "op": "autoconnect", "ssid": "P1", "on": False})
+        self.assertEqual(m.parse_argv(["wifi", "connect", "HomeWiFi"])[1],
+                         {"cmd": "wifi", "op": "connect", "ssid": "HomeWiFi", "hidden": False})
+        self.assertEqual(m.parse_argv(["wifi", "connect", "HomeWiFi", "--hidden"])[1],
+                         {"cmd": "wifi", "op": "connect", "ssid": "HomeWiFi", "hidden": True})
+        self.assertEqual(m.parse_argv(["wifi", "forget", "HomeWiFi"])[1],
+                         {"cmd": "wifi", "op": "forget", "ssid": "HomeWiFi"})
+        self.assertEqual(m.parse_argv(["wifi", "autoconnect", "HomeWiFi", "off"])[1],
+                         {"cmd": "wifi", "op": "autoconnect", "ssid": "HomeWiFi", "on": False})
         with self.assertRaises(ValueError):
             m.parse_argv(["wifi", "country", "US", "now"])
         with self.assertRaises(ValueError):
@@ -543,22 +543,22 @@ class WifiJoinTest(unittest.TestCase):
             "--------------------------------------------------------------------------------\n"
             "  Name                              Security     Hidden     Last connected\n"
             "--------------------------------------------------------------------------------\n"
-            "  P1                                psk                     Dec  6, 11:40 PM\n"
+            "  HomeWiFi                          psk                     Dec  6, 11:40 PM\n"
         )
         self.iwctl_known_show = (
-            "                               Known Network: P1\n"
+            "                               Known Network: HomeWiFi\n"
             "--------------------------------------------------------------------------------\n"
             "  Settable  Property            Value\n"
             "--------------------------------------------------------------------------------\n"
-            "            Name                P1\n"
+            "            Name                HomeWiFi\n"
             "            Hidden\n"
             "         *  AutoConnect         yes\n"
         )
         self.ip_out = (
-            "3: wlan0    inet 192.168.10.161/24 brd 192.168.10.255 "
+            "3: wlan0    inet 192.0.2.42/24 brd 192.0.2.255 "
             "scope global dynamic wlan0\\ valid_lft 86400sec\n"
         )
-        self.link_out = "Connected to 22:bd:9c:cd:e6:63 (on wlan0)\n\tSSID: P1\n"
+        self.link_out = "Connected to 02:00:00:00:00:01 (on wlan0)\n\tSSID: HomeWiFi\n"
         self.connect_attempts = 0
         self.retry_succeeds = False
         self.r.handle("wifi", "on")
@@ -579,7 +579,7 @@ class WifiJoinTest(unittest.TestCase):
             self.dev.calls.append(argv)
             self.connect_attempts += 1
             if self.retry_succeeds and self.connect_attempts == 1:
-                return 1, "", "Invalid network name 'P1'"
+                return 1, "", "Invalid network name 'HomeWiFi'"
             if self.iwctl_connect_rc == 0:
                 self.dev.mk("/sys/class/net/wlan0/operstate", "up")
                 return 0, "", ""
@@ -596,25 +596,25 @@ class WifiJoinTest(unittest.TestCase):
         return self.dev.run(argv, timeout=timeout)
 
     def test_iwd_escape_and_parsers(self):
-        self.assertEqual(cr.iwd_escape("P1"), "P1")
+        self.assertEqual(cr.iwd_escape("HomeWiFi"), "HomeWiFi")
         self.assertEqual(cr.iwd_escape("Home 5G"), "Home 5G")
         self.assertEqual(cr.iwd_escape("Cafe.Net"), "=" + b"Cafe.Net".hex())
         known = cr.parse_iwctl_known_list("\x1b[0m" + self.iwctl_known_list)
-        self.assertEqual(known, [{"ssid": "P1", "security": "psk", "hidden": False, "autoconnect": True}])
+        self.assertEqual(known, [{"ssid": "HomeWiFi", "security": "psk", "hidden": False, "autoconnect": True}])
         detail = cr.parse_iwctl_known_show(self.iwctl_known_show.replace("yes", "no"))
         self.assertEqual(detail, {"hidden": False, "autoconnect": False})
 
     def test_connect_writes_0600_profile_never_argv_psk_and_returns_ip(self):
         secret = "super-secret-passphrase"
-        st = self.r.handle("wifi", "connect", req={"cmd": "wifi", "op": "connect", "ssid": "P1", "psk": secret})
+        st = self.r.handle("wifi", "connect", req={"cmd": "wifi", "op": "connect", "ssid": "HomeWiFi", "psk": secret})
         self.assertTrue(st["ok"], st)
         self.assertEqual(st["state"], "connected")
-        self.assertEqual(st["ssid"], "P1")
-        self.assertEqual(st["ip"], "192.168.10.161")
+        self.assertEqual(st["ssid"], "HomeWiFi")
+        self.assertEqual(st["ip"], "192.0.2.42")
         # Never placed passphrase on any command argv
         for call in self.dev.calls:
             self.assertNotIn(secret, " ".join(call))
-        prof = os.path.join(self.tmp, "var/lib/iwd/P1.psk")
+        prof = os.path.join(self.tmp, "var/lib/iwd/HomeWiFi.psk")
         self.assertTrue(os.path.exists(prof))
         self.assertEqual(os.stat(prof).st_mode & 0o777, 0o600)
         with open(prof) as f:
@@ -623,37 +623,49 @@ class WifiJoinTest(unittest.TestCase):
     def test_wrong_passphrase_rolls_back_profile(self):
         self.iwctl_connect_rc = 1
         self.iwctl_connect_err = "Operation failed"
-        st = self.r.handle("wifi", "connect", req={"cmd": "wifi", "op": "connect", "ssid": "P1", "psk": "wrongpass123"})
+        st = self.r.handle(
+            "wifi", "connect",
+            req={"cmd": "wifi", "op": "connect", "ssid": "HomeWiFi", "psk": "wrongpass123"},
+        )
         self.assertFalse(st["ok"])
         self.assertEqual(st["error"], "wrong_passphrase")
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "var/lib/iwd/P1.psk")))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "var/lib/iwd/HomeWiFi.psk")))
 
     def test_short_passphrase_fast_fails(self):
-        st = self.r.handle("wifi", "connect", req={"cmd": "wifi", "op": "connect", "ssid": "P1", "psk": "123"})
+        st = self.r.handle("wifi", "connect", req={"cmd": "wifi", "op": "connect", "ssid": "HomeWiFi", "psk": "123"})
         self.assertFalse(st["ok"])
         self.assertEqual(st["error"], "wrong_passphrase")
         self.assertEqual(self.connect_attempts, 0)
 
     def test_scan_retry_when_not_in_iwd_cache(self):
         self.retry_succeeds = True
-        st = self.r.handle("wifi", "connect", req={"cmd": "wifi", "op": "connect", "ssid": "P1", "psk": "validpass123"})
+        st = self.r.handle(
+            "wifi", "connect",
+            req={"cmd": "wifi", "op": "connect", "ssid": "HomeWiFi", "psk": "validpass123"},
+        )
         self.assertTrue(st["ok"], st)
         self.assertEqual(self.connect_attempts, 2)
 
     def test_dhcp_failed_when_no_ipv4(self):
         self.ip_out = ""
-        st = self.r.handle("wifi", "connect", req={"cmd": "wifi", "op": "connect", "ssid": "P1", "psk": "validpass123"})
+        st = self.r.handle(
+            "wifi", "connect",
+            req={"cmd": "wifi", "op": "connect", "ssid": "HomeWiFi", "psk": "validpass123"},
+        )
         self.assertFalse(st["ok"])
         self.assertEqual(st["error"], "dhcp_failed")
 
     def test_known_forget_and_autoconnect(self):
         k = self.r.handle("wifi", "known")
         self.assertTrue(k["ok"], k)
-        self.assertEqual(k["known"][0]["ssid"], "P1")
-        ac = self.r.handle("wifi", "autoconnect", req={"cmd": "wifi", "op": "autoconnect", "ssid": "P1", "on": False})
+        self.assertEqual(k["known"][0]["ssid"], "HomeWiFi")
+        ac = self.r.handle(
+            "wifi", "autoconnect",
+            req={"cmd": "wifi", "op": "autoconnect", "ssid": "HomeWiFi", "on": False},
+        )
         self.assertTrue(ac["ok"], ac)
         self.assertFalse(ac["autoconnect"])
-        fg = self.r.handle("wifi", "forget", req={"cmd": "wifi", "op": "forget", "ssid": "P1"})
+        fg = self.r.handle("wifi", "forget", req={"cmd": "wifi", "op": "forget", "ssid": "HomeWiFi"})
         self.assertTrue(fg["ok"], fg)
 
 
