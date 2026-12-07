@@ -20,7 +20,7 @@ from capstan_player_ui import render as R
 from capstan_player_ui import render_library as RL
 from capstan_player_ui import soundpage as SP
 from capstan_player_ui.gestures import Controller
-from capstan_player_ui.pages import SCREEN_ALBUM, SCREEN_LIBRARY, SCREEN_PLAYER, SCREEN_SEARCH, SCREEN_SOUND
+from capstan_player_ui.pages import SCREEN_LIBRARY, SCREEN_PLAYER, SCREEN_SOUND
 from capstan_player_ui.stream_client import StreamBrowseClient
 from capstan_shell import shade as SH
 from capstan_shell.statusbar import BarState
