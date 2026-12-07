@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 
 from . import layout as L
 from .client import UI_APP_ID, PlayerClient
