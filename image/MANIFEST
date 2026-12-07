@@ -35,7 +35,7 @@ package   capstan-session-hyprland            0.7.0-1
 package   capstan-session-sway                0.7.0-2
 package   capstan-splash                      0.7.0-6
 package   capstan-sway                        1.12-1
-package   capstan-sys                         0.8.0-5
+package   capstan-sys                         0.8.0-6
 package   capstan-theme                       0.8.0-5
 package   capstan-theme-atlas-liner           0.8.0-5
 package   capstan-theme-midnight-gold         0.8.0-3
