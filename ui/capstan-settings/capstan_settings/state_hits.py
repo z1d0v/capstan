@@ -230,6 +230,9 @@ class HitsMixin:
         if rid == "action:wifi-join":
             self.submit_wifi_join()
             return "redraw"
+        if rid == "action:wifi-connect":
+            self.connect_known_wifi()
+            return "redraw"
         if rid == "toggle:wifi-autojoin":
             self.toggle_wifi_autoconnect()
             return "redraw"

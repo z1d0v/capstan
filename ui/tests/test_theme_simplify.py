@@ -500,63 +500,69 @@ class SmoothSwipeUpHomeTests(unittest.TestCase):
         from capstan_player_ui import layout as L
 
         ctl, _st, closed, states, clock_t = self._make_ctl()
-        y0 = float(L.H) - 16.0  # inside HOME_ZONE_PX (bottom 56 px)
-        ctl.press(360.0, y0)
-        # Small move below ENGAGE_PX does not engage yet.
-        ctl.move(360.0, y0 - 5.0)
-        self.assertFalse(ctl.home_sheet_active)
-        # Move up past ENGAGE_PX engages the "home" sheet.
-        clock_t[0] += 0.02
-        self.assertTrue(ctl.move(360.0, y0 - 20.0))
-        self.assertTrue(ctl.home_sheet_active)
-        self.assertEqual(states[-1], ("home", True))
+        from capstan_ui import template
 
-        # Dragging halfway up slides shown() to ~0.5 and paints transparent below edge.
-        clock_t[0] += 0.02
-        ctl.move(360.0, y0 - float(L.H) * 0.5)
-        self.assertAlmostEqual(ctl.sheet.shown(), 0.5, places=2)
-        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, int(L.W), int(L.H))
-        cr = cairo.Context(surf)
-        self.assertTrue(ctl.paint_sheet(cr))
-        surf.flush()
-        stride = surf.get_stride()
-        # Top half (y=100) has opaque player pixels (alpha=255).
-        top_px = bytes(surf.get_data()[100 * stride + 360 * 4:100 * stride + 360 * 4 + 4])
-        self.assertEqual(top_px[3], 255)
-        # Bottom half (y=1000) is transparent (alpha=0) revealing the real Home screen.
-        bot_px = bytes(surf.get_data()[1000 * stride + 360 * 4:1000 * stride + 360 * 4 + 4])
-        self.assertEqual(bot_px, b"\x00\x00\x00\x00")
+        with mock.patch.object(template, "HOME", True):
+            y0 = float(L.H) - 16.0  # inside HOME_ZONE_PX (bottom 56 px)
+            ctl.press(360.0, y0)
+            # Small move below ENGAGE_PX does not engage yet.
+            ctl.move(360.0, y0 - 5.0)
+            self.assertFalse(ctl.home_sheet_active)
+            # Move up past ENGAGE_PX engages the "home" sheet.
+            clock_t[0] += 0.02
+            self.assertTrue(ctl.move(360.0, y0 - 20.0))
+            self.assertTrue(ctl.home_sheet_active)
+            self.assertEqual(states[-1], ("home", True))
 
-        # Release past 33% -> settles to 0 (home), calls on_close, restores state.
-        self.assertEqual(ctl.release(360.0, y0 - float(L.H) * 0.5), "sheet")
-        self.assertEqual(ctl.sheet.target, 0)
-        self.assertEqual(closed, [])  # closes only after settle completes
-        clock_t[0] += 0.5
-        ctl.sheet_advance(clock_t[0])
-        self.assertFalse(ctl.home_sheet_active)
-        self.assertEqual(closed, [True])
-        self.assertEqual(ctl.pop_sheet_done(), "home")
-        self.assertEqual(states[-1], ("home", False))
+            # Dragging halfway up slides shown() to ~0.5 and paints transparent below edge.
+            clock_t[0] += 0.02
+            ctl.move(360.0, y0 - float(L.H) * 0.5)
+            self.assertAlmostEqual(ctl.sheet.shown(), 0.5, places=2)
+            surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, int(L.W), int(L.H))
+            cr = cairo.Context(surf)
+            self.assertTrue(ctl.paint_sheet(cr))
+            surf.flush()
+            stride = surf.get_stride()
+            # Top half (y=100) has opaque player pixels (alpha=255).
+            top_px = bytes(surf.get_data()[100 * stride + 360 * 4:100 * stride + 360 * 4 + 4])
+            self.assertEqual(top_px[3], 255)
+            # Bottom half (y=1000) is transparent (alpha=0) revealing the real Home screen.
+            bot_px = bytes(surf.get_data()[1000 * stride + 360 * 4:1000 * stride + 360 * 4 + 4])
+            self.assertEqual(bot_px, b"\x00\x00\x00\x00")
+
+            # Release past 33% -> settles to 0 (home), calls on_close, restores state.
+            self.assertEqual(ctl.release(360.0, y0 - float(L.H) * 0.5), "sheet")
+            self.assertEqual(ctl.sheet.target, 0)
+            self.assertEqual(closed, [])  # closes only after settle completes
+            clock_t[0] += 0.5
+            ctl.sheet_advance(clock_t[0])
+            self.assertFalse(ctl.home_sheet_active)
+            self.assertEqual(closed, [True])
+            self.assertEqual(ctl.pop_sheet_done(), "home")
+            self.assertEqual(states[-1], ("home", False))
 
     def test_short_bottom_drag_cancels_back_to_player(self):
         from capstan_player_ui import layout as L
 
         ctl, _st, closed, states, clock_t = self._make_ctl()
-        y0 = float(L.H) - 16.0
-        ctl.press(360.0, y0)
-        clock_t[0] += 0.02
-        ctl.move(360.0, y0 - 60.0)
-        self.assertTrue(ctl.home_sheet_active)
-        # Pause before release so velocity is zero -> cancels (< 33%).
-        clock_t[0] += 0.2
-        ctl.release(360.0, y0 - 60.0)
-        self.assertEqual(ctl.sheet.target, 1)
-        clock_t[0] += 0.5
-        ctl.sheet_advance(clock_t[0])
-        self.assertFalse(ctl.home_sheet_active)
-        self.assertEqual(closed, [])
-        self.assertEqual(ctl.pop_sheet_done(), "sheet")
-        self.assertEqual(states[-1], ("home", False))
+        from capstan_ui import template
+
+        with mock.patch.object(template, "HOME", True):
+            y0 = float(L.H) - 16.0
+            ctl.press(360.0, y0)
+            clock_t[0] += 0.02
+            ctl.move(360.0, y0 - 60.0)
+            self.assertTrue(ctl.home_sheet_active)
+            # Pause before release so velocity is zero -> cancels (< 33%).
+            clock_t[0] += 0.2
+            ctl.release(360.0, y0 - 60.0)
+            self.assertEqual(ctl.sheet.target, 1)
+            clock_t[0] += 0.5
+            ctl.sheet_advance(clock_t[0])
+            self.assertFalse(ctl.home_sheet_active)
+            self.assertEqual(closed, [])
+            self.assertEqual(ctl.pop_sheet_done(), "sheet")
+            self.assertEqual(states[-1], ("home", False))
 
     def test_mid_screen_swipe_up_still_opens_queue(self):
         ctl, st, closed, _states, _clock_t = self._make_ctl()

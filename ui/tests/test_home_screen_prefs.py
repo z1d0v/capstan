@@ -55,13 +55,16 @@ class PrefsTests(unittest.TestCase):
         self.assertEqual(HP.visible_widgets(HP.load(self.path)), HP.HIDEABLE)
 
     def test_boot_once_per_session(self):
+        from unittest import mock
+
         rt = Path(self.td.name) / "run"
         on = {"boot_to_player": True}
-        self.assertTrue(HP.boot_to_player_now(on, rt))
-        self.assertFalse(HP.boot_to_player_now(on, rt))      # a later unit restart stays hidden
-        rt2 = Path(self.td.name) / "run2"
-        self.assertFalse(HP.boot_to_player_now({}, rt2))     # off: never
-        self.assertFalse(HP.boot_to_player_now(on, rt2))     # marker already claimed this session
+        with mock.patch.object(HP, "theme_has_home", return_value=True):
+            self.assertTrue(HP.boot_to_player_now(on, rt))
+            self.assertFalse(HP.boot_to_player_now(on, rt))      # a later unit restart stays hidden
+            rt2 = Path(self.td.name) / "run2"
+            self.assertFalse(HP.boot_to_player_now({}, rt2))     # off: never
+            self.assertFalse(HP.boot_to_player_now(on, rt2))     # marker already claimed this session
 
 
 class PlayerUiStartTests(unittest.TestCase):
@@ -81,13 +84,17 @@ class PlayerUiStartTests(unittest.TestCase):
 
 class SettingsPageTests(unittest.TestCase):
     def setUp(self):
+        from unittest import mock
         from capstan_settings.state import SettingsState
+        self._home_patch = mock.patch("capstan_ui.homeprefs.theme_has_home", return_value=True)
+        self._home_patch.start()
         self.td = tempfile.TemporaryDirectory()
         self.path = Path(self.td.name) / "home.json"
         self.st = SettingsState(display_available=True, spawn=lambda fn: fn(), home_path=str(self.path))
         self.st.load_home()
 
     def tearDown(self):
+        self._home_patch.stop()
         self.td.cleanup()
 
     def test_page_reachable_and_rows(self):

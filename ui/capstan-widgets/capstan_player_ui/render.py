@@ -1591,6 +1591,32 @@ def draw_home_indicator(cr) -> None:
     _draw(cr)
 
 
+def draw_player_stream_badge(cr, st: UIState) -> None:
+    """Subtle centered top-bar indicator on the full-screen player while streaming."""
+    if not getattr(st.stream, "active", False):
+        return
+    svc = str(getattr(st.stream, "service_label", "") or "").strip().upper()
+    label = f"STREAMING · {svc}" if svc else "STREAMING"
+    _x, y, _w, h = L.PLAYER_DOWN
+    cy = y + h / 2.0
+    size = max(14, int(T.small) - 2)
+    tw, th = text_size(label, size, bold=True)
+    pw = tw + 26.0
+    ph = max(32.0, th + 12.0)
+    px = (L.W - pw) / 2.0
+    py = cy - ph / 2.0
+    cr.save()
+    draw_round_rect(cr, px, py, pw, ph, ph / 2.0)
+    set_source(cr, GOLD, 0.16)
+    cr.fill()
+    draw_round_rect(cr, px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, ph / 2.0)
+    set_source(cr, GOLD, 0.55)
+    cr.set_line_width(BORDER_THIN)
+    cr.stroke()
+    _text(cr, px + (pw - tw) / 2.0, py + (ph - th) / 2.0, label, size, GOLD_TEXT, SEMI)
+    cr.restore()
+
+
 def draw_player_down(cr) -> None:
     """Down chevron on the full-screen player ([layout] player_navbar = false):
     tap (or swipe down) for the album page with the dock and mini bar."""
@@ -1720,6 +1746,7 @@ def _draw_screen(cr, st: UIState) -> None:
         draw_dock(cr, st.nav.screen)
     elif L.player_full_screen(st) and not st.nav.overlay:
         draw_player_down(cr)
+        draw_player_stream_badge(cr, st)
     draw_home_indicator(cr)
     if getattr(st, "help_topic", ""):
         from .render_help import draw_help_sheet

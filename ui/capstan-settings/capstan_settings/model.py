@@ -232,13 +232,19 @@ def radio_state_text(block: Mapping[str, Any] | None) -> str:
 
 def wireless_summary(radio: Mapping[str, Any] | None) -> str:
     from capstan_ui.device import has_radio
+    from .wifi_join import connected_ssid
 
     radio = radio or {}
-    wifi = radio_state_text(radio.get("wifi") or {}) if has_radio("wifi") else ""
+    wifi_block = radio.get("wifi") or {}
+    wifi = radio_state_text(wifi_block) if has_radio("wifi") else ""
     bt = radio_state_text(radio.get("bluetooth") or {}) if has_radio("bluetooth") else ""
     parts = []
     if wifi in ("on", "connected", "needs reset", "turning on"):
-        parts.append("connected" if wifi == "connected" and bt in ("off", "") else "wi-fi")
+        ssid = connected_ssid(wifi_block) if wifi == "connected" else ""
+        if ssid:
+            parts.append(ssid)
+        else:
+            parts.append("connected" if wifi == "connected" and bt in ("off", "") else "wi-fi")
     if bt in ("on", "needs reset", "turning on"):
         parts.append("bluetooth")
     return ", ".join(parts) if parts else "off"
@@ -596,13 +602,15 @@ def licence_rows(about: Mapping[str, Any] | None) -> list[Row]:
 
 def wireless_rows(radio: Mapping[str, Any] | None) -> list[Row]:
     from capstan_ui.device import has_radio
+    from .wifi_join import connected_ssid
 
     radio = radio or {}
     rows: list[Row] = []
     if has_radio("wifi"):
         wifi = radio.get("wifi") or {}
         wv = radio_state_text(wifi)
-        rows.append(Row("wifi", "wi-fi", kind="nav", value=wv, selected=wv not in ("off", ""), target="wireless/wifi"))
+        wval = connected_ssid(wifi) if wv == "connected" else ""
+        rows.append(Row("wifi", "wi-fi", kind="nav", value=wval or wv, selected=wv not in ("off", ""), target="wireless/wifi"))
     if has_radio("bluetooth"):
         bt = radio.get("bluetooth") or {}
         bv = radio_state_text(bt)
@@ -817,11 +825,16 @@ def wifi_other_rows(st: Any) -> list[Row]:
 
 
 def wifi_detail_rows(st: Any) -> list[Row]:
-    from .wifi_join import band_text, security_label, security_of, signal_text, ssid_of
+    from .wifi_join import (
+        band_text, error_message, is_connected_state, security_label, security_of, signal_text, ssid_of,
+    )
 
     target = dict(getattr(st, "wifi_target", None) or {})
     wifi = ((getattr(st, "radio", None) or {}).get("wifi") or {})
-    if ssid_of(target) and ssid_of(wifi) == ssid_of(target):
+    on_here = bool(target.get("connected")) or (
+        bool(ssid_of(target)) and ssid_of(wifi) == ssid_of(target) and is_connected_state(wifi)
+    )
+    if on_here:
         for key in ("signal_dbm", "freq_mhz", "ip", "security", "bssid"):
             if target.get(key) in (None, "") and wifi.get(key) not in (None, ""):
                 target[key] = wifi[key]
@@ -832,14 +845,24 @@ def wifi_detail_rows(st: Any) -> list[Row]:
     band = band_text(target.get("freq_mhz"))
     if band:
         rows.append(Row("wifi-band", "band", kind="value", value=band))
-    ip = str(target.get("ip") or wifi.get("ip") or "").strip()
+    ip = str(target.get("ip") or (wifi.get("ip") if on_here else "") or "").strip()
     if ip:
         rows.append(Row("wifi-ip", "ip", kind="value", value=ip))
     sec = security_of(target)
     rows.append(Row("wifi-security", "security", kind="value", value=security_label(sec)))
     auto = bool(target.get("autoconnect", True))
     rows.append(Row("wifi-autojoin", "auto-join", kind="toggle", on=auto, help="auto-join"))
+    phase = getattr(st, "wifi_join_phase", "") or ""
+    err = getattr(st, "wifi_join_error", "") or ""
+    if not on_here:
+        if phase == "connecting":
+            rows.append(Row("wifi-status", "connecting", kind="note"))
+        elif err:
+            rows.append(Row("wifi-status", error_message(err), kind="note"))
     rows.append(Row("wifi-forget", "forget", kind="action"))
+    if not on_here:
+        joining = phase == "connecting"
+        rows.append(Row("wifi-connect", "connect", kind="action", selected=not joining, disabled=joining))
     return rows
 
 

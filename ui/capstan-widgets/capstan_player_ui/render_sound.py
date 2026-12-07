@@ -28,8 +28,9 @@ def draw_sound_screen(cr, st: UIState) -> None:
     st.lib.hits = []
     dsd = bool(getattr(st.np, "dsd", "") if st.np else "")
     hires = dsee_skip(st.np)
+    streaming = bool(getattr(st.stream, "active", False))
     state = getattr(st, "sound", None) or {}
-    lay = sound_page_layout(state, dsd=dsd, hires=hires)
+    lay = sound_page_layout(state, dsd=dsd, hires=hires, streaming=streaming)
     if lay.get("style") == "list":
         from . import render_listpage
         from . import listview

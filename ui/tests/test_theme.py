@@ -92,7 +92,7 @@ class DefaultThemeTests(unittest.TestCase):
         self.assertEqual(th.button_style, "pill")
         self.assertEqual(th.control_style, "toggle")
         self.assertEqual(th.raw_type_offset(), 0)
-        self.assertTrue(th.has_home())                          # modern's identity switches stay out
+        self.assertFalse(th.has_home())                         # 0.9.0+: player-first in every theme
         from capstan_ui import template
         self.assertEqual(th.settings_style(), template.SETTINGS_STYLE)   # the template's, in every theme
         self.assertIsNone(th.asset_path("mark.png"))

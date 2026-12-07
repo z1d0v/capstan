@@ -36,8 +36,8 @@ CAPSTAN_IFACE = "org.capstan.Player"
 # Full-screen views the home tiles can request. OpenView always logs and
 # emits ViewRequested. These views are served by capstan-player-ui (started or
 # raised, returns OPEN_VIEW_OK).
-OPEN_VIEWS = ("player", "library", "eq", "search", "sound")
-IMPLEMENTED_VIEWS = ("player", "library", "eq", "search", "sound")
+OPEN_VIEWS = ("player", "library", "streaming", "eq", "search", "sound")
+IMPLEMENTED_VIEWS = ("player", "library", "streaming", "eq", "search", "sound")
 OPEN_VIEW_OK = "ok"
 OPEN_VIEW_NOT_IMPLEMENTED = "not implemented yet"
 UI_BUS_NAME = "org.capstan.PlayerUI"

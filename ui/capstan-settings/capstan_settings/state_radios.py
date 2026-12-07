@@ -743,6 +743,17 @@ class RadiosMixin:
                 return
         self.start_wifi_connect(name, psk=psk, hidden=hidden)
 
+    def connect_known_wifi(self) -> None:
+        from .wifi_join import ssid_of
+
+        if self.wifi_join_phase == "connecting":
+            return
+        name = ssid_of(self.wifi_target)
+        if not name:
+            self.wifi_join_error = "bad_request"
+            return
+        self.start_wifi_connect(name, psk=None, hidden=bool(self.wifi_target.get("hidden")))
+
     def start_wifi_connect(self, ssid: str, psk: str | None, hidden: bool) -> None:
         from capstan_shell import sysctl
 
@@ -786,7 +797,7 @@ class RadiosMixin:
                 self.wifi_join_error = ""
                 self._apply_wifi_reply(res)
                 self.refresh_wifi_link()
-                if self.page in {"wireless/wifi/join", "wireless/wifi/other"}:
+                if self.page in {"wireless/wifi/join", "wireless/wifi/other", "wireless/wifi/detail"}:
                     while self.page not in {"wireless/wifi", "wireless", "hub"} and self.can_go_back:
                         self.nav.pop()
                 self.refresh_wifi_known()

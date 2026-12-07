@@ -97,7 +97,12 @@ def _field(cr, st: UIState) -> None:
         shown = shown[1:]  # an input keeps its end in view while typing
     tw = _text(cr, tx, y + (h - 30) / 2, shown, T.title, FG) if shown else 0.0
     if not shown:
-        _text(cr, tx, y + (h - 28) / 2, _fit(ui(E.SEARCH_HINT), T.body, right - tx), T.body, _dim())
+        hint = (
+            f"search {'Qobuz' if st.streaming.service == 'qobuz' else 'TIDAL'}"
+            if getattr(st, "streaming", None) and st.streaming.is_streaming
+            else E.SEARCH_HINT
+        )
+        _text(cr, tx, y + (h - 28) / 2, _fit(ui(hint), T.body, right - tx), T.body, _dim())
     se.caret_rect = caret_rect(st, tx + tw + 2)
     if caret.is_on(se):
         cx, cy, cw, ch = se.caret_rect
@@ -281,6 +286,54 @@ def _draw_recent(cr, st: UIState, bottom: float) -> None:
         y += RECENT_H
 
 
+def _draw_stream_search(cr, st: UIState, bottom: float) -> None:
+    sm = st.streaming
+    q = st.search.query
+    svc = "Qobuz" if sm.service == "qobuz" else "TIDAL"
+    if sm.search_loading and not (sm.search_albums or sm.search_tracks):
+        _empty(cr, f"searching {svc}", "", top=RESULTS_TOP, bottom=bottom)
+        return
+    if not (sm.search_albums or sm.search_tracks):
+        if sm.error:
+            _empty(cr, sm.error, "", top=RESULTS_TOP, bottom=bottom)
+        else:
+            _empty(cr, E.no_matches(q.strip()), f"on {svc}", top=RESULTS_TOP, bottom=bottom)
+        return
+    sections: list[tuple[str, str, list[dict[str, Any]]]] = []
+    if sm.search_albums:
+        sections.append(("albums", "ss-album", sm.search_albums))
+    if sm.search_tracks:
+        sections.append(("tracks", "ss-track", sm.search_tracks))
+    content_h = sum(HEAD_H + len(items) * ROW_H + 16 for _s, _p, items in sections)
+    off = _scroll_view(cr, st, "search", RESULTS_TOP, bottom, content_h)
+    y = RESULTS_TOP - off
+    dim = _dim()
+    for sec, prefix, items in sections:
+        _text(cr, L.LEFT, y + 8, ui(sec), T.body, dim, SEMI)
+        n = str(len(items))
+        _text(cr, L.RIGHT - _width(n, T.body), y + 10, n, T.body, dim)
+        _hline(cr, L.LEFT, y + HEAD_H - 8, L.INNER_W, TEAL_BORDER, 0.6)
+        y += HEAD_H
+        for i, item in enumerate(items):
+            if RESULTS_TOP - ROW_H < y < bottom:
+                _cover(cr, item.get("art") or "", L.LEFT, y + (ROW_H - THUMB) / 2, THUMB)
+                tx = L.LEFT + THUMB + 18
+                tw = L.RIGHT - tx
+                title = _fit(item.get("title") or "", T.body, tw, SEMI)
+                marked(cr, tx, y + 13, title, q, T.body, FG, SEMI)
+                if prefix == "ss-album":
+                    year = str(item.get("year") or "")[:4]
+                    sub = sub_line(item.get("artist") or "", year, lambda s: _width(s, T.body), tw) if year else _fit(item.get("artist") or "", T.body, tw)
+                else:
+                    sub = sub_line(item.get("artist") or "", item.get("album") or "", lambda s: _width(s, T.body), tw)
+                if sub:
+                    marked(cr, tx, y + 43, sub, q, T.body, dim)
+                _hit(st, f"{prefix}:{i}", (L.LEFT - 8, y, L.INNER_W + 16, ROW_H))
+            y += ROW_H
+        y += 16
+    cr.restore()
+
+
 def draw_search(cr, st: UIState) -> None:
     se = st.search
     _field(cr, st)
@@ -288,6 +341,8 @@ def draw_search(cr, st: UIState) -> None:
     st.lib.view_h["search"] = bottom - RESULTS_TOP
     if not se.query.strip():
         _draw_recent(cr, st, bottom)
+    elif getattr(st, "streaming", None) and st.streaming.is_streaming:
+        _draw_stream_search(cr, st, bottom)
     else:
         results = se.results(st.lib.artists, st.lib.albums)
         if not any(results.values()):

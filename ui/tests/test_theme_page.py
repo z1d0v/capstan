@@ -323,7 +323,12 @@ class NoHomeTests(unittest.TestCase):
                             mock.patch.object(home, "request_open_player",
                                               side_effect=lambda *a: calls.append("player") or True):
                         self.assertTrue(home.go_home_or_player())
-                        self.assertEqual(calls, ["hide"])
+                        if has_home:
+                            self.assertEqual(calls, ["hide"])
+                        elif focused:
+                            self.assertEqual(calls, [])
+                        else:
+                            self.assertEqual(calls, ["hide", "player"])
 
     def test_player_swipe_requests_shell_go_home(self):
         """Inside the player, the W / home action asks the shell's GoHome (the

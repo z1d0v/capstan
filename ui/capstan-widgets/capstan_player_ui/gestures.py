@@ -293,8 +293,14 @@ class Controller(SheetControls, LibraryControls):
             self.st.seek_dragging = False
             frac = max(0.0, min(1.0, (x - L.LEFT) / L.INNER_W))
             self.st.seek_frac = None
-            if self.st.has_track and self.st.np.duration_s and not getattr(self.st.stream, "active", False):
-                self.api.set_position(frac * self.st.np.duration_s)
+            if self.st.has_track and self.st.np.duration_s:
+                pos = frac * self.st.np.duration_s
+                if getattr(self.st.stream, "active", False):
+                    hook = getattr(self, "on_stream_seek", None)
+                    if callable(hook):
+                        hook(pos)
+                else:
+                    self.api.set_position(pos)
             return "seek"
         kind = classify(x0, y0, x, y)
         if getattr(self, "_edge_drag", False) and kind in SWIPES:
@@ -653,11 +659,15 @@ class Controller(SheetControls, LibraryControls):
                 stream_status.send_command("next")
             else:
                 self.api.next()
-        elif rid == "seek" and getattr(st.stream, "active", False):
-            pass  # capstan-stream has no seek: never seek the paused local track underneath
         elif rid == "seek" and st.has_track and st.np.duration_s:
             frac = max(0.0, min(1.0, (x - L.LEFT) / L.INNER_W))
-            self.api.set_position(frac * st.np.duration_s)
+            pos = frac * st.np.duration_s
+            if getattr(st.stream, "active", False):
+                hook = getattr(self, "on_stream_seek", None)
+                if callable(hook):
+                    hook(pos)
+            else:
+                self.api.set_position(pos)
         elif rid.startswith("page:"):
             st.nav.go_page(rid.split(":", 1)[1])
         elif rid == "heart" and st.has_track:

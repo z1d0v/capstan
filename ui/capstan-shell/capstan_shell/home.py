@@ -142,16 +142,21 @@ def player_focused() -> bool:
 
 
 def go_home_or_player() -> bool:
-    """Bottom-edge swipe / GoHome: go to the home screen (the widgets surface).
+    """Bottom-edge swipe / GoHome: return to the base surface.
 
-    Since 0.8.0, a bottom-edge swipe always goes to the home screen. GoHome
-    always hides the focused app, from anywhere in the player (its library,
-    EQ, bio, queue, an overlay, or the player page itself) and from any other
-    app, in every theme and whatever "open player at startup" says. It never
-    opens or resets the player. homeprefs.default_page() still decides where a
-    session STARTS (boot_to_player, themes with [layout] home = false); it no
-    longer picks the swipe's destination. The name is kept for callers.
-    Runs off the GTK main loop (chrome.go_home -> compositor.in_background)."""
+    When the active theme has no home screen (0.9.0+ player-first default,
+    `template.HOME = False`), the Player is the base surface: swiping up from
+    Settings or another app hides that app and ensures the Player is shown,
+    while swiping up when the Player is already focused stays on the Player.
+    When a theme has a home screen, hides the focused app to reveal Home."""
+    from capstan_ui import theme
+
+    if not theme.has_home():
+        if player_focused():
+            return True
+        hid = hide_focused_app()
+        request_open_player()
+        return hid
     return hide_focused_app()
 
 

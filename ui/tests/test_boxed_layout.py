@@ -66,7 +66,7 @@ class FixtureTests(unittest.TestCase):
         with boxed() as th:
             self.assertEqual(th.control_style, "toggle")
             self.assertFalse(uses_pads())
-            self.assertTrue(th.has_home())
+            self.assertFalse(th.has_home())
             self.assertTrue(look.home_full())   # the 0.8.0 layout template: the round 6 home in every theme
             self.assertEqual(th.id, BOXED_TOGGLE)
 

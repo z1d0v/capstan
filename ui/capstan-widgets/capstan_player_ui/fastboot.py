@@ -50,6 +50,10 @@ def _theme_dir() -> Path:
 
 def _theme_has_home(theme_dir: Path) -> bool:
     """Fast check for `[layout] home = false` without importing capstan_ui.theme."""
+    from capstan_ui import template
+
+    if not template.HOME:
+        return False
     toml = theme_dir / "theme.toml"
     try:
         in_layout = False

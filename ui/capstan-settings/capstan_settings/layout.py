@@ -722,7 +722,7 @@ FORM_ACTION_H = 76
 _FORM_ACTION_PREFIXES = ("stream-login-", "stream-signout-confirm-", "stream-signout-cancel")
 _FORM_ACTION_EXACT = frozenset({
     "qobuz-signin-submit",
-    "wifi-join", "wifi-forget", "wifi-forget-cancel",
+    "wifi-join", "wifi-connect", "wifi-forget", "wifi-forget-cancel",
     "bt-pair", "bt-cancel", "bt-forget", "bt-forget-cancel",
 })
 

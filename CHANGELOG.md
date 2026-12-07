@@ -3,6 +3,34 @@
 All notable changes to Capstan are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.0rc1] - 2026-12-07
+
+### Added
+- **Unified Library & Streaming Player (`capstan-player-ui`, `capstan-ui`, `capstan-shell`):**
+  Replaced the separate streaming UI with a unified mode inside `capstan-player-ui`
+  (`Library` offline vs `Streaming` online). Switching modes from Quick Settings
+  or the in-app mode pill automatically turns Wi-Fi on and fast-connects to known
+  networks (`capstan-sys wifi reconnect`), letting `capstan-radio-autooff` power
+  Wi-Fi back down after idle. In Streaming mode, the Library tab shows
+  `Albums | Playlists | Tracks` with `TIDAL | Qobuz` at top right, the full-screen
+  Player shows a subtle `STREAMING · TIDAL` / `QOBUZ` badge (with live seek and
+  spectrum), and switching modes keeps active playback running until you press
+  Play on another source.
+- **Streaming-aware Sound page (`capstan-player-ui`):** Keeps the identical Sound
+  layout while disabling local-MPD-only controls (`Remaster DSD`, `Volume leveling`)
+  with a clear `Local only` label when streaming, keeping EQ, PEQ, Crossfeed,
+  DSEE, DC Phase Linearizer, Vinyl Processor, and Normalizer active.
+- **Manual connect on known Wi-Fi networks (`capstan-settings`, `capstan-sys`):**
+  Added a `Connect` button on known disconnected networks in Settings, displayed
+  the connected SSID (e.g., `P1`) in Settings hub and Wireless rows, and kicked
+  an immediate `iwd` scan on `wifi on` for ~2 s auto-reconnection.
+
+### Changed
+- **Player-first across all themes (`capstan-ui`, `capstan-shell`):** All themes
+  now open directly into the Player (`template.HOME = False`), keeping the clean
+  full-screen Player ↔ floating mini-player + bottom tabs workflow without a
+  separate Home launcher page.
+
 ## [0.8.1] - 2026-12-07
 
 ### Added

@@ -55,6 +55,8 @@ SOUND_PAGE_VIEWS = {
 
 # Rows that open a page and have no switch of their own.
 NAV_ROWS = ("eq", "vinyl-type")
+# Sound rows that only apply to local MPD playback (disabled while streaming).
+STREAM_UNSUPPORTED = frozenset({"remaster", "replaygain"})
 
 
 def section_label_size() -> int:
@@ -161,7 +163,9 @@ def _row_on(rid: str, state: dict[str, Any] | None, *, dsd: Any = False) -> bool
     return False
 
 
-def _row_available(rid: str, state: dict[str, Any] | None, *, dsd: Any = False) -> bool:
+def _row_available(rid: str, state: dict[str, Any] | None, *, dsd: Any = False, streaming: bool = False) -> bool:
+    if streaming and rid in STREAM_UNSUPPORTED:
+        return False
     if rid == "remaster":
         return remaster_available(state)
     if rid == "normalizer":
@@ -204,21 +208,24 @@ def _build_row(
     help_rect: tuple[float, float, float, float],
     chevron: tuple[float, float, float, float],
     toggle: tuple[float, float, float, float] | None,
+    streaming: bool = False,
 ) -> dict[str, Any]:
     skipped = bool(dsee_note(state, dsd=dsd, hires=hires)) if rid == "dsee" else False
     has_chevron = rid in SOUND_PAGE_VIEWS
+    avail = _row_available(rid, state, dsd=dsd, streaming=streaming)
+    val = "local only" if (streaming and rid in STREAM_UNSUPPORTED) else _row_value(rid, state)
     row = {
         "id": rid,
         "label": _row_label(rid),
         "short_label": _row_short_label(rid),
-        "on": _row_on(rid, state, dsd=dsd),
-        "available": _row_available(rid, state, dsd=dsd),
+        "on": _row_on(rid, state, dsd=dsd) and avail,
+        "available": avail,
         "dimmed": skipped,
         "chevron": has_chevron,
         "rect": rect,
         "chevron_rect": chevron,
         "help": help_rect,
-        "value": _row_value(rid, state),
+        "value": val,
     }
     if rid not in NAV_ROWS and toggle is not None:
         row["toggle"] = toggle
@@ -249,7 +256,9 @@ def _group_height(rids: tuple[str, ...], width: float, state: dict[str, Any] | N
     return h
 
 
-def _place_pad_group(rows, rids, y, state, *, dsd, hires, col_w, gap_x, gap_y, last_group) -> float:
+def _place_pad_group(
+    rows, rids, y, state, *, dsd, hires, col_w, gap_x, gap_y, last_group, streaming=False,
+) -> float:
     """Append one group of pad rows (one full-width pad or a pair); return the next y."""
     from capstan_player_ui import layout as L
     from capstan_ui.controls import PAD_HELP_INSET, PAD_ICON
@@ -270,7 +279,7 @@ def _place_pad_group(rows, rids, y, state, *, dsd, hires, col_w, gap_x, gap_y, l
         chevron = (x + w - 26, y, 26.0, h) if has_chevron else (0, 0, 0, 0)
         rows.append(_build_row(
             rid, state, dsd=dsd, hires=hires, rect=rect,
-            help_rect=help_rect, chevron=chevron, toggle=rect,
+            help_rect=help_rect, chevron=chevron, toggle=rect, streaming=streaming,
         ))
     return y + h + (gap_y if not last_group else 0.0)
 
@@ -291,7 +300,9 @@ def _list_label_w(row: dict[str, Any]) -> float:
     return float(text_width(ui(row["label"]), T.body, weight=600 if on else 400))
 
 
-def _place_list_group(rows, rids, y, state, *, dsd, hires, pair_gap, toggle_x, gap_y, last_group) -> float:
+def _place_list_group(
+    rows, rids, y, state, *, dsd, hires, pair_gap, toggle_x, gap_y, last_group, streaming=False,
+) -> float:
     """Append one group of list rows; return the next y."""
     from capstan_player_ui import layout as L
     from capstan_player_ui.geometry_help import HELP_ICON
@@ -304,7 +315,7 @@ def _place_list_group(rows, rids, y, state, *, dsd, hires, pair_gap, toggle_x, g
         chevron = (L.RIGHT - CHEVRON_W, y, CHEVRON_W, h) if has_chevron else (0, 0, 0, 0)
         row = _build_row(
             rid, state, dsd=dsd, hires=hires, rect=rect,
-            help_rect=(0.0, 0.0, 0.0, 0.0), chevron=chevron, toggle=toggle,
+            help_rect=(0.0, 0.0, 0.0, 0.0), chevron=chevron, toggle=toggle, streaming=streaming,
         )
         # '?' right after the control name, as on the list skin (modern) and
         # in the audio-status line (0.8.0): measured on the label as drawn.
@@ -348,6 +359,7 @@ def _place_hub(
     dsd: Any,
     hires: bool,
     pads: bool,
+    streaming: bool = False,
 ) -> dict[str, Any]:
     """Option C: 'sound' and 'output' groups, packed from the title down."""
     from capstan_player_ui import layout as L
@@ -408,10 +420,10 @@ def _place_hub(
             last_group = g_i == len(groups) - 1
             if pads:
                 y = _place_pad_group(rows, rids, y, state, dsd=dsd, hires=hires, col_w=col_w, gap_x=gap_x,
-                                     gap_y=gap_y, last_group=last_group)
+                                     gap_y=gap_y, last_group=last_group, streaming=streaming)
             else:
                 y = _place_list_group(rows, rids, y, state, dsd=dsd, hires=hires, pair_gap=pair_gap,
-                                      toggle_x=toggle_x, gap_y=gap_y, last_group=last_group)
+                                      toggle_x=toggle_x, gap_y=gap_y, last_group=last_group, streaming=streaming)
         if s_i < len(sections_spec) - 1:
             y += block_gap
 
@@ -440,14 +452,15 @@ def sound_page_layout(
     *,
     dsd: Any = False,
     hires: bool = False,
+    streaming: bool = False,
 ) -> dict[str, Any]:
     from capstan_ui.controls import uses_pads
 
     from . import listpage
 
     if listpage.enabled():
-        return sound_list_layout(state, dsd=dsd, hires=hires)
-    return _place_hub(state, dsd=dsd, hires=hires, pads=uses_pads())
+        return sound_list_layout(state, dsd=dsd, hires=hires, streaming=streaming)
+    return _place_hub(state, dsd=dsd, hires=hires, pads=uses_pads(), streaming=streaming)
 
 
 # Generous pad around '?' and the toggle, without one stealing the other.
@@ -541,7 +554,7 @@ __all__ = [
 # --- list style (theme flag settings_style = "list") ------------------------
 
 
-def sound_list_layout(state, *, dsd: Any, hires: bool) -> dict[str, Any]:
+def sound_list_layout(state, *, dsd: Any, hires: bool, streaming: bool = False) -> dict[str, Any]:
     from capstan_ui.text import text_size, text_width
     from capstan_ui.typography import T
 
@@ -595,7 +608,7 @@ def sound_list_layout(state, *, dsd: Any, hires: bool) -> dict[str, Any]:
                 rect = (left, y, width, row_h)
                 row = _build_row(
                     rid, state, dsd=dsd, hires=hires, rect=rect,
-                    help_rect=(0, 0, 0, 0), chevron=(0, 0, 0, 0), toggle=None,
+                    help_rect=(0, 0, 0, 0), chevron=(0, 0, 0, 0), toggle=None, streaming=streaming,
                 )
                 row["label"] = sentence(row["label"])
                 if row.get("value"):   # "smooth", "type 1": built-in names, sentence case like the label

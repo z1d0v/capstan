@@ -561,6 +561,16 @@ class ChromeApp:
         busy = None
         if self.shade is not None:
             busy = getattr(self.shade.model, "busy_id", None)
+        stream_avail = False
+        cur_mode = "library"
+        try:
+            from capstan_ui import playermode
+
+            stream_avail = playermode.streaming_available()
+            if stream_avail:
+                cur_mode = str(playermode.load().get("mode") or "library")
+        except Exception:
+            pass
         return _shade().shade_from(
             audio=self._audio_map(),
             sound=self.sound,
@@ -569,6 +579,8 @@ class ChromeApp:
             themes=self._cached_themes(),
             confirm=conf,
             busy_id=busy,
+            player_mode=cur_mode,
+            streaming_available=stream_avail,
         )
 
     def _lock_state(self) -> LockState:
@@ -1186,8 +1198,39 @@ class ChromeApp:
         elif kind == "power":
             sysctl.power(str(value), confirm=True)
             self.close_shade()
+        elif kind == "mode":
+            self._switch_player_mode(str(value))
         elif kind == "settings":
             self._open_settings_from_shade(str(value) or "hub", rid)
+
+    def _switch_player_mode(self, mode: str) -> None:
+        """Switch between offline Library mode and online Streaming mode."""
+        want = "streaming" if str(mode) == "streaming" else "library"
+        try:
+            from capstan_ui import playermode
+
+            playermode.save(want)
+        except Exception:
+            pass
+        self.close_shade()
+        # Notify the player UI (and bring it forward if another app like Settings is focused).
+        def _notify() -> None:
+            try:
+                from capstan_shell import home as _home
+
+                _home._session_call(
+                    _home.PLAYER_BUS, _home.PLAYER_PATH, _home.PLAYER_IFACE,
+                    "OpenView", 1500, (want,),
+                )
+            except Exception:
+                pass
+            if want == "streaming":
+                try:
+                    sysctl.wifi_reconnect(timeout=30.0)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_notify, name="capstan-mode-switch", daemon=True).start()
 
     def _open_settings_from_shade(self, page: str, rid: str | None = None) -> None:
         """Keep the shade up until the settings window has mapped, or we time out."""

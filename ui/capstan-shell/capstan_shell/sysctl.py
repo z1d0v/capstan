@@ -807,6 +807,10 @@ def wifi_autoconnect(ssid: str, on: bool, **kw: Any) -> dict[str, Any]:
     return wifi_request({"cmd": "wifi", "op": "autoconnect", "ssid": str(ssid), "on": bool(on)}, **kw)
 
 
+def wifi_reconnect(**kw: Any) -> dict[str, Any]:
+    return wifi_request({"cmd": "wifi", "op": "reconnect"}, **kw)
+
+
 WIFI_IFACE = "wlan0"
 WIFI_LINK_TIMEOUT_S = 3.0
 _IFACE_OK = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")

@@ -15,7 +15,7 @@
 # capstan-shell 0.7.0-2: the 1 s lock-screen tick skips the Position call and the redraw while the panel is dark;
 #   inotify opens libc.so.6 by soname (find_library ran ldconfig on the main thread).
 pkgname=capstan-shell
-pkgver=0.8.1
+pkgver=0.9.0rc1
 pkgrel=1
 pkgdesc="Capstan system shell: status bar, shade, OSD, lock screen and power menu"
 arch=(any)

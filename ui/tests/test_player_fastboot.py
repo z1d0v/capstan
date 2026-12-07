@@ -116,14 +116,17 @@ class FastbootTests(unittest.TestCase):
             self.assertEqual(fastboot.can_fastboot(["--hidden"]), laststate.frame_path())
 
     def test_home_theme_needs_boot_to_player_and_the_first_start(self):
-        with FastbootEnv(home_theme=True) as e:
-            e.save()
-            self.assertIsNone(fastboot.can_fastboot(["--hidden"]))
-        with FastbootEnv(home_theme=True, boot_to_player=True) as e:
-            e.save()
-            self.assertIsNotNone(fastboot.can_fastboot(["--hidden"]))
-            (e.run / fastboot.ONCE_NAME).touch()
-            self.assertIsNone(fastboot.can_fastboot(["--hidden"]))
+        from capstan_ui import template
+
+        with mock.patch.object(template, "HOME", True):
+            with FastbootEnv(home_theme=True) as e:
+                e.save()
+                self.assertIsNone(fastboot.can_fastboot(["--hidden"]))
+            with FastbootEnv(home_theme=True, boot_to_player=True) as e:
+                e.save()
+                self.assertIsNotNone(fastboot.can_fastboot(["--hidden"]))
+                (e.run / fastboot.ONCE_NAME).touch()
+                self.assertIsNone(fastboot.can_fastboot(["--hidden"]))
 
     def test_opt_outs_and_explicit_views_use_the_full_app(self):
         with FastbootEnv() as e:

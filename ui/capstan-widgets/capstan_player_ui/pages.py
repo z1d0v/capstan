@@ -52,8 +52,8 @@ def active_pages(nav=None) -> tuple:  # noqa: ANN001
 
 
 # Views capstan-player's OpenView can raise; all four live in this UI.
-UI_VIEWS = ("player", "library", "eq", "search", "sound")
-KNOWN_VIEWS = ("player", "library", "eq", "search", "sound")
+UI_VIEWS = ("player", "library", "streaming", "eq", "search", "sound")
+KNOWN_VIEWS = ("player", "library", "streaming", "eq", "search", "sound")
 
 # Screens inside the UI.
 SCREEN_PLAYER = "player"
@@ -107,7 +107,14 @@ PLUS_ITEMS = (
 def route_view(view: str) -> str | None:
     """Map an OpenView/ViewRequested name to a UI screen, or None if not ours."""
     name = (view or "").strip().lower()
-    return {"player": SCREEN_PLAYER, "library": SCREEN_LIBRARY, "eq": SCREEN_EQ, "search": SCREEN_SEARCH, "sound": SCREEN_SOUND}.get(name)
+    return {
+        "player": SCREEN_PLAYER,
+        "library": SCREEN_LIBRARY,
+        "streaming": SCREEN_LIBRARY,
+        "eq": SCREEN_EQ,
+        "search": SCREEN_SEARCH,
+        "sound": SCREEN_SOUND,
+    }.get(name)
 
 
 

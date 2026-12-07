@@ -143,6 +143,17 @@ class PlayerWindow:
         # `dsp status` answer repaints at once; status is read off the UI thread.
         self.ctl.on_redraw = self._redraw_soon
         self.ctl.on_library_retry = self._reload_library_bg
+        self.ctl.on_mode_change = self._on_mode_change
+        self.ctl.on_stream_load = self._load_stream_bg
+        self.ctl.on_stream_album = self._load_stream_album_bg
+        self.ctl.on_stream_playlist = self._load_stream_playlist_bg
+        self.ctl.on_stream_play = self._play_stream_bg
+        self.ctl.on_stream_seek = self._seek_stream_bg
+        self.ctl.on_stream_search = self._search_stream_bg
+        self._stream_client = None
+        self._stream_search_timer = 0
+        self._stream_search_gen = 0
+        self._sync_stream_availability()
         self.ctl.status_async = True
         # Timers for the keyboard idle hide and the search-pick fade (presstime),
         # the 90 ms minimum press and the long-press on track rows.
@@ -652,13 +663,29 @@ class PlayerWindow:
             self.st.stream = stream_status.StreamStatus()
             if local_np is not None:
                 self.st.np = local_np
+        self._sync_stream_availability()
+        norm_view = (view or "").strip().lower()
+        if norm_view == "streaming":
+            self.st.streaming.mode = "streaming"
+            self._on_mode_change("streaming", auto_wifi=True)
+        elif norm_view == "library":
+            self.st.streaming.mode = "library"
+            try:
+                from capstan_ui import playermode
+
+                playermode.save("library", self.st.streaming.service)
+            except Exception:
+                pass
         if not self.st.nav.open_view(view, has_track=self.st.has_track):
             return
         if self.st.nav.screen != "search" and self.st.search.focused:
             self.ctl.search_focus(False)
         if self.st.nav.screen in ("library", "search"):
-            self.st.search.tracks_loaded = False  # refresh the search catalog with the library
-            self.ctl.load_library(force=True)
+            if self.st.streaming.is_streaming:
+                self._load_stream_bg(force=False)
+            else:
+                self.st.search.tracks_loaded = False  # refresh the search catalog with the library
+                self.ctl.load_library(force=True)
             if self.st.nav.screen == "search":
                 self.ctl.open_search(push=False)  # field focused, capstan-osk shown
         elif self.st.nav.screen in ("eq", "eq-presets", "sound", "phase", "replaygain", "normalizer"):
@@ -822,6 +849,298 @@ class PlayerWindow:
             self.st.favorite = self.client.is_favorite(self.client.file) if self.client.file else False
         self._trace_src = f"client:{what}"
         self._sync(full=what in ("props", "owner"))
+
+    # --- unified streaming mode (optional capstan-stream daemon) ------------------
+
+    def _get_stream_client(self):
+        if self._stream_client is None:
+            from .stream_client import StreamBrowseClient
+
+            self._stream_client = StreamBrowseClient()
+        return self._stream_client
+
+    def _sync_stream_availability(self) -> None:
+        try:
+            from capstan_ui import playermode
+
+            avail = playermode.streaming_available()
+            self.st.streaming.available = avail
+            if avail:
+                saved = playermode.load()
+                self.st.streaming.service = saved.get("service") or self.st.streaming.service
+            else:
+                self.st.streaming.mode = "library"
+        except Exception:
+            self.st.streaming.available = False
+
+    def _on_mode_change(self, mode: str, auto_wifi: bool = True) -> None:
+        import threading
+
+        sm = self.st.streaming
+        sm.mode = "streaming" if mode == "streaming" else "library"
+        if sm.mode == "library":
+            sm.wifi_connecting = False
+            if not self.st.lib.loaded:
+                self.ctl.load_library(force=False)
+            self._redraw_soon()
+            return
+        # Entering Streaming mode: show cached browse immediately, ensure Wi-Fi, then refresh live.
+        self._hydrate_stream_cache()
+        self._redraw_soon()
+        if auto_wifi:
+            def _wifi_and_load() -> None:
+                from gi.repository import GLib
+
+                need_wifi = False
+                try:
+                    from capstan_shell import sysctl
+
+                    wst = sysctl.wifi_status(timeout=2.0)
+                    need_wifi = wst.get("state") != "connected" or not wst.get("ip")
+                except Exception:
+                    need_wifi = False
+                if need_wifi:
+                    def _mark_conn() -> bool:
+                        self.st.streaming.wifi_connecting = True
+                        self._redraw_soon()
+                        return False
+
+                    GLib.idle_add(_mark_conn)
+                    try:
+                        from capstan_shell import sysctl
+
+                        sysctl.wifi_reconnect(timeout=30.0)
+                    except Exception:
+                        pass
+
+                def _done() -> bool:
+                    self.st.streaming.wifi_connecting = False
+                    self._load_stream_bg(force=True)
+                    return False
+
+                GLib.idle_add(_done)
+
+            threading.Thread(target=_wifi_and_load, name="capstan-stream-wifi", daemon=True).start()
+        else:
+            self._load_stream_bg(force=True)
+
+    def _hydrate_stream_cache(self) -> None:
+        client = self._get_stream_client()
+        sm = self.st.streaming
+        svc = sm.service
+        cached_albums = client.load_cache(svc, "albums")
+        cached_playlists = client.load_cache(svc, "playlists")
+        cached_tracks = client.load_cache(svc, "tracks")
+        if cached_albums and not sm.albums:
+            sm.albums = cached_albums
+        if cached_playlists and not sm.playlists:
+            sm.playlists = cached_playlists
+        if cached_tracks and not sm.tracks:
+            sm.tracks = cached_tracks
+
+    def _load_stream_bg(self, force: bool = False) -> None:
+        import threading
+
+        from gi.repository import GLib
+
+        sm = self.st.streaming
+        svc = sm.service
+        tab = sm.tab
+        key = (svc, tab)
+        if not force and sm.loaded_key == key and not sm.error:
+            return
+        self._hydrate_stream_cache()
+        sm.loading = True
+        sm.error = ""
+        self._redraw_soon()
+
+        def work() -> None:
+            client = self._get_stream_client()
+            svcs = client.services()
+            items: list[dict] = []
+            err = ""
+            if svcs:
+                # If the active service isn't signed in but the other is, keep user choice; report status.
+                entry = svcs.get(svc)
+                if isinstance(entry, dict) and entry.get("signed_in") is True:
+                    if tab == "albums":
+                        items, err = client.favorite_albums(svc)
+                    elif tab == "playlists":
+                        items, err = client.playlists(svc)
+                    else:
+                        items, err = client.favorite_tracks(svc)
+            else:
+                if tab == "albums":
+                    items, err = client.favorite_albums(svc)
+                elif tab == "playlists":
+                    items, err = client.playlists(svc)
+                else:
+                    items, err = client.favorite_tracks(svc)
+
+            def apply() -> bool:
+                if sm.service != svc:
+                    return False
+                if svcs:
+                    sm.services = svcs
+                sm.loading = False
+                sm.error = err
+                if not err:
+                    sm.loaded_key = key
+                    if tab == "albums":
+                        sm.albums = items
+                    elif tab == "playlists":
+                        sm.playlists = items
+                    else:
+                        sm.tracks = items
+                    client.ensure_covers(items, on_ready=self._redraw_soon)
+                self._redraw_soon()
+                return False
+
+            GLib.idle_add(apply)
+
+        threading.Thread(target=work, name="capstan-stream-browse", daemon=True).start()
+
+    def _load_stream_album_bg(self, album: dict) -> None:
+        import threading
+
+        from gi.repository import GLib
+
+        svc = str(album.get("service") or self.st.streaming.service)
+        aid = str(album.get("id") or "")
+        if not aid:
+            return
+
+        def work() -> None:
+            client = self._get_stream_client()
+            tracks, err = client.album_tracks(svc, aid)
+
+            def apply() -> bool:
+                cur = self.st.lib.album
+                if cur.get("_stream") and cur.get("id") == aid:
+                    if tracks:
+                        cur["tracks_list"] = tracks
+                    elif err:
+                        self.show_toast(err)
+                    self._redraw_soon()
+                return False
+
+            GLib.idle_add(apply)
+
+        threading.Thread(target=work, name="capstan-stream-album", daemon=True).start()
+
+    def _load_stream_playlist_bg(self, playlist: dict) -> None:
+        import threading
+
+        from gi.repository import GLib
+
+        svc = str(playlist.get("service") or self.st.streaming.service)
+        pid = str(playlist.get("id") or "")
+        if not pid:
+            return
+
+        def work() -> None:
+            client = self._get_stream_client()
+            tracks, err = client.playlist_tracks(svc, pid)
+
+            def apply() -> bool:
+                cur = self.st.lib.playlist
+                if cur.get("_stream") and cur.get("id") == pid:
+                    if tracks:
+                        cur["tracks"] = tracks
+                    elif err:
+                        self.show_toast(err)
+                    self._redraw_soon()
+                return False
+
+            GLib.idle_add(apply)
+
+        threading.Thread(target=work, name="capstan-stream-playlist", daemon=True).start()
+
+    def _play_stream_bg(self, service: str, tracks: list, index: int) -> None:
+        import threading
+
+        from gi.repository import GLib
+
+        def work() -> None:
+            client = self._get_stream_client()
+            rep = client.play_tracks(service, tracks, index)
+
+            def apply() -> bool:
+                if not rep.get("ok"):
+                    self.show_toast(str(rep.get("error") or "could not play stream"))
+                else:
+                    self.st.nav.push("player")
+                    self.st.nav.page = "cover"
+                    self._redraw_soon()
+                return False
+
+            GLib.idle_add(apply)
+
+        threading.Thread(target=work, name="capstan-stream-play", daemon=True).start()
+
+    def _seek_stream_bg(self, position_s: float) -> None:
+        import threading
+
+        def work() -> None:
+            self._get_stream_client().seek(position_s)
+
+        threading.Thread(target=work, name="capstan-stream-seek", daemon=True).start()
+
+    def _search_stream_bg(self, query: str, immediate: bool = False) -> None:
+        import threading
+
+        from gi.repository import GLib
+
+        q = (query or "").strip()
+        sm = self.st.streaming
+        if self._stream_search_timer:
+            try:
+                GLib.source_remove(self._stream_search_timer)
+            except Exception:
+                pass
+            self._stream_search_timer = 0
+        if not q:
+            sm.search_query = ""
+            sm.search_albums = []
+            sm.search_tracks = []
+            sm.search_loading = False
+            self._redraw_soon()
+            return
+        self._stream_search_gen += 1
+        gen = self._stream_search_gen
+        svc = sm.service
+
+        def _fire_search() -> bool:
+            self._stream_search_timer = 0
+            sm.search_query = q
+            sm.search_loading = True
+            sm.error = ""
+            self._redraw_soon()
+
+            def work() -> None:
+                client = self._get_stream_client()
+                albums, tracks, err = client.search(svc, q)
+
+                def apply() -> bool:
+                    if gen != self._stream_search_gen:
+                        return False
+                    sm.search_loading = False
+                    sm.search_albums = albums
+                    sm.search_tracks = tracks
+                    sm.error = err
+                    client.ensure_covers(albums + tracks, on_ready=self._redraw_soon)
+                    self._redraw_soon()
+                    return False
+
+                GLib.idle_add(apply)
+
+            threading.Thread(target=work, name="capstan-stream-search", daemon=True).start()
+            return False
+
+        if immediate:
+            _fire_search()
+        else:
+            self._stream_search_timer = GLib.timeout_add(350, _fire_search)
 
     # --- library rescan (pull-to-refresh) ------------------------------------------
 

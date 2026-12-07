@@ -422,6 +422,29 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(title_for("wireless/wifi/detail", st), "Home 5G")
         self.assertEqual(title_for("wireless/wifi/other", st), "other network")
 
+    def test_known_disconnected_detail_has_connect_and_summary_shows_ssid(self):
+        with mock.patch("capstan_ui.device.has_radio", return_value=True):
+            self.assertEqual(M.wireless_summary({"wifi": WIFI, "bluetooth": {"state": "off"}}), "Home 5G")
+            wrow = next(r for r in M.wireless_rows({"wifi": WIFI}) if r.id == "wifi")
+            self.assertEqual(wrow.value, "Home 5G")
+
+        srv = FakeSysServer(lambda req: {"ok": True, "error": None, "state": "connected", "ssid": req.get("ssid"), "ip": "192.0.2.5"})
+        try:
+            with mock.patch.dict(os.environ, {"CAPSTAN_SYS_SOCK": srv.path}):
+                st, jobs = _join_state()
+                st.page = "wireless/wifi"
+                st.handle_hit("wifi-known:Home")
+                self.assertEqual(st.page, "wireless/wifi/detail")
+                row_ids = [r.id for r in st.rows()]
+                self.assertIn("wifi-forget", row_ids)
+                self.assertIn("wifi-connect", row_ids)
+                st.handle_hit("action:wifi-connect")
+                jobs.run_all()
+                self.assertEqual(st.page, "wireless/wifi")
+                self.assertTrue(any(r.get("op") == "connect" and r.get("ssid") == "Home" for r in srv.requests))
+        finally:
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

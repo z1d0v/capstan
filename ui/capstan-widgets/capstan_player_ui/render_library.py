@@ -376,7 +376,41 @@ def mini_rect() -> tuple[float, float, float, float]:
     return MINI
 
 
+STREAM_TABS = ("albums", "playlists", "tracks")
+STREAM_SERVICES = (("tidal", "TIDAL"), ("qobuz", "Qobuz"))
+
+
+def _service_control(cr, st: UIState) -> None:
+    """'TIDAL | Qobuz' right-aligned on the tabs row in Streaming mode (same slot as Artist | Title)."""
+    out = []
+    x = L.RIGHT
+    for svc, label in reversed(STREAM_SERVICES):
+        w = _width(label, T.body, SEMI)
+        x -= w
+        out.append((svc, label, (x, TABS_Y + 3, w, 26)))
+        x -= 29
+    rects = list(reversed(out))
+    for i, (svc, label, (rx, ry, rw, rh)) in enumerate(rects):
+        on = svc == st.streaming.service
+        tw = _width(label, T.body, SEMI if on else 400)
+        _text(cr, rx + (rw - tw), ry, label, T.body, GOLD_TEXT if on else DIM, SEMI if on else 400)
+        st.lib.hits.append((f"svc:{svc}", (rx - 12, TABS_Y - 10, rw + 24, 46)))
+        if i < len(rects) - 1:
+            _hline(cr, rx + rw + 14, ry + 3, 1, TEAL_BORDER, 1.0, 20)
+
+
 def _tabs(cr, st: UIState) -> None:
+    if getattr(st, "streaming", None) is not None and st.streaming.is_streaming:
+        x = L.LEFT
+        for tab in STREAM_TABS:
+            on = tab == st.streaming.tab
+            label = ui(tab)
+            w = _width(label, T.body, SEMI if on else 400)
+            _text(cr, x, TABS_Y, label, T.body, GOLD_TEXT if on else DIM, SEMI if on else 400)
+            st.lib.hits.append((f"stab:{tab}", (x - 10, TABS_Y - 10, w + 20, 46)))
+            x += w + SPACE_M + 8
+        _service_control(cr, st)
+        return
     x = L.LEFT
     for tab in ("albums", "artists", "playlists"):
         on = tab == st.lib.tab
@@ -1069,7 +1103,7 @@ def draw_album_page(cr, st: UIState) -> None:
     _cover(cr, a.get("art") or "", L.LEFT, y0, cover)
     _album_details(cr, a, notes, rx, rw, y0, y0 + cover - ALBUM_BTN_HIT - SPACE_M)
     _cover_buttons(cr, st, rx, y0 + cover, rw)
-    cur = st.file
+    cur = f"stream:{st.stream.track_id}" if getattr(st.stream, "active", False) and a.get("_stream") else st.file
     y = list_top - off
     iw = L.INNER_W
     vis_lo, vis_hi = st.lib.clip
@@ -1141,7 +1175,7 @@ def draw_playlist_page(cr, st: UIState) -> None:
     _cover_buttons(cr, st, rx, y0 + PL_COVER, rw)
     y = list_top - off
     iw = L.INNER_W
-    cur = st.file
+    cur = f"stream:{st.stream.track_id}" if getattr(st.stream, "active", False) and p.get("_stream") else st.file
     vis_lo, vis_hi = st.lib.clip
     names = track_titles(tracks)
     for k, t in enumerate(tracks):
@@ -1194,15 +1228,147 @@ def library_stats_line(stats: dict | None, max_w: float | None = None) -> str:
     return ""
 
 
-def _library_stats_header(cr, st: UIState) -> None:
+def _stream_empty_copy(st: UIState) -> tuple[str, str]:
+    sm = st.streaming
+    svc_label = "Qobuz" if sm.service == "qobuz" else "TIDAL"
+    if sm.wifi_connecting:
+        return ("connecting to wi-fi", f"loading {svc_label} once online")
+    if sm.loading:
+        return (f"loading {svc_label}", "")
+    if sm.signed_in(sm.service) is False:
+        return (f"not signed in to {svc_label}", "sign in from settings")
+    if sm.error:
+        return (sm.error, "pull down to refresh")
+    return (f"no {sm.tab} in {svc_label}", "use search or pull to refresh")
+
+
+def draw_stream_albums(cr, st: UIState) -> None:
+    albums = st.streaming.albums
+    if not albums:
+        _empty(cr, *_stream_empty_copy(st))
+        return
+    rows = math.ceil(len(albums) / GRID_COLS)
+    # Full inner width (no A-Z rail in Streaming mode).
+    cov = (L.INNER_W - GRID_GAP * (GRID_COLS - 1)) // GRID_COLS
+    ch = cov + GRID_GAP
+    framed = _frames()
+    off = _scroll_view(cr, st, "s-albums", CONTENT_TOP, CONTENT_BOTTOM, rows * ch)
+    for i, a in enumerate(albums):
+        r, c = divmod(i, GRID_COLS)
+        x = L.LEFT + c * (cov + GRID_GAP)
+        y = CONTENT_TOP + r * ch - off
+        if y > CONTENT_BOTTOM or y + ch < CONTENT_TOP:
+            continue
+        _cover(cr, a.get("art") or "", x, y, cov, frame=framed)
+        _hit(st, f"s-album:{i}", (x, y, cov, cov))
+    cr.restore()
+
+
+def draw_stream_playlists(cr, st: UIState) -> None:
+    pls = st.streaming.playlists
+    if not pls:
+        _empty(cr, *_stream_empty_copy(st))
+        return
+    rows = math.ceil(len(pls) / 2)
+    ch = playlist_cell_h()
+    off = _scroll_view(cr, st, "s-playlists", CONTENT_TOP, CONTENT_BOTTOM, rows * ch)
+    col_w = L.INNER_W / 2
+    for i, p in enumerate(pls):
+        r, c = divmod(i, 2)
+        x = L.LEFT + c * col_w
+        y = CONTENT_TOP + r * ch - off
+        if y > CONTENT_BOTTOM or y + ch < CONTENT_TOP:
+            continue
+        if p.get("art"):
+            _cover(cr, p["art"], x, y, PL_COVER, frame=_frames(), kind="playlist")
+        else:
+            _mosaic(cr, p.get("arts") or [], x, y, PL_COVER)
+        line_h = _body_line_h()
+        name_y = y + PL_COVER + 12
+        count_y = name_y + line_h + 6
+        if _line_fits(name_y, line_h):
+            _text(cr, x, name_y, _fit(p.get("name") or "", T.body, col_w - 20, SEMI), T.body, FG, SEMI)
+        if _line_fits(count_y, line_h):
+            _text(cr, x, count_y, count_label(int(p.get("count") or 0), "track", "tracks"), T.body, DIM)
+        _hit(st, f"s-playlist:{i}", (x, y, col_w - 12, ch - SPACE_L))
+    cr.restore()
+
+
+def draw_stream_tracks(cr, st: UIState) -> None:
+    tracks = st.streaming.tracks
+    if not tracks:
+        _empty(cr, *_stream_empty_copy(st))
+        return
+    line = _body_line_h()
+    sub_dy = line + 6
+    row_h = max(72, int(round(sub_dy + line + 16)))
+    off = _scroll_view(cr, st, "s-tracks", CONTENT_TOP, CONTENT_BOTTOM, len(tracks) * row_h + SPACE_M)
+    iw = L.INNER_W
+    cur_tid = str(getattr(st.stream, "track_id", "") or "") if getattr(st.stream, "active", False) else ""
+    y = CONTENT_TOP - off
+    vis_lo, vis_hi = st.lib.clip
+    for i, t in enumerate(tracks):
+        if y + row_h < vis_lo or y - row_h > vis_hi:
+            y += row_h
+            continue
+        current = bool(cur_tid) and str(t.get("id") or "") == cur_tid
+        dur = fmt_time(t.get("duration") or t.get("duration_s") or 0) if (t.get("duration") or t.get("duration_s")) else ""
+        dw = _width(dur, T.body) + 12 if dur else 0.0
+        tw = iw - dw - 8
+        _text(cr, L.LEFT, y, _fit(t.get("title") or EMPTY_VALUE, T.body, tw, SEMI), T.body,
+              GOLD_TEXT if current else FG, SEMI)
+        if dur:
+            _text(cr, L.RIGHT - _width(dur, T.body), y, dur, T.body, GOLD_TEXT if current else DIM)
+        sub = sub_line(t.get("artist") or "", t.get("album") or "", lambda s: _width(s, T.body), tw)
+        if sub:
+            _text(cr, L.LEFT, y + sub_dy, sub, T.body, DIM)
+        _hit(st, f"s-track:{i}", (L.LEFT, y - 6, iw, row_h))
+        y += row_h
+    cr.restore()
+
+
+def _mode_pill_header(cr, st: UIState) -> float:
+    """Subtle tappable mode switcher pill in the Library/Streaming header when capstan-stream is available.
+    Returns the left x edge of the pill (or search button left) so stats never collide."""
+    cx, cy = search_icon_center()
+    if not getattr(st, "streaming", None) or not st.streaming.available:
+        return cx - 36
+    from capstan_ui.style import draw_round_rect
+
+    streaming = st.streaming.is_streaming
+    label = ui("library") if streaming else ui("streaming")
+    lw = _width(label, T.small, SEMI)
+    pw = lw + 28
+    ph = 40.0
+    px = cx - 34 - pw
+    py = cy - ph / 2.0
+    draw_round_rect(cr, px, py, pw, ph, ph / 2.0)
+    set_source(cr, GOLD if streaming else TEAL_BORDER, 0.18 if streaming else 0.35)
+    cr.fill()
+    draw_round_rect(cr, px + 0.5, py + 0.5, pw - 1, ph - 1, ph / 2.0)
+    set_source(cr, GOLD if streaming else MUTED, 0.7 if streaming else 0.45)
+    cr.set_line_width(BORDER_THIN)
+    cr.stroke()
+    from capstan_ui.text import text_size
+
+    _tw, th = text_size(label, T.small, bold=True)
+    _text(cr, px + (pw - lw) / 2.0, py + (ph - th) / 2.0, label, T.small, GOLD_TEXT if streaming else FG, SEMI)
+    st.lib.hits.append(("mode:toggle", (px - 6, py - 10, pw + 12, ph + 20)))
+    return px - 16
+
+
+def _library_stats_header(cr, st: UIState, right_limit: float | None = None) -> None:
     """Compact stats line on the title row, right of 'library' (look library_stats)."""
     if not look.get("library_stats"):
         return
     from capstan_ui.text import text_size
 
     cx, _cy = search_icon_center()
+    edge = (cx - 36) if right_limit is None else right_limit
     x0 = L.LEFT + _width(ui("library"), T.title, int(T.title_weight)) + 28
-    room = (cx - 36) - x0
+    room = edge - x0
+    if room < 60:
+        return
     line = library_stats_line(getattr(st.lib, "stats", None), room)
     if not line:
         return
@@ -1215,16 +1381,24 @@ def draw_library_screen(cr, st: UIState) -> None:
     st.lib.hits = []
     st.lib.clip = (0.0, float(L.H))
     screen = st.nav.screen
+    streaming_mode = bool(getattr(st, "streaming", None) and st.streaming.is_streaming)
     _apply_library_metrics(has_mini=st.has_track)
-    _chrome(cr, SCREEN_TITLES.get(screen, "library"), search=(screen == SCREEN_LIBRARY))
+    title_str = "streaming" if (screen == SCREEN_LIBRARY and streaming_mode) else SCREEN_TITLES.get(screen, "library")
+    _chrome(cr, title_str, search=(screen == SCREEN_LIBRARY))
     if L.HEADER_W:
         st.lib.hits.append(("home-w", L.w_hit()))
     st.lib.hits.append(("title", (L.LEFT - 12, 16, 300, 64)))
     if screen == SCREEN_LIBRARY:
         _search_button(cr, st)
-        _library_stats_header(cr, st)
+        pill_left = _mode_pill_header(cr, st)
+        if not streaming_mode:
+            _library_stats_header(cr, st, right_limit=pill_left)
         _tabs(cr, st)
-        {"albums": draw_albums, "artists": draw_artists, "playlists": draw_playlists}[st.lib.tab](cr, st)
+        if streaming_mode:
+            {"albums": draw_stream_albums, "playlists": draw_stream_playlists,
+             "tracks": draw_stream_tracks}.get(st.streaming.tab, draw_stream_albums)(cr, st)
+        else:
+            {"albums": draw_albums, "artists": draw_artists, "playlists": draw_playlists}[st.lib.tab](cr, st)
         _pull_overlay(cr, st)
     elif screen == SCREEN_ARTIST:
         draw_artist(cr, st)

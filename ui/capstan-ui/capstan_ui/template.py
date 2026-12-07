@@ -65,7 +65,7 @@ MINI_MARGIN = 8.0
 # (the pre-0.8.0 skins; only the tests of those skins set it).
 SETTINGS_STYLE: str | None = "list"
 PLAYER_NAVBAR = False
-HOME = True   # [layout] home: every theme has the home screen
+HOME = False   # [layout] home: 0.9.0+ is player-first in every theme (no default home screen)
 
 # theme.toml keys the UI no longer reads (theme packages can drop them).
 DEAD_KEYS = (

@@ -22,8 +22,8 @@
 # capstan-ui 0.8.0-1 (0.8.0): settings and list pages in Modern's full-width look for every theme (template.LOOK
 #   groups, row_dividers, page_title "large", radio_lists; SETTINGS_STYLE "list"); [look] spectrum key.
 pkgname=capstan-ui
-pkgver=0.8.0
-pkgrel=10
+pkgver=0.9.0rc1
+pkgrel=1
 pkgdesc="Capstan shared UI toolkit: theme client, typography, text, style, trim"
 arch=(any)
 license=(MIT)

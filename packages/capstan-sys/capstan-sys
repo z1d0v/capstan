@@ -2887,10 +2887,14 @@ def parse_argv(argv):
             if len(args) != 4 or args[3] not in ("on", "off"):
                 raise ValueError("wifi autoconnect SSID on|off")
             return "client", {"cmd": radio, "op": "autoconnect", "ssid": args[2], "on": args[3] == "on"}, flags
+        if radio == "wifi" and sub == "reconnect":
+            if len(args) > 2:
+                raise ValueError("wifi reconnect takes no arguments")
+            return "client", {"cmd": radio, "op": "reconnect"}, flags
         if len(args) > 2 or sub not in ("status", "on", "off", "scan"):
             raise ValueError(
                 f"{radio} needs status|on|off|scan"
-                + ("|country|known|connect|forget|autoconnect" if radio == "wifi" else "")
+                + ("|country|known|connect|forget|autoconnect|reconnect" if radio == "wifi" else "")
             )
         return "client", {"cmd": radio, "op": sub}, flags
     if op == "device":

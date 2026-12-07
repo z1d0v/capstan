@@ -182,6 +182,38 @@ def _bg_fade():  # noqa: ANN202
 
 
 @dataclass
+class StreamBrowseState:
+    """In-player Streaming mode state (only populated when mode == 'streaming')."""
+    mode: str = "library"          # "library" | "streaming"
+    service: str = "tidal"         # "tidal" | "qobuz"
+    tab: str = "albums"            # "albums" | "playlists" | "tracks"
+    available: bool = False        # stream.sock present
+    services: dict[str, dict[str, Any]] = field(default_factory=dict)
+    albums: list[dict[str, Any]] = field(default_factory=list)
+    playlists: list[dict[str, Any]] = field(default_factory=list)
+    tracks: list[dict[str, Any]] = field(default_factory=list)
+    search_query: str = ""
+    search_albums: list[dict[str, Any]] = field(default_factory=list)
+    search_tracks: list[dict[str, Any]] = field(default_factory=list)
+    search_loading: bool = False
+    loading: bool = False
+    wifi_connecting: bool = False
+    error: str = ""
+    loaded_key: tuple[str, str] | None = None
+
+    @property
+    def is_streaming(self) -> bool:
+        return self.mode == "streaming"
+
+    def signed_in(self, service: str | None = None) -> bool | None:
+        svc = service or self.service
+        entry = self.services.get(svc)
+        if not isinstance(entry, dict):
+            return None
+        return entry.get("signed_in") is True
+
+
+@dataclass
 class UIState:
     np: NowPlaying = field(default_factory=NowPlaying)
     nav: Nav = field(default_factory=Nav)
@@ -215,6 +247,7 @@ class UIState:
     sound: dict = field(default_factory=dict)
     audio: AudioStatus = field(default_factory=AudioStatus)  # /run/capstan/audio.json, read-only
     stream: StreamStatus = field(default_factory=StreamStatus)  # capstan-stream's stream.json (optional), read-only
+    streaming: StreamBrowseState = field(default_factory=StreamBrowseState)
     help_topic: str = ""
     help_scroll: float = 0.0
     help_max_scroll: float = 0.0

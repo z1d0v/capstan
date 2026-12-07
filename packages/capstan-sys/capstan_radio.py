@@ -587,6 +587,8 @@ class Radio:
         self.must(["systemctl", "start", IWD_UNIT], timeout=30)
         if self.ensure_networkd() in (None, "unmanaged"):
             warnings.append("systemd-networkd does not manage wlan0 (no DHCP); see networkctl status wlan0")
+        # Kick an immediate iwd scan so known networks auto-connect in ~2s instead of waiting for periodic scan.
+        self.run(["iwctl", "station", IFACE, "scan"], timeout=10)
         if not warnings and self.regdom() not in (self.country(), None):  # reset meanwhile (boot-time regdb timeout)
             try:
                 self.apply_country()
@@ -879,6 +881,41 @@ class Radio:
             raise RadioErrorCode(code)
         return {**self.wifi_status(), "ssid": name, "autoconnect": bool(on), "error": None}
 
+    def wifi_reconnect(self):
+        """Ensure Wi-Fi is on and fast-connect to the strongest in-range auto-join known network."""
+        st = self.wifi_status()
+        if st.get("state") != "connected":
+            if st.get("state") in ("off", "partial"):
+                self.wifi_on()
+                self.save("wifi", True)
+            # Give iwd a quick window to auto-connect on its own after the scan kick.
+            self.wait_for(
+                lambda: self.wifi_status().get("state") == "connected" and bool(self.wifi_ip()),
+                4.0, step=0.5,
+            )
+            st = self.wifi_status()
+        if st.get("state") == "connected" and st.get("ip"):
+            return {**st, "error": None}
+        # Still not connected: explicitly connect to the strongest in-range known network with AutoConnect.
+        known = self.wifi_known().get("known") or []
+        auto_ssids = {n["ssid"]: n for n in known if n.get("autoconnect", True)}
+        if not auto_ssids:
+            return {**self.wifi_status(), "error": None}
+        scan = []
+        try:
+            scan = self.wifi_scan().get("scan") or []
+        except RadioError:
+            pass
+        candidates = [n["ssid"] for n in scan if n.get("ssid") in auto_ssids]
+        if not candidates:
+            candidates = list(auto_ssids.keys())[:1]
+        for ssid in candidates:
+            try:
+                return self.wifi_connect(ssid, psk=None, hidden=bool(auto_ssids[ssid].get("hidden")))
+            except RadioErrorCode:
+                continue
+        return {**self.wifi_status(), "error": None}
+
     # ---------------------------------------------------------------- Bluetooth
     def bt_rfkill(self):
         base = self.p("/sys/class/rfkill")
@@ -1084,10 +1121,12 @@ class Radio:
                 st = self.wifi_forget(params.get("ssid", value))
             elif op == "autoconnect" and radio == "wifi":
                 st = self.wifi_autoconnect(params.get("ssid", value), bool(params.get("on", True)))
+            elif op == "reconnect" and radio == "wifi":
+                st = self.wifi_reconnect()
             else:
                 raise ValueError(
                     f"{radio} needs status|on|off|scan"
-                    + ("|country|known|connect|forget|autoconnect" if radio == "wifi" else "")
+                    + ("|country|known|connect|forget|autoconnect|reconnect" if radio == "wifi" else "")
                 )
             return {"ok": True, **st}
         except RadioErrorCode as e:

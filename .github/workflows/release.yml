@@ -121,7 +121,7 @@ jobs:
               --notes-file dist/NOTES.md
               --target "${GITHUB_SHA}"
             )
-            if [ "${PRERELEASE}" = "true" ]; then
+            if [ "${PRERELEASE}" = "true" ] || [[ "${TAG}" == *rc* ]] || [[ "${TAG}" == *-* ]]; then
               args+=(--prerelease)
             else
               args+=(--latest)

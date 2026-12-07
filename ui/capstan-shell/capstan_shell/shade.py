@@ -100,6 +100,10 @@ def _shade_geometry(model: "ShadeModel | None" = None, *, confirm: bool = False)
     band, row, pad = m["band"], m["row"], m["btn"]
     g: dict[str, float] = {}
     y = float(SPACE_M)
+    if getattr(model, "streaming_available", False):
+        g["mode_band"] = y; y += band
+        g["mode"] = y; y += row
+        y += SPACE_S; g["div_mode"] = y; y += SPACE_S
     g["output_band"] = y; y += band
     g["route"] = y; y += row
     g["gain"] = y; y += row
@@ -165,6 +169,8 @@ class ShadeModel:
     confirm: str | None = None  # sleep | restart | poweroff
     dsee: bool = False
     busy_id: str | None = None  # theme or settings row waiting for the page
+    player_mode: str = "library"  # library | streaming
+    streaming_available: bool = False
 
     @property
     def brightness_pct(self) -> int:
@@ -180,6 +186,8 @@ def shade_from(
     themes: list[str] | None = None,
     confirm: str | None = None,
     busy_id: str | None = None,
+    player_mode: str = "library",
+    streaming_available: bool = False,
 ) -> ShadeModel:
     from .statusbar import route_kind
 
@@ -213,6 +221,8 @@ def shade_from(
         timeout_s=int(timeout),
         confirm=confirm,
         busy_id=busy_id,
+        player_mode=player_mode if player_mode in {"library", "streaming"} else "library",
+        streaming_available=bool(streaming_available),
     )
 
 
@@ -255,6 +265,8 @@ def layout_shade(model: ShadeModel) -> ShadeLayout:
     hits: list[tuple[str, tuple[float, float, float, float]]] = []
     m = _shade_metrics()
     g = _shade_geometry(model, confirm=bool(model.confirm))
+    if getattr(model, "streaming_available", False):
+        hits.extend(_choice_hits(inner_l, y0 + g["mode"], inner_w, m["row"], ["mode:library", "mode:streaming"]))
     indent = m["gain_indent"]
     hits.extend(_choice_hits(inner_l + indent, y0 + g["gain"], inner_w - indent, m["row"], ["gain:normal", "gain:high"]))
     # Section labels that open settings: the whole CHIP_H band is the hit (and the pressed fill).
@@ -314,6 +326,11 @@ def apply_tap(model: ShadeModel, rid: str | None) -> tuple[ShadeModel, tuple[str
     if rid.startswith("power:"):
         kind = rid.split(":", 1)[1]
         return replace(model, confirm=kind), None
+    if rid.startswith("mode:"):
+        want = rid.split(":", 1)[1]
+        if want not in {"library", "streaming"}:
+            return model, None
+        return replace(model, player_mode=want), ("mode", want)
     if rid.startswith("gain:"):
         want = rid.split(":", 1)[1]
         if want not in {"normal", "high"} or want == model.gain:
@@ -615,6 +632,10 @@ def draw_shade(cr, bar: BarState, model: ShadeModel) -> None:
     m = _shade_metrics()
     g = _shade_geometry(model, confirm=confirm)
     band = m["band"]
+    if getattr(model, "streaming_available", False):
+        _section_title(cr, inner_l, y0 + g["mode_band"], "mode", band=band)
+        _choice_row(cr, inner_l, y0 + g["mode"], inner_w, m["row"], ["library", "streaming"], model.player_mode)
+        _divider(cr, inner_l, y0 + g["div_mode"], inner_w)
     _section_title(cr, inner_l, y0 + g["output_band"], "output", band=band)
     y = y0 + g["route"]
     route = route_label(bar.route, getattr(bar, "bt_codec", "") or "") or _label("none")
