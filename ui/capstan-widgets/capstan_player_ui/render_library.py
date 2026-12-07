@@ -1328,33 +1328,32 @@ def draw_stream_tracks(cr, st: UIState) -> None:
 
 
 def _mode_pill_header(cr, st: UIState) -> float:
-    """Subtle tappable mode switcher pill in the Library/Streaming header when capstan-stream is available.
+    """Right-aligned tappable mode switcher pill in the Library/Streaming header when capstan-stream is available.
     Returns the left x edge of the pill (or search button left) so stats never collide."""
-    cx, cy = search_icon_center()
     if not getattr(st, "streaming", None) or not st.streaming.available:
+        cx, _cy = search_icon_center()
         return cx - 36
     from capstan_ui.style import draw_round_rect
+    from capstan_ui.text import text_size
 
     streaming = st.streaming.is_streaming
     label = ui("library") if streaming else ui("streaming")
-    lw = _width(label, T.small, SEMI)
-    pw = lw + 28
+    lw, lh = text_size(label, T.small, bold=True)
+    th = text_size("Ag", T.title, bold=True)[1]
+    pw = lw + 28.0
     ph = 40.0
-    px = cx - 34 - pw
-    py = cy - ph / 2.0
+    px = float(L.RIGHT) - pw
+    py = float(L.TITLE_Y) + (th - ph) / 2.0
     draw_round_rect(cr, px, py, pw, ph, ph / 2.0)
     set_source(cr, GOLD if streaming else TEAL_BORDER, 0.18 if streaming else 0.35)
     cr.fill()
-    draw_round_rect(cr, px + 0.5, py + 0.5, pw - 1, ph - 1, ph / 2.0)
+    draw_round_rect(cr, px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, ph / 2.0)
     set_source(cr, GOLD if streaming else MUTED, 0.7 if streaming else 0.45)
     cr.set_line_width(BORDER_THIN)
     cr.stroke()
-    from capstan_ui.text import text_size
-
-    _tw, th = text_size(label, T.small, bold=True)
-    _text(cr, px + (pw - lw) / 2.0, py + (ph - th) / 2.0, label, T.small, GOLD_TEXT if streaming else FG, SEMI)
-    st.lib.hits.append(("mode:toggle", (px - 6, py - 10, pw + 12, ph + 20)))
-    return px - 16
+    _text(cr, px + (pw - lw) / 2.0, py + (ph - lh) / 2.0, label, T.small, GOLD_TEXT if streaming else FG, SEMI)
+    st.lib.hits.append(("mode:toggle", (px - 8, py - 10, pw + 16, ph + 20)))
+    return px - 18.0
 
 
 def _library_stats_header(cr, st: UIState, right_limit: float | None = None) -> None:
@@ -1381,15 +1380,22 @@ def draw_library_screen(cr, st: UIState) -> None:
     st.lib.hits = []
     st.lib.clip = (0.0, float(L.H))
     screen = st.nav.screen
-    streaming_mode = bool(getattr(st, "streaming", None) and st.streaming.is_streaming)
+    sm = getattr(st, "streaming", None)
+    streaming_mode = bool(sm and sm.is_streaming)
+    show_mode_pill = bool(screen == SCREEN_LIBRARY and sm and sm.available)
     _apply_library_metrics(has_mini=st.has_track)
     title_str = "streaming" if (screen == SCREEN_LIBRARY and streaming_mode) else SCREEN_TITLES.get(screen, "library")
-    _chrome(cr, title_str, search=(screen == SCREEN_LIBRARY))
+    _chrome(
+        cr, title_str,
+        status=not show_mode_pill,
+        search=(screen == SCREEN_LIBRARY and not show_mode_pill),
+    )
     if L.HEADER_W:
         st.lib.hits.append(("home-w", L.w_hit()))
     st.lib.hits.append(("title", (L.LEFT - 12, 16, 300, 64)))
     if screen == SCREEN_LIBRARY:
-        _search_button(cr, st)
+        if not show_mode_pill:
+            _search_button(cr, st)
         pill_left = _mode_pill_header(cr, st)
         if not streaming_mode:
             _library_stats_header(cr, st, right_limit=pill_left)
