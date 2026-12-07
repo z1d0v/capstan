@@ -138,7 +138,7 @@ class TokenAndPhraseTests(unittest.TestCase):
 
         cases = {
             "usb dac": "USB DAC", "eq on": "EQ on", "peq profile": "PEQ profile", "dsp on": "DSP on",
-            "bt headphones": "BT headphones", "wi-fi off": "Wi-Fi off", "tidal and qobuz": "TIDAL and Qobuz",
+            "bt headphones": "BT headphones", "wi-fi off": "Wi-Fi off",
             "mqa file": "MQA file", "flac, dsd and pcm": "FLAC, DSD and PCM", "khz": "kHz",
             "44.1 khz": "44.1 kHz", "±10 db": "±10 dB", "31 hz": "31 Hz", "bluetooth": "Bluetooth",
         }
@@ -147,7 +147,7 @@ class TokenAndPhraseTests(unittest.TestCase):
                 self.assertEqual(sentence(raw), canon)
         # Whole words only: no token inside another word.
         for raw, canon in (("equalizer", "Equalizer"), ("debt", "Debt"), ("dcpl", "Dcpl"),
-                           ("bit-perfect", "Bit-perfect"), ("subtidal", "Subtidal")):
+                           ("bit-perfect", "Bit-perfect")):
             self.assertEqual(sentence(raw), canon)
         self.assertEqual(TOKENS["khz"], "kHz")   # a leading unit is never "KHz"
 
@@ -155,7 +155,7 @@ class TokenAndPhraseTests(unittest.TestCase):
         from capstan_player_ui.case import sentence
 
         self.assertEqual(sentence("no matches for \u201ceq flac\u201d"), "No matches for \u201ceq flac\u201d")
-        self.assertEqual(sentence("added to tidal eq mix"), "Added to tidal eq mix")   # a playlist name
+        self.assertEqual(sentence("added to night eq mix"), "Added to night eq mix")   # a playlist name
 
     def test_other_themes_use_the_tables_too(self):
         from capstan_player_ui.case import ui, ui_body
@@ -174,7 +174,7 @@ class TokenAndPhraseTests(unittest.TestCase):
 
     def test_sound_list_rows_use_the_tables(self):
         """Every Sound-page row label in modern goes through case.sentence, so
-        rows added later (PEQ, crossfeed, streaming) follow the same rules."""
+        rows added later (PEQ, crossfeed) follow the same rules."""
         from capstan_widgets import sound
         from capstan_player_ui.soundpage import sound_page_layout
 

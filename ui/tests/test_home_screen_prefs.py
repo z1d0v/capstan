@@ -167,8 +167,9 @@ class WidgetPackingTests(unittest.TestCase):
         p = home_placement(())
         self.assertEqual(p["sources"][1], 0, label)                         # rows move to the top
         self.assertEqual(p["nowplaying"], full["nowplaying"], label)        # hidden one keeps its rect
-        one = home_placement(None, ("library",))
-        self.assertEqual(full["sources"][3] - one["sources"][3], SOURCE_ROW_H, label)
+        self.assertEqual(full, home_placement(None, ("library",)), label)
+        two = home_placement(None, ("library", "extra"))
+        self.assertEqual(two["sources"][3] - full["sources"][3], SOURCE_ROW_H, label)
         # an old saved list that still names "sound" is harmless
         self.assertEqual(home_placement(("library", "nowplaying", "sound")), full, label)
 

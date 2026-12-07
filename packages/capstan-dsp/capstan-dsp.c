@@ -23,7 +23,7 @@
  * source stage changes the output rate the host drains it and reopens the device at the new rate.
  * The current state goes to $XDG_RUNTIME_DIR/capstan-dsp/status.json (or CAPSTAN_DSP_STATUS).
  *
- * A caller other than MPD (capstan-stream) describes its one track itself: CAPSTAN_DSP_TRACK in MPD's
+ * A caller other than MPD can describe its track itself: CAPSTAN_DSP_TRACK in MPD's
  * "audio" form ("44100:16:2", "48000:f:2"), CAPSTAN_DSP_TRACK_SUFFIX ("flac", "m4a", ...) and
  * CAPSTAN_DSP_TRACK_KBPS. MPD is then never asked, so MPD's own (paused) song can't decide anything.
  * CAPSTAN_DSP_SET ("key=value;key=value") sets chain keys over the chain config, e.g. "dsee=on".
@@ -238,7 +238,7 @@ static int kv_add(const char *s, size_t ls, const char *v, size_t lv, size_t *n,
 	return 1;
 }
 
-/* CAPSTAN_DSP_SET: "key=value" pairs split by ';' or newlines, from a caller that is not MPD (capstan-stream's
+/* CAPSTAN_DSP_SET: "key=value" pairs split by ';' or newlines, from a caller that is not MPD (per-process
  * own settings). They go first, so they win over the same keys in the file. Re-read with the file on SIGHUP. */
 static void kv_add_set(size_t *n, int *k)
 {

@@ -719,9 +719,7 @@ FORM_ACTION_H = 76
 
 # Form / confirmation action buttons drawn as consistent action pads
 # (outlined secondary + accent-filled primary), matching Theme's Options / Apply.
-_FORM_ACTION_PREFIXES = ("stream-login-", "stream-signout-confirm-", "stream-signout-cancel")
 _FORM_ACTION_EXACT = frozenset({
-    "qobuz-signin-submit",
     "wifi-join", "wifi-connect", "wifi-forget", "wifi-forget-cancel",
     "bt-pair", "bt-cancel", "bt-forget", "bt-forget-cancel",
 })
@@ -731,11 +729,11 @@ def form_action_row(row) -> bool:  # noqa: ANN001
     if getattr(row, "kind", "") != "action":
         return False
     rid = getattr(row, "id", "") or ""
-    return rid in _FORM_ACTION_EXACT or rid.startswith(_FORM_ACTION_PREFIXES)
+    return rid in _FORM_ACTION_EXACT
 
 
 def form_action_pair(rows, i: int) -> bool:  # noqa: ANN001
-    """True when rows[i] and rows[i+1] are a two-button form action bar (e.g. Cancel + Sign in)."""
+    """True when rows[i] and rows[i+1] are a two-button form action bar (e.g. Cancel + Pair)."""
     if i < 0 or i + 1 >= len(rows or ()):
         return False
     a, b = rows[i], rows[i + 1]
@@ -844,11 +842,6 @@ def passkey_h() -> float:
     return lh + 2 * float(_m("space_xl"))
 
 
-def qr_h() -> float:
-    """Square QR code card height for TIDAL device-code sign-in."""
-    return 276.0
-
-
 ABOUT_GROUP_GAP = 24.0   # air between the hub's main group and the About group
 ABOUT_LOGO = 52.0        # Capstan mark in the hub About row (design px)
 ABOUT_LOGO_GAP = 18.0    # Capstan mark to the two text lines
@@ -898,8 +891,6 @@ def row_extent(row) -> float:  # noqa: ANN001
         return prompt_h(row)
     if row.kind == "passkey":
         return passkey_h()
-    if row.kind == "qr":
-        return qr_h()
     if row.kind == "action":
         return action_h(row)
     if pad_toggle_row(row):
@@ -972,7 +963,7 @@ def row_boxes(rows, scroll: float = 0.0) -> list[tuple[object, tuple[float, floa
         pad = pad_toggle_row(row) or getattr(row, "kind", "") in ("field", "action")
         if pad and prev_pad:
             y += float(PAD_TOGGLE_GAP)  # stacked named bars never touch
-        elif i and getattr(row, "kind", "") in ("field", "action") and getattr(rows[i - 1], "kind", "") in ("choice", "note", "prompt", "passkey", "qr"):
+        elif i and getattr(row, "kind", "") in ("field", "action") and getattr(rows[i - 1], "kind", "") in ("choice", "note", "prompt", "passkey"):
             y += float(PAD_TOGGLE_GAP)
         prev_pad = pad
         if i == 0 and row.kind == "section" and list_style():
@@ -1138,10 +1129,10 @@ def row_hits(rows, scroll: float = 0.0) -> list[tuple[str, tuple[float, float, f
                 hits.append((row.id, hit))
         elif row.kind == "field":
             frect = (float(LEFT0), ry, float(INNER0), rh) if list_style() else rect
-            if row.id in ("wifi-psk", "bt-pin", "qobuz-password"):
+            if row.id in ("wifi-psk", "bt-pin"):
                 eye = _clip_to_rows(field_eye_rect(frect))
                 if eye:
-                    hits.append(({"wifi-psk": "wifi-eye", "bt-pin": "bt-eye"}.get(row.id, "qobuz-eye"), eye))
+                    hits.append(("wifi-eye" if row.id == "wifi-psk" else "bt-eye", eye))
             hit = _clip_to_rows(frect)
             if hit:
                 hits.append((f"field:{row.id}", hit))

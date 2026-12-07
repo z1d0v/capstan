@@ -1,7 +1,6 @@
 """Canonical NowPlaying model shared across capstan-player, capstan-widgets, and capstan-shell.
 
-Living in capstan-ui breaks the historical circular dependency where
-capstan-player (stream_status.py) had to import NowPlaying from capstan-widgets.
+Living in capstan-ui keeps the shared model independent of capstan-widgets.
 """
 from __future__ import annotations
 

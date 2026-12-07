@@ -16,7 +16,7 @@ Inside the copy, two small explicit tables keep names in their canonical form
 (word boundary, any case in, canonical out):
 - PHRASES: sound feature names, drawn with brand capitals the way Sony writes
   them ("DSEE Ultimate", "DC Phase Linearizer"), 2026-11-29.
-- TOKENS: acronyms, units and proper names ("EQ", "kHz", "TIDAL", "Wi-Fi").
+- TOKENS: acronyms, units and proper names ("EQ", "kHz", "Wi-Fi").
 """
 from __future__ import annotations
 

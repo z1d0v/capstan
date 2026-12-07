@@ -24,7 +24,6 @@ from .state_data import DataMixin
 from .state_hits import HitsMixin
 from .state_pages import RESET_AFTER_S, PageStackMixin  # noqa: F401  # RESET_AFTER_S: re-export (app)
 from .state_radios import RadiosMixin
-from .state_stream import StreamMixin
 from .state_themes import ThemesMixin, _with_current, _write_mode_file  # noqa: F401  # re-export
 
 Runner = Any
@@ -69,7 +68,7 @@ def _spawn_worker(target: Callable[[], None]) -> None:
 
 
 @dataclass
-class SettingsState(PageStackMixin, DataMixin, ThemesMixin, RadiosMixin, StreamMixin, HitsMixin):
+class SettingsState(PageStackMixin, DataMixin, ThemesMixin, RadiosMixin, HitsMixin):
     visible: bool = False
     themes: list[ThemeRecord] = field(default_factory=list)
     error: str | None = None
@@ -152,38 +151,6 @@ class SettingsState(PageStackMixin, DataMixin, ThemesMixin, RadiosMixin, StreamM
     autooff_path: str | None = None
     autooff_hold_dir: str | None = None
     _theme_gen: int = 0
-    # Streaming page (capstan-stream): filled by refresh_stream's worker only.
-    # stream_sock / stream_status_path: tests (None = the runtime directory).
-    stream_available: bool = False
-    stream_info: Any = None        # stream.StreamInfo
-    stream_services: Any = None    # stream.ServicesReport
-    stream_settings: Any = None    # stream.SettingsReport; known=False (older daemon) hides DSEE
-    stream_sock: str | None = None
-    stream_status_path: str | None = None
-    _stream_busy: bool = False
-    _stream_again: bool = False
-    _stream_force: bool = False
-    # Accounts (capstan-stream >= 0.8.0-4). stream_account: stream.AccountReport; known=False
-    # (an older daemon) keeps the services-only rows. The code screen's own state below.
-    stream_account: Any = None
-    stream_login_pending: bool = False       # login_start sent, no answer yet
-    stream_login_note: str = ""              # login_start refused (its reason) or the daemon unreachable
-    stream_login_deadline: float | None = None
-    stream_clock: Callable[[], float] = time.monotonic
-    stream_timeout_add: Callable[[int, Callable[[], bool]], Any] | None = None
-    _stream_force_account: bool = False
-    _stream_acct_key: tuple = ()
-    _stream_no_account_pid: int | None = None
-    _stream_ticking: bool = False
-    _stream_tick_n: int = 0
-    _stream_signing_out: bool = False
-    stream_login_service: str = ""           # whose sign-in screen pending / note belong to
-    stream_login_started: bool = False       # a login was sent from this visit of the screen
-    # Qobuz form. The e-mail and password are self._qobuz_email / self._qobuz_pw
-    # (set in __post_init__: never dataclass fields, so never in a repr).
-    stream_qobuz_hint: str = ""
-    qobuz_field: str = ""                    # "email" | "password" | ""
-    qobuz_show_password: bool = False        # masked by default
     theme_focus: int | None = None   # centred theme in the carousel; None = the current theme
     theme_drag: float = 0.0          # live horizontal finger offset while swiping (px)
     # Theme page (split approved 2026-11-22): the carousel and the options page
@@ -205,8 +172,6 @@ class SettingsState(PageStackMixin, DataMixin, ThemesMixin, RadiosMixin, StreamM
             self.writes = WriteQueue(spawn=self.spawn, idle_add=self.idle_add)
         # Never a dataclass field: must stay out of reprs and logs.
         self._wifi_psk = ""
-        self._qobuz_pw = ""
-        self._qobuz_email = ""
         self._bt_pin = ""
         self._bt_pair_deadline = 0.0
         self._bt_pair_gen = 0
@@ -275,9 +240,6 @@ class _View:
         self.bt_show_pin = bool(getattr(st, "bt_show_pin", True))
         self.bt_field = str(getattr(st, "bt_field", "") or "")
         self._bt_pin = str(getattr(st, "_bt_pin", "") or "")
-
-    def stream_view(self) -> dict:
-        return self._st.stream_view()
 
     def effective_usb(self) -> dict:
         return self._st.effective_usb()

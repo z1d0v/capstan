@@ -51,9 +51,9 @@ def active_pages(nav=None) -> tuple:  # noqa: ANN001
     return tuple(p for p in PAGES if not (p == "spectrum" and not spec) and p not in hidden)
 
 
-# Views capstan-player's OpenView can raise; all four live in this UI.
-UI_VIEWS = ("player", "library", "streaming", "eq", "search", "sound")
-KNOWN_VIEWS = ("player", "library", "streaming", "eq", "search", "sound")
+# Views capstan-player's OpenView can raise; all live in this UI.
+UI_VIEWS = ("player", "library", "eq", "search", "sound")
+KNOWN_VIEWS = ("player", "library", "eq", "search", "sound")
 
 # Screens inside the UI.
 SCREEN_PLAYER = "player"
@@ -110,7 +110,6 @@ def route_view(view: str) -> str | None:
     return {
         "player": SCREEN_PLAYER,
         "library": SCREEN_LIBRARY,
-        "streaming": SCREEN_LIBRARY,
         "eq": SCREEN_EQ,
         "search": SCREEN_SEARCH,
         "sound": SCREEN_SOUND,

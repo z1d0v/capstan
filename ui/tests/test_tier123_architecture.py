@@ -8,15 +8,13 @@ import os
 import socket
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from capstan_player import stream_status
 from capstan_player_ui import sheetctl
-from capstan_ui import artcache, filewatch, nowplaying, qrcode, theme
+from capstan_ui import artcache, filewatch, nowplaying, theme
 from capstan_widgets import data as WData
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -60,22 +58,9 @@ class SharedPrimitivesTests(unittest.TestCase):
 
     def test_nowplaying_canonical_in_capstan_ui_and_reexported(self):
         self.assertIs(WData.NowPlaying, nowplaying.NowPlaying)
-        st = stream_status.StreamStatus(active=True, service="tidal", state="playing", title="Track")
-        np = st.to_now_playing()
-        self.assertIsInstance(np, nowplaying.NowPlaying)
-        self.assertTrue(np.playing)
 
-    def test_artcache_zero_stat_on_immutable_and_stat_on_stream_cover(self):
+    def test_artcache_zero_stat_and_lru(self):
         self.assertEqual(artcache.art_cache_key("/cache/abc123-640.png", 128), ("/cache/abc123-640.png", 128))
-        with tempfile.TemporaryDirectory() as td:
-            sc = Path(td) / "stream-cover.jpg"
-            sc.write_bytes(b"img-v1")
-            k1 = artcache.art_cache_key(str(sc), 128)
-            self.assertEqual(len(k1), 4)
-            time.sleep(0.01)
-            sc.write_bytes(b"img-v2-longer")
-            k2 = artcache.art_cache_key(str(sc), 128)
-            self.assertNotEqual(k1, k2)
 
         c = artcache.ArtCache(maxsize=2)
         c.put(("a", 1), "A")
@@ -86,14 +71,6 @@ class SharedPrimitivesTests(unittest.TestCase):
         c.put(("c", 1), "C")
         self.assertEqual(c.get(("b", 1)), (False, None))
         self.assertEqual(c.get(("a", 1)), (True, "A"))
-
-    def test_qrcode_encode_is_lru_cached(self):
-        qrcode.encode_qr.cache_clear()
-        m1 = qrcode.encode_qr("https://link.tidal.com/CACHE")
-        m2 = qrcode.encode_qr("https://link.tidal.com/CACHE")
-        self.assertIsNotNone(m1)
-        self.assertIs(m1, m2)
-        self.assertGreaterEqual(qrcode.encode_qr.cache_info().hits, 1)
 
     def test_filewatcher_upgrades_from_missing_dir(self):
         class FakeChild:
@@ -133,11 +110,11 @@ class SharedPrimitivesTests(unittest.TestCase):
                     return _F()
 
         with tempfile.TemporaryDirectory() as td:
-            target_dir = Path(td) / "capstan-stream"
+            target_dir = Path(td) / "capstan-state"
             events: list[str] = []
             w = filewatch.DirFileWatcher(
                 target_dir,
-                ("stream.json",),
+                ("state.json",),
                 lambda: events.append("change"),
                 gio=FakeGio,
                 on_dir_appeared=lambda: events.append("appeared"),
@@ -148,14 +125,14 @@ class SharedPrimitivesTests(unittest.TestCase):
 
             # Simulate directory creation
             target_dir.mkdir()
-            monitors[0].cb(monitors[0], FakeChild("capstan-stream"), None, 0)
+            monitors[0].cb(monitors[0], FakeChild("capstan-state"), None, 0)
             self.assertTrue(monitors[0].cancelled)
             self.assertEqual(len(monitors), 2)
             self.assertEqual(monitors[1].path, str(target_dir))
             self.assertEqual(events, ["appeared"])
 
-            # Simulate stream.json update
-            monitors[1].cb(monitors[1], FakeChild("stream.json"), None, 0)
+            # Simulate state.json update
+            monitors[1].cb(monitors[1], FakeChild("state.json"), None, 0)
             self.assertEqual(events, ["appeared", "change"])
             w.cancel()
             self.assertTrue(monitors[1].cancelled)
@@ -211,31 +188,6 @@ class RegressionFixTests(unittest.TestCase):
                 mod.save_osd_seq(42)
             fsync_mock.assert_not_called()
             self.assertEqual(Path(seq_file).read_text(encoding="utf-8").strip(), "42")
-
-    def test_bt_codec_avrcp_forwards_to_active_stream(self):
-        mod = _load_script(REPO_ROOT / "packages/capstan-bluealsa/capstan-bt-codec", "capstan_bt_codec_stream_test")
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            (d / "stream.json").write_text(json.dumps({"active": True, "state": "playing", "pid": os.getpid()}))
-            sp = d / "stream.sock"
-            got: list[dict] = []
-            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(str(sp))
-            srv.listen(1)
-
-            def serve():
-                conn, _ = srv.accept()
-                with conn:
-                    got.append(json.loads(conn.recv(4096).decode("utf-8")))
-                    conn.sendall(b'{"ok":true}\n')
-                srv.close()
-
-            t = threading.Thread(target=serve, daemon=True)
-            t.start()
-            res = mod.stream_remote("toggle", status_glob=str(d / "stream.json"))
-            t.join(timeout=2.0)
-            self.assertEqual(res, "stream:pause")
-            self.assertEqual(got, [{"cmd": "pause"}])
 
     def test_theme_own_layer_count_ignores_explicit_modern_inherit(self):
         with tempfile.TemporaryDirectory() as td:

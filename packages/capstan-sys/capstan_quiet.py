@@ -10,7 +10,7 @@ Inspired by zm2-linux's Quiet mode, adapted for a portable DAP:
 When active:
 - Writes /run/capstan/audio-quiet so capstan-dsp enters SCHED_FIFO + mlockall.
 - Pins SAI3 / SDMA audio IRQs to CPU 3 (best-effort; skipped cleanly if absent).
-- Pins capstan-dsp PIDs to CPU 3 and mpd/capstan-stream PIDs to CPU 2.
+- Pins capstan-dsp PIDs to CPU 3 and mpd PIDs to CPU 2.
 When inactive:
 - Removes /run/capstan/audio-quiet and restores CPU affinity across all cores.
 """
@@ -135,11 +135,10 @@ class QuietAudioProfile:
         if self.cpu_count < 4:
             return applied
         all_cpus = set(range(self.cpu_count))
-        pids = _find_pids_by_comm({"capstan-dsp", "mpd", "capstan-stream"}, self.proc_dir)
+        pids = _find_pids_by_comm({"capstan-dsp", "mpd"}, self.proc_dir)
         targets = {
             "capstan-dsp": {AUDIO_CPU} if active else all_cpus,
             "mpd": {STREAM_CPU} if active else all_cpus,
-            "capstan-stream": {STREAM_CPU} if active else all_cpus,
         }
         for name, pid_list in pids.items():
             ok_pids: list[int] = []

@@ -1,11 +1,11 @@
 """CPU Cairo drawing for the widgets home: the Capstan home (0.8.0) is a compact
-Now playing block, then full-width Library and Streaming rows over a theme-aware
-fade (draw_home, draw_home_window). The legacy library-stats / audio-player tiles
+Now playing block, then a full-width Library row over a theme-aware fade
+(draw_home, draw_home_window). The legacy library-stats / audio-player tiles
 and the gold open-player button stay as renderers but the home no longer uses
 them. Also the Sound-page row names (sound_row_label).
 
-No animations. The caller redraws only when stats.json, MPRIS or the stream
-status changes. Sized for a 720x1280 display. Thin solid line bars; no ellipsis.
+No animations. The caller redraws only when stats.json or MPRIS changes. Sized
+for a 720x1280 display. Thin solid line bars; no ellipsis.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import cairo
 
 from capstan_ui import style
 from .data import NowPlaying
-from .sources import SourceState, home_state, service_name
+from .sources import SourceState, home_state
 from capstan_ui.style import (
     RADIUS,
     RADIUS_TILE,
@@ -1112,15 +1112,13 @@ def draw_player_launcher(cr, w: int | None = None, h: int | None = None, variant
 #
 # Top half only, the same in every theme (every theme is full-width now):
 #
-#   * a compact Now playing block at the top: cover, title / artist / album, a
-#     source line only while streaming ("Streaming · Qobuz"), a thin progress
-#     line with elapsed and remaining only, and the play button. No heading, no
-#     quality label. FULL_LAUNCHER_GAP (32 px) above and below it;
-#   * full-width source rows in place of the open-player button: Library
-#     (opens the Capstan player, MPD) and Streaming (opens capstan-stream).
-#     Streaming is not shown when no streaming service is signed in, and is
-#     greyed out with "Offline" when one is but there is no network. The source
-#     that is playing shows a small playing mark and its track title.
+#   * a compact Now playing block at the top: cover, title / artist / album,
+#     a thin progress line with elapsed and remaining only, and the play
+#     button. No heading, no quality label. FULL_LAUNCHER_GAP (32 px) above
+#     and below it;
+#   * a full-width Library row in place of the open-player button (opens the
+#     Capstan player, MPD). When playing, it shows a small playing mark and
+#     the track title; otherwise the library counts.
 #
 # The library stats widget is gone; the Library row carries the counts.
 #
@@ -1149,7 +1147,7 @@ HOME_BAR_H = 60                       # capstan_shell.statusbar.BAR_H, above the
 HOME_WINDOWS = ("nowplaying", "sources")
 
 
-def home_geometry(nowplaying: bool = True, kinds: tuple[str, ...] = ("library", "streaming")) -> dict[str, float]:
+def home_geometry(nowplaying: bool = True, kinds: tuple[str, ...] = ("library",)) -> dict[str, float]:
     """Band px of every part of the home.
 
     nowplaying: the Now playing block is shown (home.widgets.nowplaying).
@@ -1167,7 +1165,7 @@ def home_geometry(nowplaying: bool = True, kinds: tuple[str, ...] = ("library", 
     return g
 
 
-def home_windows(nowplaying: bool = True, kinds: tuple[str, ...] = ("library", "streaming"),
+def home_windows(nowplaying: bool = True, kinds: tuple[str, ...] = ("library",),
                  ) -> dict[str, tuple[int, int, int, int]]:
     """Band (x, y, w, h) of the home windows: two full-width slices.
 
@@ -1183,7 +1181,7 @@ def home_windows(nowplaying: bool = True, kinds: tuple[str, ...] = ("library", "
     }
 
 
-def home_content_bottom(nowplaying: bool = True, kinds: tuple[str, ...] = ("library", "streaming")) -> float:
+def home_content_bottom(nowplaying: bool = True, kinds: tuple[str, ...] = ("library",)) -> float:
     """Band y where the home content ends (the last row's bottom edge)."""
     return home_geometry(nowplaying, kinds)["end_y"]
 
@@ -1215,7 +1213,7 @@ def play_layout(g: dict[str, float]) -> dict[str, float]:
     return {"cx": g["m"] + g["w"] - d / 2, "cy": g["bar_y"] + 4.0, "r": d / 2, "diameter": d}
 
 
-def draw_home_nowplaying(cr, np: NowPlaying | None, g: dict[str, float], source: str = "", audio=None) -> None:
+def draw_home_nowplaying(cr, np: NowPlaying | None, g: dict[str, float], audio=None) -> None:
     """The compact Now playing block, in band px."""
     s = np or NowPlaying()
     texts: list[str] = []
@@ -1246,12 +1244,6 @@ def draw_home_nowplaying(cr, np: NowPlaying | None, g: dict[str, float], source:
         texts.append(v)
         y += text_size("Ay", T.body)[1] + 2
     by = g["bar_y"]
-    if source:
-        line = shorten_no_ellipsis(source, lambda t: text_width(t, T.small), tw_max)
-        if y + 2 + text_size("Ay", T.small)[1] <= by + 2:   # never into the progress line
-            set_source(cr, style.GOLD_TEXT)
-            show_text(cr, tx, y + 2, line, T.small)
-            texts.append(line)
     bar_w = max(32.0, tw_max - HOME_PLAY - 20)
     draw_thin_bar(cr, tx, by, bar_w, s.progress, fill=style.ACCENT)
     # Elapsed and remaining only: no quality or format label (round 6).
@@ -1274,21 +1266,6 @@ def draw_home_nowplaying(cr, np: NowPlaying | None, g: dict[str, float], source:
 
 
 # --- source rows -----------------------------------------------------------------------
-def _stream_glyph(cr, x: float, y: float, size: float, color) -> None:
-    """Streaming mark: a dot and two arcs (signal), in a size x size box."""
-    set_source(cr, color)
-    cx, cy = x + size * 0.18, y + size * 0.82
-    cr.new_path()
-    cr.arc(cx, cy, size * 0.11, 0, 2 * math.pi)
-    cr.fill()
-    cr.set_line_width(max(2.0, size * 0.1))
-    cr.set_line_cap(cairo.LINE_CAP_ROUND)
-    for rad in (size * 0.42, size * 0.74):
-        cr.new_path()
-        cr.arc(cx, cy, rad, -math.pi / 2, 0)
-        cr.stroke()
-
-
 def _playing_mark(cr, x: float, y: float, h: float, color) -> float:
     """Three rounded level bars (static); returns the mark's width."""
     bw, gap = max(3.0, round(h * 0.2)), max(2.0, round(h * 0.14))
@@ -1315,16 +1292,11 @@ def library_counts_line(stats: dict[str, Any] | None) -> str:
 
 
 def source_row_info(kind: str, stats: dict[str, Any] | None, src: SourceState) -> dict[str, Any]:
-    """What a row shows: its label and one detail line (counts, the playing
-    track, the signed-in services or "Offline"); "off" = greyed, not tappable."""
+    """What a row shows: its label and one detail line (counts or the playing track)."""
     label = home_copy(kind)
     if src.active == kind and src.title:
         return {"label": label, "playing": src.title}
-    if kind == "library":
-        return {"label": label, "detail": library_counts_line(stats)}
-    if src.offline:
-        return {"label": label, "detail": home_copy("offline"), "off": True}
-    return {"label": label, "detail": src.service_label}
+    return {"label": label, "detail": library_counts_line(stats)}
 
 
 def fit_segments(text: str, width, max_w: float, sep: str = "  \u00b7  ") -> str:
@@ -1353,10 +1325,7 @@ def draw_source_row(cr, kind: str, stats: dict[str, Any] | None, src: SourceStat
     body_h = float(text_size("Ay", T.body)[1])
     y0 = (h - (lh + 6 + body_h)) / 2
     glyph_c = style.MUTED if off else style.ACCENT
-    if kind == "library":
-        draw_capstan_mark(cr, 0, h / 2 - SOURCE_GLYPH / 2, SOURCE_GLYPH, glyph_c)
-    else:
-        _stream_glyph(cr, 6, h / 2 - (SOURCE_GLYPH - 12) / 2, SOURCE_GLYPH - 12, glyph_c)
+    draw_capstan_mark(cr, 0, h / 2 - SOURCE_GLYPH / 2, SOURCE_GLYPH, glyph_c)
     tx = float(SOURCE_GLYPH + 24)
     tw_max = w - tx - SOURCE_CHEVRON_W - 16
     set_source(cr, style.MUTED if off else style.FG)
@@ -1402,7 +1371,7 @@ def draw_source_rows(cr, stats: dict[str, Any] | None, src: SourceState, g: dict
 
 # --- windows, taps and the composed preview ----------------------------------------------
 def draw_home_window(cr, kind: str, *, top: float = 0.0, nowplaying: bool = True, np: NowPlaying | None = None,
-                     stats: dict[str, Any] | None = None, src: SourceState | None = None, source: str = "",
+                     stats: dict[str, Any] | None = None, src: SourceState | None = None,
                      audio=None) -> None:
     """Paint one home window: `top` is its band y. Its slice of the backdrop,
     then its own content. The caller clips to the window (GTK does)."""
@@ -1412,7 +1381,7 @@ def draw_home_window(cr, kind: str, *, top: float = 0.0, nowplaying: bool = True
     cr.translate(0, -float(top))
     draw_home_backdrop(cr, g)
     if kind == "nowplaying":
-        draw_home_nowplaying(cr, np, g, source, audio=audio)
+        draw_home_nowplaying(cr, np, g, audio=audio)
     elif kind == "sources":
         draw_source_rows(cr, stats, src, g)
     cr.restore()
@@ -1422,7 +1391,7 @@ def route_home_tap(kind: str, x: float, y: float, *, top: float = 0.0, nowplayin
                    np: NowPlaying | None = None, src: SourceState | None = None,
                    ) -> tuple[str, str] | None:
     """A tap at window-local (x, y) -> ('play_pause', 'toggle'), ('open', 'player'),
-    ('stream', 'open') or None (backdrop, fade, a greyed row)."""
+    or None (backdrop or fade)."""
     src = src or SourceState()
     g = home_geometry(nowplaying, src.row_kinds())
     by = float(y) + float(top)
@@ -1437,8 +1406,6 @@ def route_home_tap(kind: str, x: float, y: float, *, top: float = 0.0, nowplayin
         row = source_row_at(by, g, src)
         if row == "library":
             return ("open", "player")
-        if row == "streaming" and not src.offline:
-            return ("stream", "open")
     return None
 
 
@@ -1465,21 +1432,18 @@ def press_rect(kind: str, x: float, y: float, *, top: float = 0.0, nowplaying: b
 
 def draw_home(cr, stats: dict[str, Any] | None = None, np: NowPlaying | None = None, sound=None,
               top: int | None = None, launcher: str = "gold-1", *, src: SourceState | None = None,
-              source: str | None = None, nowplaying: bool = True, wallpaper: bool = False,
+              nowplaying: bool = True, wallpaper: bool = False,
               bar_h: float = HOME_BAR_H, audio=None) -> dict[str, float]:
     """Compose the whole home on a 720x1280 surface (previews, tests): the
     wallpaper (optional), then each home window at its place. bar_h: the
     status bar's height above the band (draw the bar on top yourself).
 
-    src None: the sources follow `np` (a playing track is the library's, no
-    streaming service). source None: the source line follows src. `sound`,
+    src None: the sources follow `np` (a playing track is the library's). `sound`,
     `top` and `launcher` are accepted and ignored (the home sound tile went in
     0.8.0, the open-player button and library stats widget).
     Returns the band geometry."""
     if src is None:
         np, src = home_state(np)
-    if source is None:
-        source = source_line(src)
     if not (wallpaper and paint_wallpaper(cr)):
         set_source(cr, style.FULL_BG)
         cr.paint()
@@ -1492,7 +1456,7 @@ def draw_home(cr, stats: dict[str, Any] | None = None, np: NowPlaying | None = N
         cr.translate(x, bar_h + y)
         cr.rectangle(0, 0, w, h)
         cr.clip()
-        draw_home_window(cr, kind, top=y, nowplaying=nowplaying, np=np, stats=stats, src=src, source=source,
+        draw_home_window(cr, kind, top=y, nowplaying=nowplaying, np=np, stats=stats, src=src,
                          audio=audio)
         cr.restore()
     return home_geometry(nowplaying, src.row_kinds())
@@ -1527,22 +1491,13 @@ def paint_wallpaper(cr) -> bool:
 
 def render_home_png(dest: str | Path, stats: dict[str, Any] | None = None, np: NowPlaying | None = None,
                     sound=None, launcher: str = "gold-1", *, src: SourceState | None = None,
-                    source: str | None = None, nowplaying: bool = True, wallpaper: bool = False) -> Path:
+                    nowplaying: bool = True, wallpaper: bool = False) -> Path:
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, SCREEN_W, SCREEN_H)
-    draw_home(cairo.Context(surf), stats, np, src=src, source=source, nowplaying=nowplaying, wallpaper=wallpaper)
+    draw_home(cairo.Context(surf), stats, np, src=src, nowplaying=nowplaying, wallpaper=wallpaper)
     surf.write_to_png(str(dest))
     return dest
-
-
-def source_line(src: SourceState) -> str:
-    """The Now playing block's source line: only while streaming ("Streaming  ·  Qobuz")."""
-    if not src.streaming:
-        return ""
-    name = service_name(src.service)
-    label = home_copy("streaming")
-    return f"{label}  \u00b7  {name}" if name else label
 
 
 # Gold open-player button. gold-1 is the shipped default; gold-2..gold-6 stay as options.

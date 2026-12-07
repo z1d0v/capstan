@@ -136,8 +136,7 @@ Players other than MPD (capstan-sys 0.6.0-9.4): `/run/capstan/playback.d/` is a 
 `1770 root:capstan`, so the session user can write it). A player that plays without MPD keeps one regular file there,
 named after itself, whose first line is its PID. While any entry names a live process, auto-suspend waits exactly as
 for MPD "play" (journal reason `playing: <names>`). Entries whose PID is gone are ignored (never deleted by
-capstan-sys); each player removes its own entry when it stops. The screen timeout is not affected. capstan-sys names
-no player; the optional capstan-stream package is one user of the hook.
+capstan-sys); each player removes its own entry when it stops. The screen timeout is not affected. capstan-sys names no specific player; any standalone player can participate in this hook.
 
 Wi-Fi in suspend (`wifi_off_in_suspend = yes`, the default; capstan-sys 0.1.0-19): if Wi-Fi is on, capstan-sys runs
 the `wifi off` path (iwd stopped, `wlan` unloaded, the chip unpowered with `power_off_when_off`) before every suspend,

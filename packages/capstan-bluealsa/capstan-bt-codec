@@ -111,64 +111,11 @@ def poke_audio(req=None, timeout=1.0):
         return False
 
 
-def stream_remote(action, status_glob="/run/user/*/capstan-stream/stream.json"):
-    """Forward an AVRCP media button to an active capstan-stream daemon, if one is running.
-
-    Returns a status string when handled, or None to fall through to MPD.
-    """
-    import glob
-
-    for st_path in glob.glob(status_glob):
-        try:
-            with open(st_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict) or not data.get("active"):
-                continue
-            pid = int(data.get("pid") or 0)
-            if pid <= 0:
-                continue
-            try:
-                os.kill(pid, 0)
-            except PermissionError:
-                pass
-            except OSError:
-                continue
-            state = str(data.get("state") or "").lower()
-            cmd = {
-                "toggle": "pause" if state in ("playing", "buffering") else "resume",
-                "pause": "pause",
-                "stop": "stop",
-                "play": "resume",
-                "next": "next",
-                "previous": "prev",
-            }.get(action)
-            if not cmd:
-                return f"stream {action}: unknown"
-            sock_path = os.path.join(os.path.dirname(st_path), "stream.sock")
-            if not os.path.exists(sock_path):
-                continue
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(0.5)
-                s.connect(sock_path)
-                s.sendall((json.dumps({"cmd": cmd}) + "\n").encode("utf-8"))
-                try:
-                    s.recv(512)
-                except OSError:
-                    pass
-            return f"stream:{cmd}"
-        except (OSError, ValueError, TypeError):
-            continue
-    return None
-
-
 def mpd_remote(action):
-    """An AVRCP button -> active capstan-stream (if any), else MPD.
+    """An AVRCP button -> MPD.
 
     pause always works; everything else only while bluetooth is MPD's output.
     """
-    stream_res = stream_remote(action)
-    if stream_res is not None:
-        return stream_res
     try:
         m = MPD()
     except OSError as e:

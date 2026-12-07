@@ -63,8 +63,6 @@ def lib_hit(st, x: float, y: float) -> str:
 
 def scroll_key(st) -> str:
     if st.nav.screen == SCREEN_LIBRARY:
-        if getattr(st, "streaming", None) and st.streaming.is_streaming:
-            return f"s-{st.streaming.tab}"
         return st.lib.tab
     return SCROLL_KEYS.get(st.nav.screen, "")
 
@@ -896,8 +894,6 @@ class LibraryControls:
         if name in ("Return", "KP_Enter"):
             self.search_commit()
             self.search_focus(False)
-            if getattr(self.st, "streaming", None) and self.st.streaming.is_streaming:
-                self._fire_stream_search(immediate=True)
             return "search"
         if len(name) == 1 or name in ("BackSpace", "space"):
             se.touched = True
@@ -905,8 +901,6 @@ class LibraryControls:
             if se.query:
                 se.set_query(se.query[:-1])
                 self.st.lib.scroll["search"] = 0.0
-                if getattr(self.st, "streaming", None) and self.st.streaming.is_streaming:
-                    self._fire_stream_search(immediate=False)
             return "type"
         if name in ("space", " "):
             name = " "
@@ -918,8 +912,6 @@ class LibraryControls:
             se.touched = True
             se.set_query(se.query + name)
             self.st.lib.scroll["search"] = 0.0
-            if getattr(self.st, "streaming", None) and self.st.streaming.is_streaming:
-                self._fire_stream_search(immediate=False)
             return "type"
         return ""
 
@@ -937,11 +929,6 @@ class LibraryControls:
             return "search-focus"
         if rid == "search-clear":
             se.set_query("")
-            if getattr(st, "streaming", None):
-                st.streaming.search_query = ""
-                st.streaming.search_albums = []
-                st.streaming.search_tracks = []
-                st.streaming.search_loading = False
             lib.scroll["search"] = 0.0
             self.search_focus(True)
             se.touched = True   # cleared on purpose: no idle auto-hide
@@ -955,23 +942,7 @@ class LibraryControls:
             se.set_query(se.recent[int(rest)])
             lib.scroll["search"] = 0.0
             self.search_focus(False)
-            if getattr(st, "streaming", None) and st.streaming.is_streaming:
-                self._fire_stream_search(immediate=True)
             return "recent"
-        if kind == "ss-album":
-            self.search_commit()
-            self.search_focus(False)
-            i = int(rest)
-            if 0 <= i < len(st.streaming.search_albums):
-                return self.open_stream_album(st.streaming.search_albums[i])
-            return ""
-        if kind == "ss-track":
-            self.search_commit()
-            self.search_focus(False)
-            i = int(rest)
-            if 0 <= i < len(st.streaming.search_tracks):
-                return self.play_stream_tracks(st.streaming.search_tracks, i)
-            return ""
         if kind == "show-all" and rest in SECTIONS:
             se.expanded = rest
             lib.scroll["search"] = 0.0
@@ -1027,29 +998,6 @@ class LibraryControls:
             return self.search_tap(rid)
         if rid == "search":
             return self.open_search()
-        if rid == "mode:toggle":
-            return self.toggle_player_mode()
-        if rid.startswith("stab:"):
-            tab = rid[5:]
-            if tab in ("albums", "playlists", "tracks"):
-                st.streaming.tab = tab
-                self._request_stream_load(force=False)
-                return "stab"
-            return ""
-        if rid.startswith("svc:"):
-            svc = rid[4:]
-            if svc in ("tidal", "qobuz") and svc != st.streaming.service:
-                st.streaming.service = svc
-                st.streaming.loaded_key = None
-                try:
-                    from capstan_ui import playermode
-
-                    playermode.save("streaming", svc)
-                except Exception:
-                    pass
-                self._request_stream_load(force=True)
-                return "svc"
-            return ""
         if rid.startswith("sort:"):
             return self.set_album_sort(rid[5:])
         if rid.startswith("tab:"):
@@ -1062,21 +1010,6 @@ class LibraryControls:
             st.nav.page = "cover"
             return "player"
         kind, _, rest = rid.partition(":")
-        if kind == "s-album":
-            i = int(rest)
-            if 0 <= i < len(st.streaming.albums):
-                return self.open_stream_album(st.streaming.albums[i])
-            return ""
-        if kind == "s-playlist":
-            i = int(rest)
-            if 0 <= i < len(st.streaming.playlists):
-                return self.open_stream_playlist(st.streaming.playlists[i])
-            return ""
-        if kind == "s-track":
-            i = int(rest)
-            if 0 <= i < len(st.streaming.tracks):
-                return self.play_stream_tracks(st.streaming.tracks, i)
-            return ""
         if kind == "album":
             a = lib.albums[int(rest)]
             return self.open_album(a.get("artist", ""), a.get("title", ""))
@@ -1106,21 +1039,15 @@ class LibraryControls:
         if kind in ("bar-play", "bar-shuffle"):
             shuffle = kind == "bar-shuffle"
             if st.nav.screen == SCREEN_PLAYLIST:
-                if lib.playlist.get("_stream"):
-                    return self.play_stream_tracks(lib.playlist.get("tracks") or [], 0, shuffle=shuffle)
                 rows = lib.playlist.get("tracks") or []
                 first = next((i for i, t in enumerate(rows) if t.get("playable", True)), 0)
                 self._play(self.api.play_playlist(lib.playlist.get("name", ""), first, shuffle))
             else:
                 a = lib.album
-                if a.get("_stream"):
-                    return self.play_stream_tracks(a.get("tracks_list") or [], 0, shuffle=shuffle)
                 self._play(self.api.play_album(a.get("artist", ""), a.get("title", ""), "", shuffle))
             return kind
         if kind == "track":
             t = (lib.album.get("tracks_list") or [])[int(rest)]
-            if lib.album.get("_stream"):
-                return self.play_stream_tracks(lib.album.get("tracks_list") or [], int(rest))
             if not t.get("playable", True):
                 self.toast(UNSUPPORTED)
                 return "unsupported"
@@ -1130,8 +1057,6 @@ class LibraryControls:
         if kind == "pl-track":
             k = int(rest)
             t = (lib.playlist.get("tracks") or [])[k]
-            if lib.playlist.get("_stream"):
-                return self.play_stream_tracks(lib.playlist.get("tracks") or [], k)
             if not t.get("playable", True):
                 self.toast(UNSUPPORTED)
                 return "unsupported"
@@ -1197,96 +1122,6 @@ class LibraryControls:
         st.lib.scroll["playlist"] = 0.0
         st.nav.push(SCREEN_PLAYLIST)
         return "playlist"
-
-    # --- unified streaming mode hooks (wired by app.py; safe no-ops in tests) ---
-
-    def set_player_mode(self, mode: str, *, auto_wifi: bool = True) -> str:
-        want = "streaming" if mode == "streaming" else "library"
-        st = self.st
-        st.streaming.mode = want
-        try:
-            from capstan_ui import playermode
-
-            playermode.save(want, st.streaming.service)
-        except Exception:
-            pass
-        hook = getattr(self, "on_mode_change", None)
-        if callable(hook):
-            hook(want, auto_wifi)
-        return f"mode:{want}"
-
-    def toggle_player_mode(self) -> str:
-        want = "library" if self.st.streaming.is_streaming else "streaming"
-        return self.set_player_mode(want, auto_wifi=(want == "streaming"))
-
-    def _request_stream_load(self, force: bool = False) -> None:
-        hook = getattr(self, "on_stream_load", None)
-        if callable(hook):
-            hook(force)
-
-    def _fire_stream_search(self, immediate: bool = False) -> None:
-        hook = getattr(self, "on_stream_search", None)
-        if callable(hook):
-            hook(self.st.search.query, immediate)
-
-    def open_stream_album(self, album: dict[str, Any]) -> str:
-        st = self.st
-        data = {
-            "id": album.get("id", ""),
-            "title": album.get("title", ""),
-            "artist": album.get("artist", ""),
-            "year": album.get("year", ""),
-            "art": album.get("art", ""),
-            "cover_url": album.get("cover_url", ""),
-            "service": album.get("service", st.streaming.service),
-            "tracks_list": list(album.get("tracks_list") or []),
-            "_stream": True,
-        }
-        st.lib.album = data
-        st.lib.scroll["album"] = 0.0
-        st.nav.push(SCREEN_ALBUM)
-        hook = getattr(self, "on_stream_album", None)
-        if callable(hook):
-            hook(data)
-        return "album"
-
-    def open_stream_playlist(self, playlist: dict[str, Any]) -> str:
-        st = self.st
-        data = {
-            "id": playlist.get("id", ""),
-            "name": playlist.get("name", ""),
-            "arts": list(playlist.get("arts") or []),
-            "art": playlist.get("art", ""),
-            "cover_url": playlist.get("cover_url", ""),
-            "service": playlist.get("service", st.streaming.service),
-            "tracks": list(playlist.get("tracks") or []),
-            "_stream": True,
-        }
-        st.lib.playlist = data
-        st.lib.scroll["playlist"] = 0.0
-        st.nav.push(SCREEN_PLAYLIST)
-        hook = getattr(self, "on_stream_playlist", None)
-        if callable(hook):
-            hook(data)
-        return "playlist"
-
-    def play_stream_tracks(self, tracks: list[dict[str, Any]], index: int = 0, *, shuffle: bool = False) -> str:
-        if not tracks:
-            self.toast("no tracks loaded yet")
-            return ""
-        if not self.audio_ok():
-            return "blocked"
-        items = list(tracks)
-        idx = max(0, min(len(items) - 1, int(index)))
-        if shuffle:
-            import random
-
-            random.shuffle(items)
-            idx = 0
-        hook = getattr(self, "on_stream_play", None)
-        if callable(hook):
-            hook(self.st.streaming.service, items, idx)
-        return "stream-play"
 
     # --- eq ------------------------------------------------------------------------
 
@@ -1453,10 +1288,7 @@ class LibraryControls:
                 st.nav.push(SCREEN_EQ)
                 return "open:eq"
             dsd = bool(getattr(st.np, "dsd", "") if st.np else "")
-            streaming = bool(getattr(st.stream, "active", False))
-            if not _row_available(field, st.sound, dsd=dsd, streaming=streaming):
-                if streaming and field in ("remaster", "replaygain"):
-                    self.toast("local library only")
+            if not _row_available(field, st.sound, dsd=dsd):
                 return ""
             nxt = sound.toggle_field(st.sound, field)
             flags = dict(nxt)
@@ -1472,10 +1304,7 @@ class LibraryControls:
             from .soundpage import _row_available
             field = rid.split(":", 1)[1]
             dsd = bool(getattr(st.np, "dsd", "") if st.np else "")
-            streaming = bool(getattr(st.stream, "active", False))
-            if not _row_available(field, st.sound, dsd=dsd, streaming=streaming):
-                if streaming and field in ("remaster", "replaygain"):
-                    self.toast("local library only")
+            if not _row_available(field, st.sound, dsd=dsd):
                 return ""
             view = SOUND_PAGE_VIEWS.get(field)
             if not view:

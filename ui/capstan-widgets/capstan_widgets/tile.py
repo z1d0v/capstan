@@ -48,13 +48,11 @@ class Tile(object):
         self._height = height
         self.on_open: Callable[[str], None] | None = None
         self.on_play_pause: Callable[[], None] | None = None
-        self.on_stream: Callable[[], None] | None = None
         # Home windows (capstan_widgets.draw): this window's band y, whether the
-        # Now playing block shows, the sources and the streaming source line.
+        # Now playing block shows, and the local library source state.
         self.top = 0
         self.show_nowplaying = True
         self.sources = SourceState()
-        self.source_line = ""
         self._press: tuple[float, float] | None = None
         da.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
@@ -92,7 +90,7 @@ class Tile(object):
             from .draw import draw_home_window
 
             draw_home_window(cr, self.kind, top=self.top, nowplaying=self.show_nowplaying, np=self.nowplaying,
-                             stats=self.stats, src=self.sources, source=self.source_line,
+                             stats=self.stats, src=self.sources,
                              audio=audio_status.read() if self.kind == "nowplaying" else None)
             if self.toast:
                 draw_tile_toast(cr, self.toast, self._width, self._height)
@@ -199,7 +197,6 @@ class Tile(object):
             self._route(x, y),
             on_open=self.on_open,
             on_play_pause=self.on_play_pause,
-            on_stream=self.on_stream,
         )
 
     def set_stats(self, stats: dict[str, Any] | None) -> None:
@@ -210,12 +207,12 @@ class Tile(object):
         self.nowplaying = np
         self.widget.queue_draw()
 
-    def set_home(self, np: NowPlaying, src: SourceState, source_line: str = "") -> bool:
-        """The home windows' model (Now playing track, sources, source line).
+    def set_home(self, np: NowPlaying, src: SourceState) -> bool:
+        """The home windows' model (Now playing track and source state).
         Redraws only on a change; True when it changed."""
-        if (np, src, source_line) == (self.nowplaying, self.sources, self.source_line):
+        if (np, src) == (self.nowplaying, self.sources):
             return False
-        self.nowplaying, self.sources, self.source_line = np, src, source_line
+        self.nowplaying, self.sources = np, src
         self.widget.queue_draw()
         return True
 

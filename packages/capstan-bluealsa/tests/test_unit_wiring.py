@@ -14,7 +14,7 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 # sha256 of the Capstan files as installed on the player (capstan-bluealsa 5.0.0-8, read back 2026-11-30 17:3x WET).
 # 5.0.0-9 must ship them unchanged; only bluetooth-capstan.conf is new.
 DEVICE_SHA256 = {
-    "capstan-bt-codec": "05c0f1709596ecde593934c1d4f23918f24c494de88c295872546ec7ee0cb390",
+    "capstan-bt-codec": "13e06301b8957f24afb43de0286a5b621fec37e552e46c08fe3c11da2d229c84",
     "capstan-bt-codec.service": "a8c049c2bea22cdcddcafa8db653b12565a3aa39d78f75cee324438ce9743c6a",
     "bluealsa-capstan.conf": "b086ba03d480693779bbdb114a1db55de997924f199ab363009097584be4ffef",
     "bluetooth.conf": "b171488005cf7c1d7bc259d55c11d62c8ae92bf153f7355372b10dc4fda424bc",
@@ -62,9 +62,9 @@ class PkgbuildSources(unittest.TestCase):
         sums = re.search(r"^sha256sums=\((.*?)\)", self.pb, re.M | re.S).group(1)
         return re.findall(r"'([^']+)'|\"([^\"]+)\"", src), re.findall(r"'([0-9a-f]{64})'", sums)
 
-    def test_version_is_10(self):
+    def test_version_is_11(self):
         self.assertRegex(self.pb, r"(?m)^pkgver=5\.0\.0$")
-        self.assertRegex(self.pb, r"(?m)^pkgrel=10$")
+        self.assertRegex(self.pb, r"(?m)^pkgrel=11$")
 
     def test_local_sources_pinned(self):
         srcs, sums = self.sources()

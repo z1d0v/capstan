@@ -43,8 +43,6 @@ class PageStackMixin:
             if leaving != "wireless/wifi/forget":
                 self.wifi_join_phase = ""
                 self.wifi_join_error = ""
-        if leaving in {"streaming/tidal/sign-in", "streaming/qobuz/sign-in"}:
-            self.leave_stream_login()
         if leaving in {"wireless/bluetooth/pair", "wireless/bluetooth/forget"}:
             self.clear_bt_secrets()
             if leaving == "wireless/bluetooth/pair":
@@ -188,10 +186,6 @@ class PageStackMixin:
         if page == "battery":
             self.refresh_lowpower()
             self.refresh_battery_drain()
-        if page == "streaming":
-            self.refresh_stream(force=True)
-        elif page.startswith("streaming/"):
-            self.refresh_stream(account=True)
 
     def stale(self, now: float | None = None) -> bool:
         if self.hidden_at is None:
@@ -212,7 +206,6 @@ class PageStackMixin:
         if hit is None:
             return False
         name, flash = hit
-        leaving_stream = self.page != name and self.page in {"streaming/tidal/sign-in", "streaming/qobuz/sign-in"}
         leaving = self.page != name and self.page == "wireless/wifi/country"
         if name == HUB:
             self.reset_to_hub()
@@ -222,8 +215,6 @@ class PageStackMixin:
             self.page_overscroll = 0.0
             self.pull_refresh_armed = False
         self.flash = flash
-        if leaving_stream or (name != "streaming/qobuz/sign-in" and (getattr(self, "qobuz_field", "") or getattr(self, "_qobuz_pw", ""))):
-            self.leave_stream_login()
         if leaving or name != "wireless/wifi/country":
             # A fresh visit starts with an empty query; hide capstan-osk.
             if leaving or self.search_focused or self.search_query:
@@ -247,5 +238,4 @@ class PageStackMixin:
         self.flash = None
         self._leave_country_search()
         self.clear_wifi_secrets()
-        self.leave_stream_login()
         self.reset_to_hub()          # the next open (and the warm prerender) is the hub

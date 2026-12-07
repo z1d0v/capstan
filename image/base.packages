@@ -62,7 +62,7 @@ capstan-firmware-qca9377
 #   "auto turn-off" switch in Settings, on for a fresh install (81-capstan-radio-autooff.preset enables the unit).
 capstan-radio-autooff
 capstan-bluealsa
-# capstan-bluealsa 5.0.0-10  Bluetooth audio (BlueALSA + capstan-bt-codec: codec policy, output auto-switch, AVRCP volume/buttons), local [capstan] repo.
+# capstan-bluealsa 5.0.0-11  Bluetooth audio (BlueALSA + capstan-bt-codec: codec policy, output auto-switch, AVRCP volume/buttons), local [capstan] repo.
 #   Its ALARM dependencies (sbc, libfdk-aac, libldac, libfreeaptx, bluez-libs, python-gobject) are pulled in by pacman. Units: bluealsa.service and
 #   capstan-bt-codec.service, pulled in by its bluetooth.service drop-in (Wants=) and enabled by capstan-base's 80-capstan.preset.   packages/capstan-bluealsa
 

@@ -83,9 +83,7 @@ class FlagTests(unittest.TestCase):
              "wireless/wifi/join", "wireless/wifi/detail", "wireless/wifi/other", "wireless/wifi/forget",
              "wireless/bluetooth", "wireless/bluetooth/pair", "wireless/bluetooth/detail", "wireless/bluetooth/forget",
              "usb",
-             "theme", "theme/options", "theme/wallpaper", "battery", "storage", "about", "about/licences",
-             "streaming", "streaming/tidal/sign-in", "streaming/tidal/quality", "streaming/tidal/sign-out",
-             "streaming/qobuz/sign-in", "streaming/qobuz/quality", "streaming/qobuz/sign-out"),
+             "theme", "theme/options", "theme/wallpaper", "battery", "storage", "about", "about/licences"),
         )
 
     def test_flag_off_hides_pages_and_hub_row(self):

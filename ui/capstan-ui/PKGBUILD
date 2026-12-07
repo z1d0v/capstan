@@ -23,7 +23,7 @@
 #   groups, row_dividers, page_title "large", radio_lists; SETTINGS_STYLE "list"); [look] spectrum key.
 pkgname=capstan-ui
 pkgver=0.9.0rc1
-pkgrel=1
+pkgrel=2
 pkgdesc="Capstan shared UI toolkit: theme client, typography, text, style, trim"
 arch=(any)
 license=(MIT)

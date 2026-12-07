@@ -284,25 +284,8 @@ class PlayerRuntime:
         if not st.can_play:
             raise queueops.OpError(st.play_block_message or st.message)
 
-    def _stop_stream_for_local_play(self) -> None:
-        """Stop an active (playing or paused) optional capstan-stream before local MPD play.
-
-        Clears stream.json and releases the DAC synchronously so MPD never races on ALSA
-        and the player / mini-player UI immediately follows local playback.
-        """
-        try:
-            from capstan_player import stream_status
-        except Exception:
-            return
-        st = stream_status.read()
-        if not st.active:
-            return
-        rep = stream_status.send_command("stop", timeout=2.0)
-        log.info("local playback: stopped capstan-stream (state=%s) ok=%s", st.state, rep.get("ok"))
-
     def play_position(self, pos: int):
         self._gate()
-        self._stop_stream_for_local_play()
         return self._with_client(lambda c: queueops.play_position(c, pos))
 
     def remove_position(self, pos: int):
@@ -356,13 +339,11 @@ class PlayerRuntime:
             start = next((i for i, t in enumerate(items) if start_file in (t["file"], t["path"])), 0)
         else:  # play bar: from the first track this player can play
             start = next((i for i, t in enumerate(items) if t.get("playable")), 0)
-        self._stop_stream_for_local_play()
         return self._with_client(lambda c: libraryops.play_list(c, items, start, shuffle))
 
     def play_playlist(self, name: str, index: int = 0, shuffle: bool = False):
         self._gate()
         items = self.playlist_page(name)["tracks"]
-        self._stop_stream_for_local_play()
         return self._with_client(lambda c: libraryops.play_list(c, items, int(index), shuffle))
 
     def enqueue(self, uri: str, where: str):
@@ -479,45 +460,6 @@ class PlayerRuntime:
             line += f" suppressed={suppressed!r}"
         log.info(line)
 
-    def _stream_transport(self, key: str, source: str | None) -> bool:
-        """While the optional capstan-stream daemon is active (live PID, active stream), transport (screen and
-        hardware keys via MPRIS) goes to it instead of MPD, so a key press never starts MPD on the busy DAC.
-        Without capstan-stream this is a cheap no-op (one missing-file stat)."""
-        try:
-            from capstan_player import stream_status
-        except Exception:
-            return False
-        st = stream_status.read()
-        if not st.active:
-            return False
-        playback_fn = getattr(self, "_playback_word", None)
-        if not st.is_playing and callable(playback_fn) and playback_fn() == "play":
-            return False
-        cmd = {
-            "toggle": "pause" if st.is_playing else "resume",
-            "play": "resume",
-            "pause": "pause",
-            "next": "next",
-            "previous": "prev",
-            "prev": "prev",
-            "stop": "stop",
-        }.get(key)
-        if cmd is None:
-            return False
-        if key == "play" and st.is_playing:
-            return True  # already playing: nothing to send
-        if cmd == "resume":
-            # Same audio gate as MPD playback: never resume a stream while capstan-audio-route blocks play.
-            gate = audio_status.read()
-            if not gate.can_play:
-                log.info("transport: %s %s -> capstan-stream suppressed: %s", (source or "player").strip(), key,
-                         gate.play_block_message or gate.message or "")
-                return True
-        rep = stream_status.send_command(cmd)
-        log.info("transport: %s %s -> capstan-stream %s ok=%s", (source or "player").strip(), key, cmd,
-                 rep.get("ok"))
-        return True
-
     def _transport(self, action: str, source: str | None = None) -> None:
         act = (action or "").strip()
         client = self._connect_cmd()
@@ -537,8 +479,6 @@ class PlayerRuntime:
         key = act.lower()
         if key not in alias:
             raise mpdclient.MPDError(f"unknown transport action: {action!r}")
-        if self._stream_transport(key, source):
-            return
 
         planned = ""
         before, error = self._playback_word(), ""

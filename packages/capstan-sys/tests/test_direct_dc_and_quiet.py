@@ -146,7 +146,7 @@ class QuietAudioProfileTests(unittest.TestCase):
             (proc / "irq" / "42" / "smp_affinity_list").write_text("0-3\n")
             (proc / "irq" / "77" / "smp_affinity_list").write_text("0-3\n")
             (proc / "1001" / "comm").write_text("capstan-dsp\n")
-            (proc / "1002" / "comm").write_text("capstan-stream\n")
+            (proc / "1002" / "comm").write_text("mpd\n")
 
             aff_calls: list[tuple[int, set[int]]] = []
             prof = capstan_quiet.QuietAudioProfile(

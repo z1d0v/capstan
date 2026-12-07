@@ -161,7 +161,6 @@ class Controller(SheetControls, LibraryControls):
             self._kin.press(y, self._scroll0)
         else:
             if (not st.nav.overlay and st.has_track and getattr(st.np, "duration_s", 0)
-                    and not getattr(st.stream, "active", False)
                     and (L.hit(st, x, y) or "") == "seek"):
                 st.seek_dragging = True
                 st.seek_frac = max(0.0, min(1.0, (x - L.LEFT) / L.INNER_W))
@@ -295,12 +294,7 @@ class Controller(SheetControls, LibraryControls):
             self.st.seek_frac = None
             if self.st.has_track and self.st.np.duration_s:
                 pos = frac * self.st.np.duration_s
-                if getattr(self.st.stream, "active", False):
-                    hook = getattr(self, "on_stream_seek", None)
-                    if callable(hook):
-                        hook(pos)
-                else:
-                    self.api.set_position(pos)
+                self.api.set_position(pos)
             return "seek"
         kind = classify(x0, y0, x, y)
         if getattr(self, "_edge_drag", False) and kind in SWIPES:
@@ -448,37 +442,7 @@ class Controller(SheetControls, LibraryControls):
 
     def open_queue(self) -> None:
         self.st.nav.open_queue()
-        if getattr(self.st.stream, "active", False):
-            from capstan_player import stream_status
-
-            self.st.queue = {"current": -1, "tracks": []}
-
-            def _apply(rep: dict[str, Any]) -> None:
-                if not getattr(self.st.stream, "active", False):
-                    return
-                if rep.get("ok") and isinstance(rep.get("tracks"), list):
-                    self.st.queue = {
-                        "current": int(rep.get("index", 0)),
-                        "tracks": [
-                            {
-                                "title": str(t.get("title") or t.get("id") or ""),
-                                "artist": str(t.get("artist") or ""),
-                                "album": str(t.get("album") or ""),
-                                "duration_s": float(t.get("duration_s") or 0),
-                                "pos": i,
-                                "playable": True,
-                                "stream": True,
-                            }
-                            for i, t in enumerate(rep["tracks"])
-                        ],
-                    }
-                    redraw = getattr(self, "on_redraw", None)
-                    if callable(redraw):
-                        redraw()
-
-            stream_status.send_command_async("get_queue", on_done=_apply)
-        else:
-            self.st.queue = self.api.get_queue()
+        self.st.queue = self.api.get_queue()
         self.st.queue_scroll = 0.0  # current track at the top
 
     # --- keys --------------------------------------------------------------------
@@ -639,40 +603,18 @@ class Controller(SheetControls, LibraryControls):
         if rid == "playpause" and st.has_track:
             if (st.audio.no_output or st.np.status != "Playing") and not self.audio_ok():
                 return "blocked"
-            if getattr(st.stream, "active", False):
-                from capstan_player import stream_status
-
-                stream_status.send_command("pause" if st.stream.is_playing else "resume")
-            else:
-                self.api.play_pause()
+            self.api.play_pause()
         elif rid == "prev" and st.has_track:
-            if getattr(st.stream, "active", False):
-                from capstan_player import stream_status
-
-                stream_status.send_command("prev")
-            else:
-                self.api.previous()
+            self.api.previous()
         elif rid == "next" and st.has_track:
-            if getattr(st.stream, "active", False):
-                from capstan_player import stream_status
-
-                stream_status.send_command("next")
-            else:
-                self.api.next()
+            self.api.next()
         elif rid == "seek" and st.has_track and st.np.duration_s:
             frac = max(0.0, min(1.0, (x - L.LEFT) / L.INNER_W))
             pos = frac * st.np.duration_s
-            if getattr(st.stream, "active", False):
-                hook = getattr(self, "on_stream_seek", None)
-                if callable(hook):
-                    hook(pos)
-            else:
-                self.api.set_position(pos)
+            self.api.set_position(pos)
         elif rid.startswith("page:"):
             st.nav.go_page(rid.split(":", 1)[1])
         elif rid == "heart" and st.has_track:
-            if getattr(st.stream, "active", False):
-                return ""
             if not st.current_playable and not st.favorite:
                 self.toast("unsupported format on this player")
                 return "unsupported"
@@ -681,8 +623,6 @@ class Controller(SheetControls, LibraryControls):
                 st.favorite = bool(fav)
                 self.toast("added to Favorites" if st.favorite else "removed from Favorites")
         elif rid == "plus" and st.has_track:
-            if getattr(st.stream, "active", False):
-                return ""
             st.plus_target = None   # the playing track
             st.nav.overlay = OVERLAY_PLUS
         elif rid == "upnext":
@@ -765,14 +705,9 @@ class Controller(SheetControls, LibraryControls):
         tracks = list(q.get("tracks") or [])
         if not tracks:
             return ""
-        is_stream = any(t.get("stream") for t in tracks) or getattr(st.stream, "active", False)
         st.queue = {"current": -1, "tracks": []}
         st.queue_scroll = 0.0
-        if is_stream:
-            from capstan_player import stream_status
-
-            stream_status.send_command_async("clear_queue")
-        elif hasattr(self.api, "clear_queue"):
+        if hasattr(self.api, "clear_queue"):
             self.api.clear_queue()
         self.toast("queue cleared")
         return "queue-clear"
@@ -788,7 +723,6 @@ class Controller(SheetControls, LibraryControls):
         t = tracks[i]
         # Right 56 px hit zone removes the row inline without leaving Queue.
         if x >= L.RIGHT - 56.0:
-            is_stream = bool(t.get("stream")) or getattr(st.stream, "active", False)
             pos = int(t.get("pos", i))
             new_tracks = [row for idx, row in enumerate(tracks) if idx != i]
             new_cur = cur
@@ -799,19 +733,9 @@ class Controller(SheetControls, LibraryControls):
             elif i == cur:
                 new_cur = min(cur, len(new_tracks) - 1)
             st.queue = {"current": new_cur, "tracks": new_tracks}
-            if is_stream:
-                from capstan_player import stream_status
-
-                stream_status.send_command_async("remove_queue_index", index=pos)
-            elif hasattr(self.api, "remove_queue_position"):
+            if hasattr(self.api, "remove_queue_position"):
                 self.api.remove_queue_position(pos)
             return "queue-remove"
-        if t.get("stream") or getattr(st.stream, "active", False):
-            from capstan_player import stream_status
-
-            stream_status.send_command_async("play_index", index=int(t.get("pos", i)))
-            self.close_queue()
-            return "play-queue"
         if not t.get("playable", is_playable(t.get("file", ""))):
             self.toast("unsupported format on this player")
             return "unsupported"
@@ -835,7 +759,7 @@ class Controller(SheetControls, LibraryControls):
     def _playing_album(self) -> dict | None:
         """Album data (capstan-player Album) for the current track, or None."""
         st = self.st
-        if not st.has_track or getattr(st.stream, "active", False):
+        if not st.has_track:
             return None
         np = st.np
         album = (getattr(np, "album", "") or "").strip()
@@ -895,7 +819,7 @@ class Controller(SheetControls, LibraryControls):
         back returns to the player. Nothing playing or an unknown album: no-op,
         no toast."""
         st = self.st
-        if not st.has_track or getattr(st.stream, "active", False):
+        if not st.has_track:
             return ""
         np = st.np
         album = (getattr(np, "album", "") or "").strip()

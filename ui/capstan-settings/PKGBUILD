@@ -30,14 +30,13 @@
 # a865edf, 0.6.0-2..3 there; omitted without capstan-radio-autooff); modern spells Bluetooth with a capital mid-sentence.
 pkgname=capstan-settings
 pkgver=0.9.0rc1
-pkgrel=2
+pkgrel=3
 pkgdesc="Capstan full-screen settings: hub, display, home, theme, battery, storage and about"
 arch=(any)
 license=(MIT)
 depends=('capstan-ui>=0.8.0-9' capstan-shell capstan-widgets gtk3 python python-gobject python-cairo)
 optdepends=('capstan-player: microSD size on the storage page and the sound row'
-            'capstan-radio-autooff: the auto turn-off switches on the Wi-Fi and Bluetooth pages'
-            'capstan-stream>=0.8.0-3: the Streaming page and its DSEE Ultimate switch (0.8.0-4: sign-in, sign-out, quality)')
+            'capstan-radio-autooff: the auto turn-off switches on the Wi-Fi and Bluetooth pages')
 makedepends=()
 source=()
 sha256sums=()

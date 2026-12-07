@@ -21,7 +21,7 @@ colour tokens render.py draws the full player with:
                (progress, active dot, heart, format line, HR badge, spectrum
                HIGH, the W) takes the text colour. Never half gold and half
                white. With the modern golds on the mid-dark tones that means
-               white in practice, as on Tidal.
+               white in practice.
 
 A grey / monochrome cover (colour None) uses the theme's own page palette,
 so the player looks exactly as it does with the option off. Between two

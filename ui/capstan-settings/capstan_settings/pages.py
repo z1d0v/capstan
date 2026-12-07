@@ -35,13 +35,6 @@ PAGES = (
     "storage",
     "about",
     "about/licences",
-    "streaming",
-    "streaming/tidal/sign-in",
-    "streaming/tidal/quality",
-    "streaming/tidal/sign-out",
-    "streaming/qobuz/sign-in",
-    "streaming/qobuz/quality",
-    "streaming/qobuz/sign-out",
 )
 DEFAULT_PAGE = HUB
 # Per-theme look options (dark/bright, match background to cover), behind the
@@ -104,13 +97,6 @@ TITLES = {
     "wireless/bluetooth/detail": "bluetooth",
     "wireless/bluetooth/forget": "forget",
     "usb": "usb",
-    "streaming": "streaming",
-    "streaming/tidal/sign-in": "TIDAL",
-    "streaming/tidal/quality": "TIDAL quality",
-    "streaming/tidal/sign-out": "sign out",
-    "streaming/qobuz/sign-in": "Qobuz",
-    "streaming/qobuz/quality": "Qobuz quality",
-    "streaming/qobuz/sign-out": "sign out",
 }
 # Back always walks toward the hub, never to the calling app.
 PARENT = {
@@ -136,13 +122,6 @@ PARENT = {
     "wireless/bluetooth/detail": "wireless/bluetooth",
     "wireless/bluetooth/forget": "wireless/bluetooth",
     "usb": HUB,
-    "streaming": HUB,
-    "streaming/tidal/sign-in": "streaming",
-    "streaming/tidal/quality": "streaming",
-    "streaming/tidal/sign-out": "streaming",
-    "streaming/qobuz/sign-in": "streaming",
-    "streaming/qobuz/quality": "streaming",
-    "streaming/qobuz/sign-out": "streaming",
 }
 MAX_DEPTH = 4
 
@@ -232,13 +211,6 @@ DESCRIPTIONS = {
     "wireless/bluetooth/detail": "Details of this device",
     "wireless/bluetooth/forget": "Remove this device",
     "usb": "How the USB port is used",
-    "streaming": "Your TIDAL and Qobuz accounts and how they play",
-    "streaming/tidal/sign-in": "Sign in with your phone",
-    "streaming/tidal/quality": "Applies from the next track",
-    "streaming/tidal/sign-out": "Remove this account from the player",
-    "streaming/qobuz/sign-in": "Sign in with your Qobuz account",
-    "streaming/qobuz/quality": "Applies from the next track",
-    "streaming/qobuz/sign-out": "Remove this account from the player",
 }
 
 

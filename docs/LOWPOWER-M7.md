@@ -23,7 +23,6 @@ Capstan supports offloading screen-off local PCM playback to the i.MX8M Plus's 8
 | Any active DSP effect (EQ, PEQ, DCPL, DSEE, Vinyl, Crossfeed, Normalizer) | No | Runs through `capstan-dsp` on `hw:...,0` |
 | Hardware DSD Remastering (`remaster`) | No | Feeds LIF-MD6000 FPGA on `hw:...,3` |
 | Bluetooth A2DP / USB DAC | No | Does not use SAI3 |
-| Streaming (`capstan-stream`: TIDAL / Qobuz) | No | Requires Wi-Fi active & instant seek/pause on `hw:...,0`; handoff cleanly waits for `pcm2p` to close before opening SAI3 |
 
 ## Enabling & measuring
 
@@ -44,5 +43,4 @@ Capstan supports offloading screen-off local PCM playback to the i.MX8M Plus's 8
 3. Start a 44.1 kHz or 96 kHz FLAC album on battery (unplugged), turn the screen off, and let a track boundary pass:
    - Verify `lowpower.active` transitions to `true` and `journalctl -u capstan-sys` logs `s2idle` entry and MU1 refill wakes without audible glitches.
    - Press Pause with the screen off, wake the panel, and confirm playback resumes at the exact heard position.
-   - Start a TIDAL/Qobuz track while local playback was on M7 and verify clean SAI3 handoff without `EBUSY`.
 4. After 30–60 minutes unplugged, run `capstan-sys battery drain` (or check Settings → Battery → Drain) to compare `screen off (M7)` vs. A53 screen-off mA draw.

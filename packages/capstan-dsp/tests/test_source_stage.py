@@ -219,7 +219,7 @@ class SourceStage(unittest.TestCase):
         self.assertEqual(len(out), 4 * 3000)
 
 
-    # A caller that is not MPD (capstan-stream) describes its own track: MPD's song never decides anything.
+    # A caller that is not MPD describes its own track: MPD's song never decides anything.
     def fixed(self, audio="44100:16:2", suffix="mp3", kbps="320", **extra):
         e = {"CAPSTAN_DSP_TRACK": audio, "CAPSTAN_DSP_TRACK_SUFFIX": suffix, "CAPSTAN_DSP_TRACK_KBPS": kbps}
         e.update(extra)

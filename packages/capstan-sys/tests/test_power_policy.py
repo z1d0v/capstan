@@ -92,9 +92,9 @@ class LowPowerDecision(unittest.TestCase):
         self.assertFalse(self.due(now=989.0))          # 19 s
         self.assertFalse(self.due(plugged=True))
         self.assertFalse(self.due(inhibited=True))
-        # External player (e.g. capstan-stream) blocks LP suspend too.
+        # External player in playback.d blocks LP suspend too.
         self.assertFalse(m.auto_suspend_due(self.LP, 1000.0, 970.0, "play", False, False,
-                                            lp_playing=True, ext_playing=("capstan-stream",))[0])
+                                            lp_playing=True, ext_playing=("ext-player",))[0])
 
     def test_initial_lp_suspend_waits_for_buffer_fill_up_to_cap(self):
         # Just past while_lowpower_s (20 s) with lp_full=False: wait for MPD to top up the M7 ring.

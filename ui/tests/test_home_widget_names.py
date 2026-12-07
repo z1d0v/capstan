@@ -34,7 +34,7 @@ def _home_strings(playing: bool = True) -> list[str]:
         seen.append(label)
         return real_pad(cr, rect, label, *a, **k)
 
-    np = NowPlaying(playing=playing, status="Playing" if playing else "Paused", title="eq test tone", artist="dsee lab", album="tidal",
+    np = NowPlaying(playing=playing, status="Playing" if playing else "Paused", title="eq test tone", artist="dsee lab", album="flac",
                     position_s=10, duration_s=100, format="FLAC")
     surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, D.SCREEN_W, D.SCREEN_H)
     with mock.patch.object(D, "show_text", show), mock.patch.object(controls, "draw_named_pad", pad):
@@ -89,7 +89,7 @@ class HomeCopyTests(unittest.TestCase):
             # 0.8.0: no sound adjustments tile on the home screen
             for s in ("Sound adjustments", "Audio status", "DSEE Ultimate", "Phase Linearizer", "Equalizer"):
                 self.assertNotIn(s, seen)
-            for s in ("eq test tone", "dsee lab", "tidal"):          # track metadata as tagged
+            for s in ("eq test tone", "dsee lab", "flac"):          # track metadata as tagged
                 self.assertIn(s, seen)
 
     def test_real_modern_theme(self):
@@ -134,7 +134,7 @@ def _strings(paint) -> list[str]:
 def _np(**kw):
     from capstan_widgets.data import NowPlaying
 
-    base = dict(playing=True, status="Playing", title="eq test tone", artist="dsee lab", album="tidal",
+    base = dict(playing=True, status="Playing", title="eq test tone", artist="dsee lab", album="flac",
                 position_s=10, duration_s=100, format="FLAC", sample_rate=96000, bit_depth=24)
     base.update(kw)
     return NowPlaying(**base)
@@ -149,12 +149,11 @@ class EveryHomeWidgetTests(unittest.TestCase):
         from capstan_widgets.sources import SourceState
 
         np = _np()
-        src = SourceState(None, "", "", ("qobuz",), True)
+        src = SourceState()
         for toml in (LIST, PAD_TOML):
             with self.subTest(toml=toml.split('"')[1]), load_toml(toml):
                 seen = _strings(lambda cr, D: D.draw_home(cr, STATS, np, src=src))
-            for s in ("Library", "Streaming", "Qobuz"):
-                self.assertIn(s, seen)
+            self.assertIn("Library", seen)
             self.assertTrue(any(t.startswith("9 artists") for t in seen), seen)
             for s in ("eq test tone", "dsee lab"):      # metadata as tagged
                 self.assertIn(s, seen)
@@ -168,7 +167,7 @@ class EveryHomeWidgetTests(unittest.TestCase):
             D.draw_player_launcher(cr, 160, 160, variant="w-player")
             D.draw_gold_open_player(cr, 400, 100, D.gold_open_player_spec(1))
             D.draw_tile_toast(cr, "usb dac busy", 600, 400)
-            D.draw_tile_toast(cr, "added to tidal eq mix", 600, 400)
+            D.draw_tile_toast(cr, "added to night eq mix", 600, 400)
 
         with load_toml(LIST):
             seen = _strings(paint)
@@ -185,7 +184,7 @@ class EveryHomeWidgetTests(unittest.TestCase):
 
         with load_toml(LIST):
             self.assertEqual(home_copy("usb dac busy"), "USB DAC busy")
-            self.assertEqual(home_copy("added to tidal eq mix"), "Added to tidal eq mix")   # a playlist name
+            self.assertEqual(home_copy("added to night eq mix"), "Added to night eq mix")   # a playlist name
         with load_toml(PAD_TOML):
             self.assertEqual(home_copy("usb dac busy"), "USB DAC busy")
 

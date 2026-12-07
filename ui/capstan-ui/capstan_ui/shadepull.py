@@ -8,8 +8,8 @@ and its animation. capstan-input already pulls from the 28 px system band; this
 covers the rest of the zone.
 
   ShadePullGesture   the gesture. press / move / release / cancel, `.on`, `.took`.
-                     Same API as the per-app copies it replaces (capstan-settings,
-                     capstan-stream-ui), so those can drop theirs.
+                     Same API as the per-app copy it replaces (capstan-settings),
+                     so it can drop its own.
   default_feed()     the feed: capstan_shell.home.request_shade_pull, run on a
                      worker thread (see ThreadedFeed). None without capstan-shell.
   (The automatic part, for apps with no copy of their own, is capstan_ui.topswipe:

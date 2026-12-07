@@ -1,12 +1,13 @@
 """Reusable Gio.File directory-based file watcher with missing-parent fallback.
 
-Replaces the duplicated ~35-line `_watch_stream()` / directory-monitor blocks
-across capstan-player-ui, capstan-shell, and capstan-settings.
+Replaces duplicated directory-monitor blocks across capstan-player-ui,
+capstan-shell, and capstan-settings.
 
 Watches ``directory`` for any basename in ``names``. If ``directory`` does not
-exist yet (e.g. ``$XDG_RUNTIME_DIR/capstan-stream`` before the daemon starts),
-watches ``directory.parent`` until ``directory`` appears, then seamlessly
-upgrades to monitoring ``directory`` itself. Zero polling in either state.
+exist yet (e.g. a runtime directory under ``$XDG_RUNTIME_DIR`` before its
+service starts), watches ``directory.parent`` until ``directory`` appears, then
+seamlessly upgrades to monitoring ``directory`` itself. Zero polling in either
+state.
 """
 from __future__ import annotations
 

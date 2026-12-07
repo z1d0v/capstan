@@ -222,7 +222,6 @@ class SettingsWindow:
         self.st.on_theme_applied = self.after_theme_apply
         self.st.on_wallpaper_saved = self._on_wallpaper_saved
         self.st.writes.timeout_add = GLib.timeout_add
-        self.st.stream_timeout_add = GLib.timeout_add   # the TIDAL code screen's 1 s countdown
         self.st.writes.on_change = self._on_state_change
         try:
             self.st.load_display()
@@ -309,9 +308,7 @@ class SettingsWindow:
         self._register_bus()
         self._register_home()
         self._watch_status()
-        self._watch_stream()
         self._refresh_sources(full=True)
-        self.st.refresh_stream(force=True)
         self._refresh_themes()
 
     # --- background data --------------------------------------------------
@@ -450,30 +447,6 @@ class SettingsWindow:
 
             mon.connect("changed", changed)
             self._monitors.append(mon)
-
-    def _watch_stream(self) -> None:
-        """Watch capstan-stream's runtime directory (stream.json / stream.sock)."""
-        from capstan_ui.filewatch import DirFileWatcher
-
-        from . import stream
-
-        def _on_change() -> None:
-            if self.st.visible:
-                self.st.refresh_stream()
-
-        def _on_appeared() -> None:
-            if self.st.visible:
-                self.st.refresh_stream(force=True)
-
-        w = DirFileWatcher(
-            stream.run_dir(),
-            (stream.status_path().name, stream.socket_path().name),
-            _on_change,
-            watch_moves=True,
-            on_dir_appeared=_on_appeared,
-        )
-        w.start()
-        self._monitors.append(w)
 
     # --- frames -----------------------------------------------------------
 
@@ -662,7 +635,6 @@ class SettingsWindow:
         # Cached data is already on the state; refresh it off this thread.
         self._refresh_themes()
         self._refresh_sources(full=True)
-        self.st.refresh_stream(force=True)
         if self.st.flash:
             self._arm_flash()
         mon_w = None
@@ -951,7 +923,7 @@ class SettingsWindow:
         return bool(
             st.visible
             and (getattr(st, "search_focused", False) or getattr(st, "wifi_field", "")
-                 or getattr(st, "bt_field", "") or getattr(st, "qobuz_field", ""))
+                 or getattr(st, "bt_field", ""))
         )
 
     def _stop_caret(self) -> None:
@@ -1134,7 +1106,7 @@ class SettingsWindow:
         like back header, help strips, input fields, eye glyphs, and carousel cards)."""
         if (not rid
                 or rid in ("back", "help-sheet", "help-scrim", "rail", "search-field",
-                           "search-clear", "wifi-eye", "bt-eye", "qobuz-eye")
+                           "search-clear", "wifi-eye", "bt-eye")
                 or rid.startswith(("slider:", "rail:", "field:", "help:", "theme:"))):
             return
         st = self.st
@@ -1429,9 +1401,7 @@ class SettingsWindow:
         st = self.st
         wifi_entry = st.page in {"wireless/wifi/join", "wireless/wifi/other"} or bool(st.wifi_field)
         bt_entry = st.page == "wireless/bluetooth/pair" or bool(st.bt_field)
-        qobuz_entry = st.page == "streaming/qobuz/sign-in"
-        if (st.page != L.COUNTRY_PAGE and not st.search_focused and not wifi_entry and not bt_entry
-                and not qobuz_entry):
+        if st.page != L.COUNTRY_PAGE and not st.search_focused and not wifi_entry and not bt_entry:
             return True
         Gdk = self.Gdk
         name = Gdk.keyval_name(e.keyval) or ""
@@ -1452,8 +1422,6 @@ class SettingsWindow:
             result = st.wifi_key(name)
         if not result and bt_entry:
             result = st.bt_key(name)
-        if not result and qobuz_entry:
-            result = st.qobuz_key(name)
         if result == "redraw" and st.visible:
             self._sync_caret(reset_on=True)
             self.da.queue_draw()

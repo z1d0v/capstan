@@ -83,7 +83,7 @@ removes it at exit. `capstan-sys dsp status` reads it.
 
 ### Callers other than MPD
 
-`capstan-stream` (optional streaming, its own package) starts the host itself for a stream, one process per track.
+External callers (other than MPD) can start the host themselves for a track, one process per track.
 MPD's current song is then not what is playing (it is paused, or another file), so the caller describes its track:
 
 | variable | meaning |
@@ -95,7 +95,7 @@ MPD's current song is then not what is playing (it is paused, or another file), 
 
 With `CAPSTAN_DSP_TRACK` set the host never asks MPD: the source stage gets this one description (no polling, no
 bitrate refresh) and the DSD gain follows it too, so a local DSD song can't boost a stream. `CAPSTAN_DSP_SET` is
-read again with the chain config on `SIGHUP`. capstan-stream uses it for its own DSEE setting, so the local
+read again with the chain config on `SIGHUP`. External callers can use it to override individual settings without touching the local
 playback's DSEE switch doesn't decide for streams.
 
 `capstan-dsp --list-plugins` prints the installed plugins and the capability strings as JSON;

@@ -31,9 +31,6 @@ DAC with a responsive, purpose-built Wayland music interface.
 - **Fast Wayland UI:** `sway` 1.12 with wlroots pixman at ~60 fps on the
   720×1280 portrait panel (Hyprland optional), hardware keys, edge gestures,
   six themes, per-theme boot splashes, and live spectrum visualizers.
-- **Optional lossless streaming:** Integrates with the standalone
-  [`capstan-stream`](https://github.com/z1d0v/capstan-stream) daemon and
-  portrait UI (TIDAL & Qobuz, bit-perfect ALSA/MPD handoff).
 - **Wireless & library management:** BlueALSA A2DP source (LDAC, aptX HD,
   aptX, AAC, SBC) with per-device AVRCP volume memory, `iwd` Wi-Fi with
   automatic idle radio power-off, and incremental local library indexing.
@@ -95,9 +92,9 @@ Capstan **v0.8.0** runs day to day on the Sony NW-WM1AM2 (and targets the
 NW-WM1ZM2):
 
 - **Working:** Linux 6.18 eMMC/microSD boot (~11 s to UI), per-theme boot
-  splash, bit-perfect PCM/DSD, modular DSP, ~60 fps `sway` touch UI with six
-  themes and spectrum visualizers, Wi-Fi, Bluetooth A2DP, DAC standby wake,
-  and optional `capstan-stream` integration.
+  splash, bit-perfect PCM/DSD, Cortex-M7 low-power audio, modular DSP,
+  ~60 fps `sway` touch UI with six themes and spectrum visualizers, Wi-Fi,
+  Bluetooth A2DP, and DAC standby wake.
 - **In progress:** One-step installer, hardware-verified LDAC testing,
   suspend button-wake validation, and additional hardware targets.
 

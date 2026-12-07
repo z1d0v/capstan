@@ -1,11 +1,9 @@
-"""Open a full-screen player view, or capstan-stream, from a home tap.
+"""Open a full-screen player view from a home tap.
 
 Taps call this launcher. It prefers a D-Bus OpenView on
 org.capstan.Player and falls back to exec of `capstan-player-open` when
 the service is not running. "player", "library", "eq" and "search"
-raise capstan-player-ui on that view. The home's Streaming row opens the
-optional capstan-stream app (`capstan-stream-ui`, a single-instance GTK
-application: a second start raises the running one).
+raise capstan-player-ui on that view.
 """
 from __future__ import annotations
 
@@ -48,7 +46,7 @@ def route_tile_tap(
     show_nowplaying: bool = True,
     src: Any = None,
 ) -> tuple[str, str] | None:
-    """Map a tile tap to ('play_pause', 'toggle'), ('open', view) or ('stream', 'open').
+    """Map a tile tap to ('play_pause', 'toggle') or ('open', view).
 
     The home windows ("nowplaying", "sources"; capstan_widgets.draw) route
     through home.route_home_tap: top is the window's band y, src the
@@ -72,7 +70,6 @@ def dispatch_tile_action(
     *,
     on_open: Callable[[str], Any] | None = None,
     on_play_pause: Callable[[], Any] | None = None,
-    on_stream: Callable[[], Any] | None = None,
 ) -> bool:
     """Run the callback for a routed tap. Does nothing when action is None."""
     if not action:
@@ -84,23 +81,7 @@ def dispatch_tile_action(
     if kind == "open" and on_open is not None:
         on_open(value)
         return True
-    if kind == "stream" and on_stream is not None:
-        on_stream()
-        return True
     return False
-
-
-STREAM_UI = "capstan-stream-ui"
-
-
-def launch_stream_ui(popen: Callable[..., Any] = subprocess.Popen, which: Callable[[str], Any] = shutil.which) -> str:
-    """Open capstan-stream's app (optional package). "missing" when it is not installed."""
-    exe = which(STREAM_UI)
-    if not exe:
-        print("capstan-widgets: capstan-stream-ui is not installed", file=sys.stderr)
-        return "missing"
-    popen([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=None, start_new_session=True)
-    return "exec"
 
 
 def normalize_view(view: str) -> str:

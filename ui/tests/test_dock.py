@@ -322,7 +322,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(inspect.signature(draw_player_launcher).parameters["variant"].default, "gold-1")
         self.assertEqual(inspect.signature(draw_home).parameters["launcher"].default, "gold-1")
         self.assertEqual(inspect.signature(render_home_png).parameters["launcher"].default, "gold-1")
-        # the home has no open-player button (Library / Streaming rows);
+        # the home has no open-player button (Library row);
         # the gold button stays as a renderer for previews only.
         src = (ROOT / "capstan-widgets" / "capstan_widgets" / "app.py").read_text(encoding="utf-8")
         self.assertNotIn("launch_tile", src)

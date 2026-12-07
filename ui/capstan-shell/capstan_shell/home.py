@@ -46,15 +46,10 @@ SETTINGS_BUS = "org.capstan.Settings"
 SETTINGS_PATH = "/org/capstan/Settings"
 SETTINGS_IFACE = "org.capstan.Settings"
 
-STREAM_UI_BUS = "org.capstan.StreamUI"
-STREAM_UI_PATH = "/org/capstan/StreamUI"
-STREAM_UI_IFACE = "org.capstan.StreamUI"
-
 # Hyprland's window class for these GTK3 apps is the executable name, not
 # the Gtk.Application id. Keep the app-id aliases too.
 PLAYER_UI_WINDOW_CLASS = "capstan-player-ui"
 SETTINGS_WINDOW_CLASS = "capstan-settings"
-STREAM_UI_WINDOW_CLASS = "capstan-stream-ui"
 
 SHELL_BUS_NAME = "org.capstan.Shell"
 SHELL_OBJECT_PATH = "/org/capstan/Shell"
@@ -77,14 +72,11 @@ class AppHideTarget:
 # executable name (capstan-player-ui, capstan-settings); app ids are aliases.
 _PLAYER_HIDE = AppHideTarget(PLAYER_UI_BUS, PLAYER_UI_PATH, PLAYER_UI_IFACE, "Hide")
 _SETTINGS_HIDE = AppHideTarget(SETTINGS_BUS, SETTINGS_PATH, SETTINGS_IFACE, "Hide")
-_STREAM_HIDE = AppHideTarget(STREAM_UI_BUS, STREAM_UI_PATH, STREAM_UI_IFACE, "Hide")
 _REGISTRY: dict[str, AppHideTarget] = {
     PLAYER_UI_WINDOW_CLASS: _PLAYER_HIDE,
     "org.capstan.PlayerUI": _PLAYER_HIDE,
     SETTINGS_WINDOW_CLASS: _SETTINGS_HIDE,
     "org.capstan.Settings": _SETTINGS_HIDE,
-    STREAM_UI_WINDOW_CLASS: _STREAM_HIDE,
-    "org.capstan.StreamUI": _STREAM_HIDE,
 }
 
 

@@ -16,7 +16,6 @@ from capstan_widgets.data import NowPlaying
 from capstan_ui.style import shorten_no_ellipsis
 
 from capstan_player.audio_status import AudioStatus
-from capstan_player.stream_status import StreamStatus
 
 from .eq import EqState
 from .normalizer import NormalizerState
@@ -111,7 +110,7 @@ def format_player_quality(
 
     PCM: '96 kHz / 24 bit' or '44.1 kHz / 16 bit'.
     DSD: 'DSD64 · 2.8 MHz' (source format, even when the SE path plays PCM).
-    Lossy streams (allow_rate_only=True, bit_depth=0): '44.1 kHz' / '48 kHz'.
+    Lossy audio (allow_rate_only=True, bit_depth=0): '44.1 kHz' / '48 kHz'.
     Empty string means the quality row should be hidden.
     Codec names (FLAC, DSF, …) belong on the separate format row.
     """
@@ -140,20 +139,15 @@ def player_rows(
     np: NowPlaying | None,
     audio: Any = None,
     sound: Any = None,
-    stream: Any = None,
 ) -> list[tuple[str, str]]:
     """Rows in the approved order: artist, album, track, then quality and format.
 
     Quality is omitted when it cannot be formatted (unknown or missing values).
     The format row still holds the codec name (FLAC, DSF, …).
-    When an external streaming service is active (capstan-stream), an extra
-    'source' row displays the uppercase service label (rendered in gold).
     """
     s = np or NowPlaying()
-    streaming = bool(stream is not None and getattr(stream, "active", False))
     quality = format_player_quality(
         s.sample_rate, s.bit_depth, dsd=s.dsd, audio=audio, sound=sound,
-        allow_rate_only=streaming,
     )
     fmt = (s.format or "").strip() or EMPTY_VALUE
     rows = [
@@ -164,10 +158,6 @@ def player_rows(
     if quality:
         rows.append(("quality", quality))
     rows.append(("format", fmt))
-    if stream is not None and getattr(stream, "active", False):
-        label = str(getattr(stream, "service_label", "") or "").strip()
-        if label:
-            rows.append(("source", label))
     return rows
 
 
@@ -179,38 +169,6 @@ def _bg_fade():  # noqa: ANN202
     from capstan_ui.covercolor import BgFade
 
     return BgFade()
-
-
-@dataclass
-class StreamBrowseState:
-    """In-player Streaming mode state (only populated when mode == 'streaming')."""
-    mode: str = "library"          # "library" | "streaming"
-    service: str = "tidal"         # "tidal" | "qobuz"
-    tab: str = "albums"            # "albums" | "playlists" | "tracks"
-    available: bool = False        # stream.sock present
-    services: dict[str, dict[str, Any]] = field(default_factory=dict)
-    albums: list[dict[str, Any]] = field(default_factory=list)
-    playlists: list[dict[str, Any]] = field(default_factory=list)
-    tracks: list[dict[str, Any]] = field(default_factory=list)
-    search_query: str = ""
-    search_albums: list[dict[str, Any]] = field(default_factory=list)
-    search_tracks: list[dict[str, Any]] = field(default_factory=list)
-    search_loading: bool = False
-    loading: bool = False
-    wifi_connecting: bool = False
-    error: str = ""
-    loaded_key: tuple[str, str] | None = None
-
-    @property
-    def is_streaming(self) -> bool:
-        return self.mode == "streaming"
-
-    def signed_in(self, service: str | None = None) -> bool | None:
-        svc = service or self.service
-        entry = self.services.get(svc)
-        if not isinstance(entry, dict):
-            return None
-        return entry.get("signed_in") is True
 
 
 @dataclass
@@ -246,8 +204,6 @@ class UIState:
     normalizer: NormalizerState = field(default_factory=NormalizerState)
     sound: dict = field(default_factory=dict)
     audio: AudioStatus = field(default_factory=AudioStatus)  # /run/capstan/audio.json, read-only
-    stream: StreamStatus = field(default_factory=StreamStatus)  # capstan-stream's stream.json (optional), read-only
-    streaming: StreamBrowseState = field(default_factory=StreamBrowseState)
     help_topic: str = ""
     help_scroll: float = 0.0
     help_max_scroll: float = 0.0
@@ -259,13 +215,6 @@ class UIState:
     @property
     def has_track(self) -> bool:
         return has_track(self.np)
-
-    @property
-    def stream_label(self) -> str:
-        """Gold service badge label ('TIDAL' or 'QOBUZ') while capstan-stream is active."""
-        if getattr(self.stream, "active", False):
-            return str(getattr(self.stream, "service_label", "") or "").strip()
-        return ""
 
     @property
     def plus_file(self) -> str:

@@ -27,7 +27,7 @@ def library_y_design() -> int:
 
 def home_placement(
     visible: "tuple[str, ...] | list[str] | None" = None,
-    kinds: tuple[str, ...] = ("library", "streaming"),
+    kinds: tuple[str, ...] = ("library",),
 ) -> dict[str, tuple[int, int, int, int]]:
     """Design-px (x, y, w, h) of the home windows (capstan_widgets.draw), in
     every theme (every theme is full-width since 0.8.0; [look] home_style no
@@ -121,7 +121,7 @@ def apply_home_layout(
     *,
     scale: float = 1.0,
     visible: "tuple[str, ...] | list[str] | None" = None,
-    kinds: tuple[str, ...] = ("library", "streaming"),
+    kinds: tuple[str, ...] = ("library",),
 ) -> dict[str, tuple[int, int, int, int]]:
     """Rebuild the home windows' sizes and positions after a theme change,
     home.widgets (visible) or the source rows (kinds) changed."""

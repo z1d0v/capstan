@@ -52,7 +52,7 @@
 #
 # Playback outside MPD (generic hook, 0.6.0-9.4): /run/capstan/playback.d/ (tmpfiles: 1770 root:capstan, so the
 # session user can write it). A player that plays audio without MPD creates one regular file there, named after
-# itself (e.g. "capstan-stream"), whose first line is its PID. While at least one entry names a live process,
+# itself (e.g. an external player), whose first line is its PID. While at least one entry names a live process,
 # auto-suspend treats playback as active, exactly like MPD "play" (reason "playing: <names>"). The screen timeout
 # is not affected. Entries whose PID is gone (crash) are ignored, never deleted here. The player removes its own
 # entry when it stops; it may keep it for a short grace after a pause. capstan-sys knows no player by name.

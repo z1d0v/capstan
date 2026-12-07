@@ -8,7 +8,7 @@ widgets, capstan-settings and capstan-shell.
 canonical form (word boundary, any case in, canonical out):
 - PHRASES: sound feature names, drawn with canonical capitalization
   ("DSEE Ultimate", "DC Phase Linearizer").
-- TOKENS: acronyms, units and proper names ("EQ", "kHz", "TIDAL", "Wi-Fi").
+- TOKENS: acronyms, units and proper names ("EQ", "kHz", "Wi-Fi").
 Only the app's own copy goes through it: never track metadata, the format
 line, device or network names, or user input. A quoted part and the name
 after "added to " are left alone.
@@ -33,7 +33,7 @@ PHRASES: tuple[tuple[str, str], ...] = (
 TOKENS: dict[str, str] = {
     "eq": "EQ", "peq": "PEQ", "dsp": "DSP", "dsee": "DSEE", "dsd": "DSD", "dc": "DC",
     "dac": "DAC", "usb": "USB", "bt": "BT", "wi-fi": "Wi-Fi", "bluetooth": "Bluetooth",
-    "tidal": "TIDAL", "qobuz": "Qobuz", "mqa": "MQA", "flac": "FLAC", "pcm": "PCM",
+    "mqa": "MQA", "flac": "FLAC", "pcm": "PCM",
     "khz": "kHz", "hz": "Hz", "db": "dB", "sony": "Sony", "replaygain": "ReplayGain",
 }
 # Kept for callers of the 0.6.2-5 name: the leading-word table is TOKENS now.

@@ -13,15 +13,15 @@ pinned    systemd 259.5 (capstan-systemd, generated from the pinned Arch Linux A
 
 package   capstan-device-am2                  0.7.0-2
 package   capstan-aquamarine                  0.16.0-1
-package   capstan-audio                       0.7.0-9
+package   capstan-audio                       0.7.0-10
 package   capstan-base                        0.9.0rc1-1
-package   capstan-bluealsa                    5.0.0-10
+package   capstan-bluealsa                    5.0.0-11
 package   capstan-boot                        0.7.0-3
 package   capstan-clock                       0.7.0-2
-package   capstan-dsp                         0.7.0-4
+package   capstan-dsp                         0.7.0-5
 package   capstan-effects-am2                 0.7.0-1
 package   capstan-firmware-qca9377            20261122-1
-package   capstan-input                       0.7.0-2
+package   capstan-input                       0.7.0-3
 package   capstan-levels                      0.8.0-2
 package   capstan-library-sync                0.7.0-3
 package   capstan-modules-late                0.7.0-1
@@ -35,7 +35,7 @@ package   capstan-session-hyprland            0.7.0-1
 package   capstan-session-sway                0.7.0-2
 package   capstan-splash                      0.7.0-6
 package   capstan-sway                        1.12-1
-package   capstan-sys                         0.9.0rc1-2
+package   capstan-sys                         0.9.0rc1-3
 package   capstan-theme                       0.8.0-5
 package   capstan-theme-atlas-liner           0.8.0-5
 package   capstan-theme-midnight-gold         0.8.0-3
@@ -45,11 +45,8 @@ package   capstan-theme-tokyo-night           1:0.8.0-3
 package   capstan-theme-washi                 0.8.0-3
 package   capstan-wlroots                     0.20.2-1
 package   capstan-wvkbd                       0.21-3
-package   capstan-player                      0.9.0rc1-1
-package   capstan-settings                    0.9.0rc1-2
-package   capstan-shell                       0.9.0rc1-1
-package   capstan-ui                          0.9.0rc1-1
-package   capstan-widgets                     0.9.0rc1-1
-
-# Optional, from its own repository (not built by ci/build-packages.sh):
-optional  capstan-stream                      0.9.0rc1-2 (standalone repository: TIDAL/Qobuz bit-perfect streaming daemon & CLI)
+package   capstan-player                      0.9.0rc1-2
+package   capstan-settings                    0.9.0rc1-3
+package   capstan-shell                       0.9.0rc1-2
+package   capstan-ui                          0.9.0rc1-2
+package   capstan-widgets                     0.9.0rc1-2

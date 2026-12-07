@@ -1,23 +1,18 @@
-"""Hyprland bottom-layer home: Now playing and the Library / Streaming rows.
+"""Hyprland bottom-layer home: Now playing and the Library row.
 
 GTK3 + gtk-layer-shell, drawn with Cairo on the CPU. No animations. The
 home (capstan_widgets.draw round 6, 0.8.0) is two full-width windows
 under the status bar: "nowplaying" (the compact Now playing block) and
-"sources" (the Library and Streaming rows and the backdrop fade under them).
+"sources" (the Library row and the backdrop fade under it).
 Every theme gets this home; [look] home_style no longer changes it.
 
-Now playing redraws on MPRIS PropertiesChanged / QualityChanged and on
-capstan-stream's stream.json (while a stream holds the output it is the
-track). The Library row's counts redraw when stats.json changes. The
-Streaming row follows capstan-stream's daemon (its read-only services call
-on stream.sock, off the UI thread) and radio.json (capstan_widgets.sources;
-file monitors decide when to ask again). A tap on the play button calls
-MPRIS PlayPause through capstan_player_ui.client (the player checks
-audio.json before starting playback, never sets volume or mute, and hands
-the transport to capstan-stream while it streams); elsewhere on Now playing
-and on the Library row it opens the player (OpenView "player"); the
-Streaming row opens capstan-stream-ui. Drags are ignored. Nothing is polled
-except an optional one-shot retry if the MPRIS name is not on the bus yet
+Now playing redraws on MPRIS PropertiesChanged / QualityChanged. The
+Library row's counts redraw when stats.json changes. A tap on the play
+button calls MPRIS PlayPause through capstan_player_ui.client (the player
+checks audio.json before starting playback and never sets volume or mute);
+elsewhere on Now playing and on the Library row it opens the player
+(OpenView "player"). Drags are ignored. Nothing is polled except an
+optional one-shot retry if the MPRIS name is not on the bus yet
 (name-owner watch, still event-driven).
 """
 from __future__ import annotations
@@ -32,9 +27,8 @@ from .data import (
     StatsWatcher,
     stats_path,
 )
-from .launch import launch_open_view, launch_stream_ui
+from .launch import launch_open_view
 from . import sources as _sources
-from .draw import source_line
 from capstan_ui import layers
 
 # Tiles, home placement and the MPRIS watcher live in their own modules; app
@@ -177,25 +171,10 @@ def home_audio_tiles(previous, new) -> tuple[str, ...]:
 def _play_pause_handler(np_tile):
     def on_play_pause() -> None:
         # Gate on audio.json locally only when starting/resuming playback (never block Pause).
-        # Route to capstan-stream when a stream is active, otherwise to local MPD via MPRIS.
-        from capstan_player import audio_status, stream_status
+        from capstan_player import audio_status
         from capstan_player_ui.client import play_pause as mpris_play_pause
 
         cur_np = getattr(np_tile, "nowplaying", None) or getattr(np_tile, "np", None)
-        sources = getattr(np_tile, "sources", None)
-        local_playing = getattr(sources, "active", None) == "library" if sources is not None else False
-        stream = stream_status.read()
-        if stream.active and (stream.is_playing or not local_playing):
-            if stream.is_playing:
-                stream_status.send_command_async("pause")
-                return
-            st = audio_status.read()
-            if not st.can_play:
-                np_tile.show_toast(st.play_block_message or st.message)
-                return
-            stream_status.send_command_async("resume")
-            return
-
         is_playing = bool(cur_np is not None and (getattr(cur_np, "playing", False) or getattr(cur_np, "status", "") == "Playing"))
         if not is_playing:
             st = audio_status.read()
@@ -207,7 +186,7 @@ def _play_pause_handler(np_tile):
     return on_play_pause
 
 
-def _theme_handler(tile_map, windows, k, single, current_visible, kinds=lambda: ("library", "streaming")):
+def _theme_handler(tile_map, windows, k, single, current_visible, kinds=lambda: ("library",)):
     def on_theme(th) -> None:  # noqa: ANN001
         # `capstan-theme set`: stamp file / current symlink / SIGUSR1 -> live re-theme
         from capstan_ui import style
@@ -262,7 +241,7 @@ def _parse_args(argv: list[str] | None):
     return args
 
 
-def _make_tiles(k: float, kinds: tuple[str, ...] = ("library", "streaming")):
+def _make_tiles(k: float, kinds: tuple[str, ...] = ("library",)):
     place = home_placement(None, kinds)
     np_tile = Tile("nowplaying", *place["nowplaying"][2:], scale=k)
     src_tile = Tile("sources", *place["sources"][2:], scale=k)
@@ -270,7 +249,7 @@ def _make_tiles(k: float, kinds: tuple[str, ...] = ("library", "streaming")):
     return np_tile, src_tile
 
 
-_TILE_TITLES = {"nowplaying": "Capstan now playing", "sources": "Capstan library and streaming"}
+_TILE_TITLES = {"nowplaying": "Capstan now playing", "sources": "Capstan library"}
 
 
 def _make_tile_windows(Gtk, Gdk, layer, tile_map, place, k, only):
@@ -293,63 +272,24 @@ def _initial_visible(args, single: bool, home_watch, kinds: tuple[str, ...]):
 
 
 class HomeModel:
-    """MPRIS + capstan-stream + its services + network -> the two home windows.
+    """MPRIS -> the two home windows."""
 
-    Signed-in / offline services come from the capstan-stream daemon
-    (sources.StreamServices, a worker-thread request on stream.sock), never
-    from ~/.config/capstan-stream. The daemon is asked again only when its
-    PID, its services_rev in stream.json, its socket or the network changes,
-    not on every stream.json progress tick."""
-
-    def __init__(self, np_tile, src_tile, relayout, services=None, probe: bool = True) -> None:  # noqa: ANN001
+    def __init__(self, np_tile, src_tile, relayout) -> None:  # noqa: ANN001
         self.np_tile, self.src_tile, self.relayout = np_tile, src_tile, relayout
         self.mpris = None
-        self.kinds: tuple[str, ...] = ()
-        self.stream_services = services if services is not None else _sources.StreamServices()
-        if self.stream_services.on_change is None:
-            self.stream_services.on_change = self.update
-        self._services_key: tuple | None = None
-        self.refresh_inputs(probe=probe)
-
-    @property
-    def services(self) -> tuple[str, ...]:
-        return self.stream_services.services
-
-    def _key(self) -> tuple:
-        st = self.stream
-        try:
-            sock = _sources.stream_socket_path().exists()   # $XDG_RUNTIME_DIR/capstan-stream, not ~/.config
-        except OSError:
-            sock = False
-        return (sock, int(getattr(st, "pid", 0) or 0), int(getattr(st, "services_rev", 0) or 0), bool(self.online))
-
-    def refresh_inputs(self, probe: bool = True) -> None:
-        self.stream = _sources.read_stream()
-        self.online = _sources.network_online()
-        if not probe:
-            return
-        key = self._key()
-        if key != self._services_key:
-            self._services_key = key
-            self.stream_services.refresh()   # non-blocking; update() runs when the answer changes
+        self.kinds: tuple[str, ...] = ("library",)
 
     def update(self, np=None) -> None:  # noqa: ANN001
         if np is not None:
             self.mpris = np
-        online = self.online and not self.stream_services.offline
-        shown, src = _sources.home_state(self.mpris, self.stream, self.services, online)
-        line = source_line(src)
+        shown, src = _sources.home_state(self.mpris)
         kinds = src.row_kinds()
         changed_rows = kinds != self.kinds
         self.kinds = kinds
         for t in (self.np_tile, self.src_tile):
-            t.set_home(shown, src, line)
+            t.set_home(shown, src)
         if changed_rows:
             self.relayout(kinds)
-
-    def on_files(self) -> None:
-        self.refresh_inputs()
-        self.update()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -360,7 +300,6 @@ def main(argv: list[str] | None = None) -> int:
         layer = None
 
     k = 1.0 if args.preview and not _config.get("CAPSTAN_UI_SCALE") else layout_scale(_monitor_logical_width(Gdk))
-    # The Streaming row appears once capstan-stream's daemon answers (after the first frame).
     first_kinds = _sources.SourceState().row_kinds()
     np_tile, src_tile = _make_tiles(k, first_kinds)
 
@@ -373,7 +312,6 @@ def main(argv: list[str] | None = None) -> int:
     np_tile.on_open = launch_open_view
     np_tile.on_play_pause = _play_pause_handler(np_tile)
     src_tile.on_open = launch_open_view
-    src_tile.on_stream = launch_stream_ui
 
     from capstan_ui.homeprefs import prefs_path as home_prefs_path
 
@@ -388,12 +326,11 @@ def main(argv: list[str] | None = None) -> int:
     def relayout(kinds: tuple[str, ...]) -> None:
         apply_home_layout(tile_map, windows, scale=k, visible=None if single else current_visible["v"], kinds=kinds)
 
-    model = HomeModel(np_tile, src_tile, relayout, probe=False)
+    model = HomeModel(np_tile, src_tile, relayout)
     model.kinds = first_kinds
     relayout(first_kinds)   # band tops and Now playing visibility on the tiles
     model.update()
     mpris = MprisWatcher(on_change=model.update)
-    sources_watch = _sources.SourcesWatcher(on_change=model.on_files)
 
     gate = None
     if single:
@@ -437,8 +374,6 @@ def main(argv: list[str] | None = None) -> int:
         if not single:
             home_watch.start()
         mpris.start()
-        sources_watch.start()
-        model.on_files()   # first capstan-stream services request (worker thread)
         _watch_audio_status(np_tile, _theme_watch)
         from capstan_ui import theme as _theme
 
@@ -450,7 +385,6 @@ def main(argv: list[str] | None = None) -> int:
     del _outputs
     watcher.stop()
     home_watch.stop()
-    sources_watch.stop()
     return 0
 
 

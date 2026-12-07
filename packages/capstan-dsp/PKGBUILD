@@ -15,7 +15,7 @@
 # chain.conf (capstan-stream's own DSEE setting). MPD's own use of the host is unchanged.
 pkgname=capstan-dsp
 pkgver=0.7.0
-pkgrel=4
+pkgrel=5
 pkgdesc="Capstan DSP host (MPD pipe output -> plugin chain -> ALSA), with 10-band EQ, Parametric EQ, BS2B Crossfeed and limiter, and the 8fs DSD Remastering upsampler (NW-WM1AM2 / WM1ZM2)"
 arch=('aarch64')
 license=('MIT')
@@ -23,7 +23,7 @@ depends=('glibc' 'alsa-lib' 'capstan-base')
 makedepends=('gcc')
 optdepends=('capstan-effects-am2: DC Phase Linearizer, Vinyl, Dynamic Normalizer and the player'"'"'s own EQ')
 source=('capstan-dsp.c' 'capstan-dsp-plugin.h' 'capstan-remaster.c' 'plugin_eq_rbj.c' 'plugin_peq.c' 'plugin_crossfeed.c' 'plugin_limiter.c' 'LICENSE')
-sha256sums=('28b68f1a26984e30448bfcd62c2052e7fe600b14702afb48ecfa6829a4db487e'
+sha256sums=('e5834f096dad13eb02782bcbd9d429c6bf7de912fb443f65d08dee21e292170b'
             'c84b624cb06b09003d16fa24a47d7d7d61c6e8619499c4b212f6f1e800f34e81'
             '84672ada97d2673469b4721ba662c6ccaeb7c4a6ae5016e025ad741bcb3d0d0c'
             '33d348b39a2c71113b2d5e580256ad92642d80b54e5c74f325040bdf8cf862f1'

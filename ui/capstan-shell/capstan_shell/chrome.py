@@ -244,9 +244,6 @@ class ChromeApp:
         self.radio: dict[str, Any] = {}
         self._themes: list[str] | None = None
         self.np = NowPlaying()
-        self._stream_np: NowPlaying | None = None
-        self._stream_mon = None
-        self._stream_parent_mon = None
         self.hold = False
         self._brightness_live: int | None = None
         self._scale = 1.0
@@ -435,7 +432,6 @@ class ChromeApp:
                 GLib.idle_add(self._start_mpris)
             else:
                 self._start_mpris()
-            self._watch_stream()
 
             # Pre-create and pre-draw the shade after the first home/bar
             # frame so a swipe only maps an already-warmed surface.
@@ -482,52 +478,10 @@ class ChromeApp:
         return out
 
     def _active_np(self) -> NowPlaying:
-        """Active stream NowPlaying when capstan-stream takes precedence, else local MPRIS."""
-        snp = getattr(self, "_stream_np", None)
-        if snp is None:
-            return self.np
-        stream_playing = bool(getattr(snp, "playing", False) or getattr(snp, "status", "") == "Playing")
-        local_playing = bool(getattr(self.np, "playing", False) or getattr(self.np, "status", "") == "Playing")
-        if local_playing and not stream_playing:
-            return self.np
-        return snp
-
-    def _on_stream_file(self) -> None:
-        try:
-            from capstan_player import stream_status
-
-            st = stream_status.read()
-        except Exception:
-            st = None
-        new_np = st.to_now_playing() if (st is not None and st.active) else None
-        if new_np == getattr(self, "_stream_np", None):
-            return
-        self._stream_np = new_np
-        self._refresh_bar()
-        if self.aod_session is not None:
-            self._apply_aod(self.aod_session.set_playing(self._output_playing()))
-
-    def _watch_stream(self) -> None:
-        """Watch optional capstan-stream's stream.json so lock screen, AOD & status bar follow streams."""
-        try:
-            from capstan_player import stream_status
-            from capstan_ui.filewatch import DirFileWatcher
-        except Exception:
-            return
-        self._on_stream_file()
-        Gio = getattr(self, "_gio", None)
-        if Gio is None:
-            return
-        self._stream_watcher = DirFileWatcher(
-            stream_status.run_dir(),
-            (stream_status.status_path().name,),
-            self._on_stream_file,
-            gio=Gio,
-        )
-        self._stream_watcher.start()
+        return self.np
 
     def _output_playing(self) -> bool:
-        """True when active playback (stream or MPRIS) says playing."""
+        """True when active MPRIS playback says playing."""
         np = self._active_np()
         return bool(getattr(np, "playing", False) or getattr(np, "status", "") == "Playing")
 
@@ -561,16 +515,6 @@ class ChromeApp:
         busy = None
         if self.shade is not None:
             busy = getattr(self.shade.model, "busy_id", None)
-        stream_avail = False
-        cur_mode = "library"
-        try:
-            from capstan_ui import playermode
-
-            stream_avail = playermode.streaming_available()
-            if stream_avail:
-                cur_mode = str(playermode.load().get("mode") or "library")
-        except Exception:
-            pass
         return _shade().shade_from(
             audio=self._audio_map(),
             sound=self.sound,
@@ -579,8 +523,6 @@ class ChromeApp:
             themes=self._cached_themes(),
             confirm=conf,
             busy_id=busy,
-            player_mode=cur_mode,
-            streaming_available=stream_avail,
         )
 
     def _lock_state(self) -> LockState:
@@ -1198,39 +1140,8 @@ class ChromeApp:
         elif kind == "power":
             sysctl.power(str(value), confirm=True)
             self.close_shade()
-        elif kind == "mode":
-            self._switch_player_mode(str(value))
         elif kind == "settings":
             self._open_settings_from_shade(str(value) or "hub", rid)
-
-    def _switch_player_mode(self, mode: str) -> None:
-        """Switch between offline Library mode and online Streaming mode."""
-        want = "streaming" if str(mode) == "streaming" else "library"
-        try:
-            from capstan_ui import playermode
-
-            playermode.save(want)
-        except Exception:
-            pass
-        self.close_shade()
-        # Notify the player UI (and bring it forward if another app like Settings is focused).
-        def _notify() -> None:
-            try:
-                from capstan_shell import home as _home
-
-                _home._session_call(
-                    _home.PLAYER_BUS, _home.PLAYER_PATH, _home.PLAYER_IFACE,
-                    "OpenView", 1500, (want,),
-                )
-            except Exception:
-                pass
-            if want == "streaming":
-                try:
-                    sysctl.wifi_reconnect(timeout=30.0)
-                except Exception:
-                    pass
-
-        threading.Thread(target=_notify, name="capstan-mode-switch", daemon=True).start()
 
     def _open_settings_from_shade(self, page: str, rid: str | None = None) -> None:
         """Keep the shade up until the settings window has mapped, or we time out."""

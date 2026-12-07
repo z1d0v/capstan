@@ -423,7 +423,7 @@ class RealLibrary(unittest.TestCase):
 
 @unittest.skipUnless(TC, "needs aarch64 (natively, or CAPSTAN_AARCH64_CC and CAPSTAN_AARCH64_RUN)")
 class StreamCaller(unittest.TestCase):
-    """capstan-dsp started by capstan-stream: the stream's own track (CAPSTAN_DSP_TRACK*) and DSEE setting
+    """capstan-dsp started by a non-MPD caller: explicit track env (CAPSTAN_DSP_TRACK*) and DSEE override
     (CAPSTAN_DSP_SET) decide, never MPD's song or the local chain config's dsee key. The host, the plugin and the
     stand-in library, end to end (S32 in, S32 out on --stdout)."""
 

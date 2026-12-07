@@ -21,7 +21,7 @@ Arming (nothing per app): capstan_ui.style, which every GUI imports, calls arm()
 handler is installed the moment GTK 3 has been imported in the process. It stands down
 for the shell itself (its bar, shade and menus are the other end of this), for
 player-ui (capstan_player_ui.sheetctl has its own pull, tied into its sheet) and for any
-process that wired its own ShadePullGesture (capstan-stream-ui until it drops its copy).
+process that wired its own ShadePullGesture.
 CAPSTAN_TOP_SWIPE=0 turns it off. Once the handler knows it should stand down (the
 shell, the player after sheetctl is imported, or an app that wired its own gesture)
 it restores GTK's default event handling, so it is not left sitting in front of

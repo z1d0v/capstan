@@ -344,21 +344,17 @@ def hub_rows(
     about: Mapping[str, Any] | None = None,
     radio: Mapping[str, Any] | None = None,
     usb: Mapping[str, Any] | None = None,
-    stream: Mapping[str, Any] | None = None,
     home: Mapping[str, Any] | None = None,
 ) -> list[Row]:
     dsp = dsp or {}
     sound = ""
     if "bitperfect" in dsp:
         sound = "bit-perfect" if dsp.get("bitperfect") else "DSP on"
-    # Best-practice DAP grouping: Audio & Streaming -> Connectivity (Wireless, USB) ->
+    # Best-practice DAP grouping: Audio -> Connectivity (Wireless, USB) ->
     # Screen & Personalization (Display, Theme, Home screen) -> Device (Battery, Storage) -> About.
     rows = [
         Row("sound", "sound", kind="nav", value=sound, target="link:sound"),
     ]
-    if stream and stream.get("available"):
-        rows.append(Row("streaming", "streaming", kind="nav", value=streaming_summary(stream),
-                        target="streaming"))
     if radio_settings_enabled():
         from capstan_ui.device import has_any_radio
         if has_any_radio():
@@ -425,7 +421,7 @@ HOME_WIDGET_ROWS = (("nowplaying", "audio player"),)
 def home_rows(home: Mapping[str, Any] | None) -> list[Row]:
     """Home screen page: hideable widgets, then the startup option.
 
-    The Library / Streaming rows have no row: they are always on home so
+    The Library row has no row: it is always on home so
     the player stays reachable. Missing keys read as the defaults (widgets on, boot
     to player off). A theme with no home screen gets a read-only startup row
     (the player always opens) and a link to the theme page instead."""
@@ -1124,237 +1120,6 @@ def theme_options_rows(st: Any) -> list[Row]:
     return rows
 
 
-# --- streaming (capstan-stream) ---------------------------------------------
-# Service names are plain text, as the services write them (no brand logos).
-
-def _stream_view(st: Any) -> dict:
-    fn = getattr(st, "stream_view", None)
-    try:
-        return dict(fn()) if callable(fn) else {}
-    except Exception:  # noqa: BLE001  a half-built test state: no streaming rows
-        return {}
-
-
-def streaming_summary(view: Mapping[str, Any]) -> str:
-    """Hub value: the signed-in services ("TIDAL  ·  Qobuz"), "not signed in", or "" while unknown."""
-    from . import stream as S
-
-    srv = view.get("services")
-    if srv is None or not getattr(srv, "known", False):
-        return ""
-    names = [name for key, name in S.SERVICES if key in srv.signed_in]
-    return "  \u00b7  ".join(names) if names else "not signed in"
-
-
-def service_status_text(state: Any) -> str:
-    if state is None:
-        return "not signed in"
-    if state.error == "auth_expired":
-        return "sign-in expired"
-    if state.signed_in and state.offline:
-        return "signed in, offline"
-    if state.signed_in:
-        return "signed in"
-    if state.error == "config":
-        return "not set up"
-    return "not signed in"
-
-
-def streaming_rows(view: Mapping[str, Any]) -> list[Row]:
-    """One section per service, then capstan-stream's own DSEE setting when the
-    daemon has it (>= 0.8.0-3; an older daemon: no Sound section).
-
-    With the account call (>= 0.8.0-4) a service shows "Signed in as <name>",
-    its quality, Sign out, and for TIDAL a Sign in (device code). Without it
-    (older daemon) only the sign-in state from the services call, as 0.8.0-2."""
-    from . import stream as S
-    from .state_stream import DSEE_ACTIVE, DSEE_DETAIL, DSEE_LABEL
-
-    rows: list[Row] = []
-    srv = view.get("services")
-    account = view.get("account")
-    if srv is None or not getattr(srv, "known", False):
-        reason = getattr(srv, "reason", S.REASON_PENDING)
-        text = "checking streaming" if reason == S.REASON_PENDING else "streaming is not running"
-        rows.append(Row("stream-state", text, kind="note"))
-    elif account is not None:
-        for key, name in S.SERVICES:
-            rows.append(section(f"s-{key}", name))
-            rows.extend(_account_rows(key, account.get(key), view))
-    else:
-        for key, name in S.SERVICES:
-            rows.append(section(f"s-{key}", name))
-            rows.append(Row(f"stream-{key}", service_status_text(srv.get(key)), kind="value"))
-    if view.get("settings_known"):
-        rows.append(section("s-stream-sound", "sound"))
-        rows.append(Row("stream-dsee", DSEE_LABEL, kind="toggle", on=bool(view.get("dsee")),
-                        help="stream-dsee", detail=DSEE_DETAIL,
-                        status=DSEE_ACTIVE if view.get("dsee_active") else ""))
-    return rows
-
-
-def quality_label(q: str) -> str:
-    from . import stream as S
-
-    return dict(S.QUALITIES).get(q, "")
-
-
-def _account_rows(key: str, acct: Any, view: Mapping[str, Any]) -> list[Row]:
-    """One service with the account call: who is signed in, quality, sign in / out
-    (TIDAL: device code; Qobuz: e-mail and password form)."""
-    from .state_stream import quality_page
-
-    rows: list[Row] = []
-    signed = bool(acct is not None and acct.signed_in)
-    expired = bool(acct is not None and acct.error == "auth_expired")
-    login = acct.login if acct is not None else None
-    signing = bool(login is not None and login.active)
-    name = acct.display_name if acct is not None else ""
-    if signed and name and not expired:
-        label = "signed in as" if not acct.offline else "signed in as (offline)"
-        rows.append(Row(f"stream-{key}", label, kind="value", value=name))
-    elif signing and not signed:
-        rows.append(Row(f"stream-{key}", "signing in", kind="value"))
-    else:
-        rows.append(Row(f"stream-{key}", service_status_text(acct), kind="value",
-                        value=name if expired else ""))
-    q = (view.get("quality") or {}).get(key, "")
-    if signed and q:
-        rows.append(Row(f"stream-quality-{key}", "quality", kind="nav", value=quality_label(q),
-                        target=quality_page(key)))
-    if (not signed or expired) and not (acct is not None and acct.error == "config"):
-        rows.append(Row(f"stream-signin-{key}", "sign in", kind="action", selected=not signed))
-    if signed or expired:
-        rows.append(Row(f"stream-signout-{key}", "sign out", kind="action"))
-    return rows
-
-
-# What each quality means, as the services describe their tiers.
-QUALITY_DETAILS = {
-    "tidal": {"hi_res": "up to 24-bit 192 kHz", "cd": "16-bit 44.1 kHz", "lossy": "AAC 320 kbps"},
-    "qobuz": {"hi_res": "up to 24-bit 192 kHz", "cd": "16-bit 44.1 kHz", "lossy": "MP3 320 kbps"},
-}
-
-
-def stream_quality_rows(service: str, view: Mapping[str, Any]) -> list[Row]:
-    from . import stream as S
-
-    current = (view.get("quality") or {}).get(service, "")
-    if not current:
-        return [Row("stream-q-none", "quality is not available", kind="note")]
-    details = QUALITY_DETAILS.get(service, {})
-    return [Row(f"stream-q:{service}:{q}", f"{label}  \u00b7  {details.get(q, '')}".rstrip(" \u00b7"),
-                kind="choice", selected=(q == current))
-            for q, label in S.QUALITIES]
-
-
-SIGN_IN_ERRORS = {
-    "expired": "the code expired. Try again for a new one.",
-    "denied": "the sign-in was declined",
-    "auth": "TIDAL did not accept the sign-in",
-    "network": "no connection to TIDAL. Check Wi-Fi and try again.",
-    "unavailable": "TIDAL is not answering. Try again later.",
-    "config": "TIDAL sign-in is not set up on this player",
-}
-
-
-def countdown_text(seconds: int | None) -> str:
-    if seconds is None:
-        return "enter this code there"
-    m, s = divmod(max(0, int(seconds)), 60)
-    return f"enter this code there. It expires in {m}:{s:02d}."
-
-
-def stream_sign_in_rows(view: Mapping[str, Any]) -> list[Row]:
-    """TIDAL's device-code screen: the code to type on the phone, a countdown and
-    Cancel; then signing in, or what went wrong with Try again."""
-    sv = view.get("sign_in") or {}
-    phase = sv.get("phase", "idle")
-    cancel = Row("stream-login-cancel", "cancel", kind="action")
-    retry = Row("stream-login-retry", "try again", kind="action", selected=True)
-    if phase == "waiting":
-        uri = sv.get("uri") or "the TIDAL link page"
-        qr_url = (sv.get("uri_complete") or "").strip()
-        if qr_url and "://" not in qr_url:
-            qr_url = "https://" + qr_url
-        rows = [Row("stream-login-prompt", f"on your phone, scan or open {uri}" if qr_url else f"on your phone, open {uri}", kind="prompt")]
-        if qr_url:
-            rows.append(Row("stream-login-qr", "", kind="qr", value=qr_url))
-        rows.append(Row("stream-login-code", sv.get("user_code", ""), kind="passkey"))
-        rows.append(Row("stream-login-time", countdown_text(sv.get("remaining")), kind="note"))
-        rows.append(cancel)
-        return rows
-    if phase == "starting":
-        return [Row("stream-login-state", "getting a code", kind="note"), cancel]
-    if phase == "signing_in":
-        return [Row("stream-login-state", "signing in", kind="note"), cancel]
-    if phase == "signed_in":
-        return [Row("stream-login-state", "signed in", kind="note"),
-                Row("stream-login-close", "done", kind="action", selected=True)]
-    if phase == "expired":
-        return [Row("stream-login-state", SIGN_IN_ERRORS["expired"], kind="prompt"), cancel, retry]
-    if phase == "failed":
-        text = SIGN_IN_ERRORS.get(sv.get("error", ""), "the sign-in did not finish")
-        return [Row("stream-login-state", text, kind="prompt"), cancel, retry]
-    if phase == "cancelled":
-        return [Row("stream-login-state", "the sign-in was cancelled", kind="note"), cancel, retry]
-    if phase == "refused":
-        return [Row("stream-login-state", sv.get("note", ""), kind="prompt"),
-                Row("stream-login-close", "close", kind="action", selected=True)]
-    if phase == "unreachable":
-        return [Row("stream-login-state", sv.get("note", ""), kind="prompt"), cancel, retry]
-    return [Row("stream-login-state", "not signed in", kind="note"), cancel,
-            Row("stream-login-retry", "sign in", kind="action", selected=True)]
-
-
-QOBUZ_ERRORS = {
-    "auth": "Qobuz did not accept this email and password",
-    "network": "no connection to Qobuz. Check Wi-Fi and try again.",
-    "unavailable": "Qobuz is not answering. Try again later.",
-    "config": "Qobuz sign-in is not set up on this player",
-}
-
-
-def qobuz_sign_in_rows(view: Mapping[str, Any]) -> list[Row]:
-    """Qobuz's form: e-mail and a masked password (on-screen keyboard), Sign in and
-    Cancel; while the daemon signs in, only its state and Cancel. The typed text is
-    drawn from the state by the renderer, never put into a row."""
-    sv = view.get("sign_in_qobuz") or {}
-    phase = sv.get("phase", "idle")
-    cancel = Row("stream-login-cancel", "cancel", kind="action")
-    if phase in ("starting", "waiting", "signing_in"):
-        return [Row("stream-login-state", "signing in", kind="note"), cancel]
-    if phase == "signed_in":
-        return [Row("stream-login-state", "signed in", kind="note"),
-                Row("stream-login-close", "done", kind="action", selected=True)]
-    message = ""
-    if phase == "failed":
-        message = QOBUZ_ERRORS.get(sv.get("error", ""), "the sign-in did not finish")
-    elif phase == "cancelled":
-        message = "the sign-in was cancelled"
-    elif phase in ("refused", "unreachable"):
-        message = sv.get("note", "")
-    if sv.get("hint"):
-        message = sv["hint"]
-    rows = [Row("qobuz-email", "email", kind="field"), Row("qobuz-password", "password", kind="field")]
-    if message:
-        rows.append(Row("stream-login-state", message, kind="prompt"))
-    rows.append(Row("qobuz-signin-submit", "sign in", kind="action", selected=True))
-    rows.append(cancel)
-    return rows
-
-
-def stream_sign_out_rows(service: str, view: Mapping[str, Any]) -> list[Row]:
-    from . import stream as S
-
-    name = dict(S.SERVICES).get(service, service)
-    return [
-        Row("stream-signout-q", f"sign out of {name}? This removes its sign-in from the player.", kind="prompt"),
-        Row("stream-signout-cancel", "cancel", kind="action"),
-        Row(f"stream-signout-confirm-{service}", "sign out", kind="action", selected=True),
-    ]
-
-
 def rows_for(page: str, st: Any) -> list[Row]:
     """Rows for a page from a SettingsState-like object (system already has
     optimistic overrides applied)."""
@@ -1364,17 +1129,7 @@ def rows_for(page: str, st: Any) -> list[Row]:
     if page == HUB:
         return hub_rows(sys, dsp=st.dsp, theme_name=st.current_theme_name(), storage=st.storage,
                         about=st.about, radio=radio, usb=getattr(st, "effective_usb", lambda: {})(),
-                        stream=_stream_view(st), home=getattr(st, "home_prefs", None))
-    if page == "streaming":
-        return streaming_rows(_stream_view(st))
-    if page == "streaming/tidal/sign-in":
-        return stream_sign_in_rows(_stream_view(st))
-    if page == "streaming/qobuz/sign-in":
-        return qobuz_sign_in_rows(_stream_view(st))
-    if page.startswith("streaming/") and page.endswith("/quality"):
-        return stream_quality_rows(page.split("/")[1], _stream_view(st))
-    if page.startswith("streaming/") and page.endswith("/sign-out"):
-        return stream_sign_out_rows(page.split("/")[1], _stream_view(st))
+                        home=getattr(st, "home_prefs", None))
     if page == "display":
         return display_rows(sys, always_on=st.always_on_screen, display_available=st.display_available,
                             brightness_drag=st.brightness_drag, cover_match=getattr(st, "cover_match", None))

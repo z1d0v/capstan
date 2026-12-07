@@ -48,40 +48,6 @@ class PreviewPolishTests(unittest.TestCase):
         home_row = next(r for r in hub if r.id == "home")
         self.assertEqual((home_row.value, home_row.selected), ("starts in player", True))
 
-    def test_qobuz_signin_inputs_cursor_and_side_by_side_buttons_above_osk(self):
-        st = SettingsState(spawn=lambda fn: None)
-        st.page = "streaming/qobuz/sign-in"
-        st.qobuz_field = "email"
-        st._qobuz_email = ""
-        st.caret_on = True
-
-        rows = M.qobuz_sign_in_rows({"sign_in_qobuz": {"phase": "idle"}})
-        boxes = L.row_boxes(rows)
-        by_id = {r.id: rect for r, rect in boxes}
-        # Side-by-side Cancel (left) and Sign in (right), both comfortably above OSK (y < 760)
-        cancel_r = by_id["stream-login-cancel"]
-        submit_r = by_id["qobuz-signin-submit"]
-        self.assertAlmostEqual(cancel_r[1], submit_r[1], places=1)
-        self.assertLess(cancel_r[0], submit_r[0])
-        self.assertLess(submit_r[1] + submit_r[3], 760.0)
-
-        # Render with caret_on=True vs caret_on=False on empty field:
-        # caret must appear at tx (~LEFT0+20), NOT after placeholder "Email".
-        s_on = cairo.ImageSurface(cairo.FORMAT_ARGB32, 720, 1280)
-        R.draw_settings(cairo.Context(s_on), st, page="streaming/qobuz/sign-in")
-        st.caret_on = False
-        s_off = cairo.ImageSurface(cairo.FORMAT_ARGB32, 720, 1280)
-        R.draw_settings(cairo.Context(s_off), st, page="streaming/qobuz/sign-in")
-
-        er = by_id["qobuz-email"]
-        fx = float(L.LEFT0) if L.list_style() else er[0]
-        cy = er[1] + er[3] / 2.0
-        # Caret is at fx + 20 (differs between caret_on=True and False)
-        self.assertNotEqual(_pixel(s_on, fx + 20.5, cy), _pixel(s_off, fx + 20.5, cy))
-        # No caret drawn past the placeholder word "Email" (~fx + 90..140)
-        for dx in (90, 110, 130):
-            self.assertEqual(_pixel(s_on, fx + dx, cy), _pixel(s_off, fx + dx, cy))
-
     def test_washi_press_highlights_skip_non_buttons_and_list_actions_stay_flat(self):
         washi = REPO / "packages" / "capstan-theme-washi" / "theme"
         if not washi.is_dir():
@@ -90,7 +56,7 @@ class PreviewPolishTests(unittest.TestCase):
             style.retheme(theme.reload(washi))
             R._retheme()
             st = SettingsState(spawn=lambda fn: None)
-            st.page = "streaming"
+            st.page = "wireless/wifi"
             win = sapp.SettingsWindow.__new__(sapp.SettingsWindow)
             win.st = st
             win.scale = 1.0
@@ -99,23 +65,23 @@ class PreviewPolishTests(unittest.TestCase):
             win._press_rect = None
 
             # Non-buttons must not receive a shaded press box
-            for skip_rid in ("back", "help:stream-dsee", "field:qobuz-email", "qobuz-eye", "theme:washi"):
+            for skip_rid in ("back", "help:wifi", "field:wifi-pass", "wifi-eye", "theme:washi"):
                 win._press_begin(skip_rid, 100.0, 100.0)
                 self.assertIsNone(win._press_rid, f"{skip_rid} should not get a press wash")
 
-            # List-style non-form action row (e.g. Sign in inside Streaming card) must NOT paint a pad
-            rows = [M.Row("stream-signin-tidal", "sign in", kind="action", selected=True)]
-            win.st = SimpleNamespace(rows=lambda page=None: rows, page_scroll=0.0, page="streaming")
+            # List-style non-form action row (e.g. Scan inside Wi-Fi card) must NOT paint a pad
+            rows = [M.Row("wifi-scan", "scan", kind="action", selected=True)]
+            win.st = SimpleNamespace(rows=lambda page=None: rows, page_scroll=0.0, page="wireless/wifi")
             (_row, box), = L.row_boxes(rows)
-            win._press_rid, win._press_rect = "action:stream-signin-tidal", box
+            win._press_rid, win._press_rect = "action:wifi-scan", box
             surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 720, 1280)
             self.assertFalse(win._paint_pressed_pad(cairo.Context(surf)))
 
-            # Form action button (Sign in on Qobuz sign-in page) DOES paint its pressed button state
-            frows = [M.Row("qobuz-signin-submit", "sign in", kind="action", selected=True)]
-            win.st = SimpleNamespace(rows=lambda page=None: frows, page_scroll=0.0, page="streaming/qobuz/sign-in")
+            # Form action button (Join on Wi-Fi join page) DOES paint its pressed button state
+            frows = [M.Row("wifi-join", "join", kind="action", selected=True)]
+            win.st = SimpleNamespace(rows=lambda page=None: frows, page_scroll=0.0, page="wireless/wifi/join")
             (_frow, fbox), = L.row_boxes(frows)
-            win._press_rid, win._press_rect = "action:qobuz-signin-submit", fbox
+            win._press_rid, win._press_rect = "action:wifi-join", fbox
             self.assertTrue(win._paint_pressed_pad(cairo.Context(surf)))
         finally:
             style.retheme(theme.reload())

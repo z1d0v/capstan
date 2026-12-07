@@ -261,7 +261,7 @@ class InstantWakeTests(IdleStandbyTests):
             self.assertIsNotNone(fd)
             try:
                 self.assertFalse(m.drain_fd(fd))
-                (Path(td) / "capstan-stream").write_text("123\n", encoding="utf-8")
+                (Path(td) / "external-player").write_text("123\n", encoding="utf-8")
                 self.assertTrue(m.drain_fd(fd))
             finally:
                 import os

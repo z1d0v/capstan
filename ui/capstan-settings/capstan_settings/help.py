@@ -22,7 +22,7 @@ def help_title(topic: str) -> str:
             "home-library": "library stats", "home-nowplaying": "audio player",
             "boot-to-player": "open player at startup",
             "wifi": "wi-fi", "bluetooth": "bluetooth", "country": "country",
-            "auto-join": "auto-join", "stream-dsee": "DSEE Ultimate", "cover-match": "match background to cover"}.get(topic, "")
+            "auto-join": "auto-join", "cover-match": "match background to cover"}.get(topic, "")
 
 
 def help_body(topic: str, about: Mapping[str, Any] | None = None, *, wifi_join: bool = False, bt_pair: bool = False) -> str:
@@ -59,7 +59,7 @@ def help_body(topic: str, about: Mapping[str, Any] | None = None, *, wifi_join: 
             "Plays plain stereo PCM (44.1 to 192 kHz) through this device's low-power Cortex-M7 core "
             "while the screen is off. Between refills of its 32-second audio buffer, the main processors "
             "enter light sleep on battery for longer playback time.\n\n"
-            "Switches happen cleanly at the next track boundary and never alter DSD, streaming, "
+            "Switches happen cleanly at the next track boundary and never alter DSD, "
             "Bluetooth, or active sound effects."
         )
     if topic == "home-library":
@@ -79,11 +79,6 @@ def help_body(topic: str, about: Mapping[str, Any] | None = None, *, wifi_join: 
                     "change auto-join or forget it.")
         return ("Turns the Wi-Fi radio on or off. When it is on, nearby networks are listed with "
                 "their signal.")
-    if topic == "stream-dsee":
-        return ("DSEE Ultimate restores detail in TIDAL and Qobuz tracks at 44.1 or 48 kHz. Hi-res "
-                "tracks are never changed and stay bit-perfect.\n\n"
-                "A change applies from the next track. Streams use this switch, not the DSEE switch "
-                "on the Sound page, which is for your own tracks.")
     if topic == "auto-join":
         return "When this is on, the player rejoins the network when it is in range"
     if topic == "bluetooth":

@@ -256,8 +256,7 @@ def load_art(path: str, size: int, disk: bool = False) -> cairo.ImageSurface | N
         if key in _ART_CACHE:
             _ART_CACHE.move_to_end(key)
             return _ART_CACHE[key]
-    use_disk = disk and os.path.basename(path) != "stream-cover.jpg"
-    surf = _decode_art(path, size, use_disk)
+    surf = _decode_art(path, size, disk)
     _art_cache_put(key, surf)
     return surf
 
@@ -702,7 +701,6 @@ def _rows(cr, st: UIState) -> None:
         st.np,
         audio=getattr(st, "audio", None),
         sound=getattr(st, "sound", None),
-        stream=getattr(st, "stream", None),
     )
     vx = L.LEFT + L.ROW_KEY_W
     for i, (key, val) in enumerate(rows):
@@ -710,10 +708,7 @@ def _rows(cr, st: UIState) -> None:
         right = L.HEART[0] - 12 if i < 2 else L.RIGHT
         val = _fit(val, T.body, right - vx)
         _text(cr, L.LEFT, y, ui(key), T.body, DIM)
-        if key == "source" and val != EMPTY_VALUE:
-            _text(cr, vx, y, val, T.body, GOLD_TEXT, SEMI)
-        else:
-            _text(cr, vx, y, val, T.body, FG if val != EMPTY_VALUE else DIM)
+        _text(cr, vx, y, val, T.body, FG if val != EMPTY_VALUE else DIM)
     # No "DSP on" / "remaster DSD" line here: DSP state is shown on the
     # sound page, the home sound tile and the status bar, not on the player.
     enabled = st.has_track
@@ -755,53 +750,29 @@ def _stage_info(cr, st: UIState) -> None:
     side_w = float(L.RIGHT) - float(L.HEART[0]) + 12.0
     max_w = float(L.INNER_W) - 2.0 * side_w
     line = stage_format_line(st) if enabled else ""
-    svc_label = st.stream_label if enabled else ""
-    if line or svc_label:
+    if line:
         bsz = max(12, int(_T.body * 0.6))  # badge glyphs, drawn like an icon
-        badges: list[str] = []
-        if svc_label:
-            badges.append(svc_label)
-        if line and _hires(np):
-            badges.append("HR")
-        pill_ws = [_width(b, bsz, 600) + 12.0 for b in badges]
-        pill_gap = 8.0
-        pills_total = sum(pill_ws) + pill_gap * max(0, len(pill_ws) - 1)
-        gap = 10.0 if (line and pills_total > 0) else 0.0
-        t = _fit(line, _T.body, max(0.0, max_w - pills_total - gap)) if line else ""
+        hr = _hires(np)
+        badge_w = (_width("HR", bsz, 600) + 12.0) if hr else 0.0
+        gap = 10.0 if hr else 0.0
+        t = _fit(line, _T.body, max(0.0, max_w - badge_w - gap))
         tw = _width(t, _T.body) if t else 0.0
-        total_w = tw + (gap if t else 0.0) + pills_total
+        total_w = tw + (gap + badge_w if hr else 0.0)
         x0 = L.LEFT + (L.INNER_W - total_w) / 2
         y0 = float(L.ROW_Y)
-        cx = x0
-        # When streaming, draw the gold service badge first, then the gold format line, then HR pill.
-        if svc_label:
-            lh = L.stage_line_heights()[0]
-            bh = lh * 0.78
-            bw = pill_ws[0]
-            by = y0 + (lh - bh) / 2
-            draw_round_rect(cr, cx + 0.5, by + 0.5, bw - 1, bh - 1, max(2.0, RADIUS_SMALL / 4))
-            set_source(cr, GOLD)
-            cr.set_line_width(BORDER_THIN)
-            cr.stroke()
-            th = text_size(svc_label, bsz)[1]
-            _text(cr, cx + (bw - _width(svc_label, bsz, 600)) / 2, by + (bh - th) / 2, svc_label, bsz, GOLD_TEXT, 600)
-            cx += bw + (gap if t else (pill_gap if len(badges) > 1 else 0.0))
         if t:
-            _text(cr, cx, y0, t, _T.body, GOLD_TEXT)
-            cx += tw + (gap if (len(badges) > (1 if svc_label else 0)) else 0.0)
-        hr_idx = 1 if svc_label else 0
-        if len(badges) > hr_idx:
-            badge = badges[hr_idx]
-            bw = pill_ws[hr_idx]
+            _text(cr, x0, y0, t, _T.body, GOLD_TEXT)
+        if hr:
+            cx = x0 + tw + gap
             lh = L.stage_line_heights()[0]
             bh = lh * 0.78
             by = y0 + (lh - bh) / 2
-            draw_round_rect(cr, cx + 0.5, by + 0.5, bw - 1, bh - 1, max(2.0, RADIUS_SMALL / 4))
+            draw_round_rect(cr, cx + 0.5, by + 0.5, badge_w - 1, bh - 1, max(2.0, RADIUS_SMALL / 4))
             set_source(cr, GOLD)
             cr.set_line_width(BORDER_THIN)
             cr.stroke()
-            th = text_size(badge, bsz)[1]
-            _text(cr, cx + (bw - _width(badge, bsz, 600)) / 2, by + (bh - th) / 2, badge, bsz, GOLD_TEXT, 600)
+            th = text_size("HR", bsz)[1]
+            _text(cr, cx + (badge_w - _width("HR", bsz, 600)) / 2, by + (bh - th) / 2, "HR", bsz, GOLD_TEXT, 600)
     _fmt_h, title_h, body_h = L.stage_line_heights()
     y = float(L.STAGE_TEXT_Y)
     width = float(L.INNER_W)
@@ -810,12 +781,11 @@ def _stage_info(cr, st: UIState) -> None:
         ga, gb = L._stage_line_gap()
         _centred(cr, y + title_h + 6.0 + ga, np.artist or EMPTY_VALUE, _T.body, DIM, light, width)
         _centred(cr, y + title_h + 6.0 + ga + body_h + 2.0 + gb, np.display_album or "", _T.body, DIM, light, width)
-    if not getattr(st.stream, "active", False):
-        hx, hy, hw, hh = L.HEART
-        _heart(cr, hx + (hw - L.ICON) / 2, hy + (hh - L.ICON) / 2 + 1, L.ICON,
-               filled=st.favorite and enabled, color=(GOLD if st.favorite and enabled else (DIM if enabled else DIM)))
-        px, py, pw, ph = L.PLUS
-        _plus(cr, px + pw / 2, py + ph / 2, 26, DIM)
+    hx, hy, hw, hh = L.HEART
+    _heart(cr, hx + (hw - L.ICON) / 2, hy + (hh - L.ICON) / 2 + 1, L.ICON,
+           filled=st.favorite and enabled, color=(GOLD if st.favorite and enabled else (DIM if enabled else DIM)))
+    px, py, pw, ph = L.PLUS
+    _plus(cr, px + pw / 2, py + ph / 2, 26, DIM)
 
 
 def _box_frame(cr) -> None:
@@ -1187,14 +1157,13 @@ def _draw_seek_knob(cr, st: UIState) -> None:
     np = st.np
     _hline(cr, L.LEFT, L.SEEK_Y, L.INNER_W, DARK_BAR, 1.0, 2)
     if st.has_track and np.duration_s:
-        dragging = bool(getattr(st, "seek_dragging", False)) and not getattr(st.stream, "active", False)
+        dragging = bool(getattr(st, "seek_dragging", False))
         frac = getattr(st, "seek_frac", None)
         p = max(0.0, min(1.0, float(frac) if (dragging and frac is not None) else (np.position_s / np.duration_s)))
         pos_s = p * np.duration_s
         px = L.LEFT + L.INNER_W * p
         _hline(cr, L.LEFT, L.SEEK_Y, max(1.0, L.INNER_W * p), GOLD if dragging else FG, 1.0, 2)
-        if not getattr(st.stream, "active", False):
-            paint_slider_knob(cr, px, L.SEEK_Y + 1, radius=9.0, color=FG, dragging=dragging, halo_color=GOLD)
+        paint_slider_knob(cr, px, L.SEEK_Y + 1, radius=9.0, color=FG, dragging=dragging, halo_color=GOLD)
         el, rem = fmt_time(pos_s), "-" + fmt_time(max(0.0, np.duration_s - pos_s))
     else:
         el, rem = EMPTY_VALUE, EMPTY_VALUE
@@ -1591,32 +1560,6 @@ def draw_home_indicator(cr) -> None:
     _draw(cr)
 
 
-def draw_player_stream_badge(cr, st: UIState) -> None:
-    """Subtle centered top-bar indicator on the full-screen player while streaming."""
-    if not getattr(st.stream, "active", False):
-        return
-    svc = str(getattr(st.stream, "service_label", "") or "").strip().upper()
-    label = f"STREAMING · {svc}" if svc else "STREAMING"
-    _x, y, _w, h = L.PLAYER_DOWN
-    cy = y + h / 2.0
-    size = max(14, int(T.small) - 2)
-    tw, th = text_size(label, size, bold=True)
-    pw = tw + 26.0
-    ph = max(32.0, th + 12.0)
-    px = (L.W - pw) / 2.0
-    py = cy - ph / 2.0
-    cr.save()
-    draw_round_rect(cr, px, py, pw, ph, ph / 2.0)
-    set_source(cr, GOLD, 0.16)
-    cr.fill()
-    draw_round_rect(cr, px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, ph / 2.0)
-    set_source(cr, GOLD, 0.55)
-    cr.set_line_width(BORDER_THIN)
-    cr.stroke()
-    _text(cr, px + (pw - tw) / 2.0, py + (ph - th) / 2.0, label, size, GOLD_TEXT, SEMI)
-    cr.restore()
-
-
 def draw_player_down(cr) -> None:
     """Down chevron on the full-screen player ([layout] player_navbar = false):
     tap (or swipe down) for the album page with the dock and mini bar."""
@@ -1746,7 +1689,6 @@ def _draw_screen(cr, st: UIState) -> None:
         draw_dock(cr, st.nav.screen)
     elif L.player_full_screen(st) and not st.nav.overlay:
         draw_player_down(cr)
-        draw_player_stream_badge(cr, st)
     draw_home_indicator(cr)
     if getattr(st, "help_topic", ""):
         from .render_help import draw_help_sheet
@@ -1770,7 +1712,6 @@ def player_frame_key(st: UIState) -> tuple:
         layout = ("toggle", 0)
     nav = st.nav
     np = getattr(st, "np", None)
-    stream = getattr(st, "stream", None)
     return (
         tid,
         layout,
@@ -1784,8 +1725,6 @@ def player_frame_key(st: UIState) -> tuple:
         getattr(np, "format", None) if np is not None else None,
         getattr(np, "sample_rate", None) if np is not None else None,
         getattr(np, "status", None) if np is not None else None,
-        bool(getattr(stream, "active", False)),
-        getattr(stream, "service_label", "") if stream is not None else "",
         bool(getattr(st, "favorite", False)),
         _cover_token(st),
         _library_token(st),

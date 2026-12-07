@@ -87,7 +87,7 @@ class GestureTests(unittest.TestCase):
         self.assertTrue(self.g.took)
 
     def test_later_upward_moves_stay_consumed(self):
-        """Apps that wire the gesture themselves (stream-ui) ask move() on every motion."""
+        """Apps that wire the gesture themselves ask move() on every motion."""
         self.g.press(360, 90)
         self.assertTrue(self.g.move(360, 80))          # first move past ENGAGE_PX up: swallows
         self.assertTrue(self.g.took)
@@ -157,7 +157,7 @@ class GestureTests(unittest.TestCase):
         self.assertFalse(gone.press(360, 20))
 
     def test_the_api_of_the_copies(self):
-        """capstan-settings and capstan-stream-ui had press / move / release / cancel / on / candidate."""
+        """capstan-settings had press / move / release / cancel / on / candidate."""
         for name in ("press", "move", "release", "cancel"):
             self.assertTrue(callable(getattr(SP.ShadePullGesture, name)))
         g = SP.ShadePullGesture()

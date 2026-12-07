@@ -1,33 +1,18 @@
 """Shared cover-art cache key and thread-safe LRU container.
 
 Library covers are content-addressed and immutable, so their cache key is
-``(path, size)`` with zero filesystem syscalls per draw frame. Mutable in-place
-art files such as ``stream-cover.jpg`` stat for ``(mtime_ns, st_size)`` so
-track transitions never display stale artwork.
+``(path, size)`` with zero filesystem syscalls per draw frame.
 """
 from __future__ import annotations
 
-import os
 import threading
 from collections import OrderedDict
 from typing import Any
 
 
-def is_mutable_art(path: str) -> bool:
-    """True for cover paths that are overwritten in place at the same filename."""
-    return bool(path) and path.endswith("stream-cover.jpg")
-
-
 def art_cache_key(path: str, size: int) -> tuple:
     """Return the cache key for *(path, size)* with zero stat() on immutable covers."""
-    sz = int(size)
-    if is_mutable_art(path):
-        try:
-            st = os.stat(path)
-            return (path, sz, st.st_mtime_ns, st.st_size)
-        except OSError:
-            return (path, sz, 0, 0)
-    return (path, sz)
+    return (path, int(size))
 
 
 class ArtCache:

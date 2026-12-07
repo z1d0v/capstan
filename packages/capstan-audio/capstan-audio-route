@@ -783,8 +783,6 @@ def load_idle_standby_s(path=None):
 
 def alsa_playback_active(proc_asound="/proc/asound"):
     """True if any ALSA playback substream is currently RUNNING, PREPARED, or DRAINING."""
-    import glob
-
     for p in glob.glob(os.path.join(proc_asound, "*", "pcm*p", "sub*", "status")):
         try:
             with open(p) as f:
@@ -1087,47 +1085,6 @@ def mpd_pause_if_playing(reason, client=None):
         return "unavailable"
 
 
-def stream_pause_if_playing(reason, status_glob="/run/user/*/capstan-stream/stream.json"):
-    """Best-effort pause for an active capstan-stream daemon on headphone unplug.
-
-    Never raises or blocks routing (250 ms socket timeout). No-op if capstan-stream
-    is not installed or not actively playing.
-    """
-    for st_path in glob.glob(status_glob):
-        try:
-            with open(st_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict) or not data.get("active"):
-                continue
-            if str(data.get("state") or "").lower() not in ("playing", "buffering"):
-                continue
-            pid = int(data.get("pid") or 0)
-            if pid <= 0:
-                continue
-            try:
-                os.kill(pid, 0)
-            except PermissionError:
-                pass
-            except OSError:
-                continue
-            sock_path = os.path.join(os.path.dirname(st_path), "stream.sock")
-            if not os.path.exists(sock_path):
-                continue
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(0.25)
-                s.connect(sock_path)
-                s.sendall(b'{"cmd":"pause"}\n')
-                try:
-                    s.recv(512)
-                except OSError:
-                    pass
-            log(f"capstan-stream paused ({reason})")
-            return "paused"
-        except (OSError, ValueError, TypeError):
-            continue
-    return "not-playing"
-
-
 def bt_ui_to_raw(n):
     """UI 0..120 -> AVRCP 0..127."""
     return int(round(max(VOL_MIN, min(VOL_MAX, int(n))) * BT_RAW_MAX / VOL_MAX))
@@ -1381,8 +1338,6 @@ class Router:
             # Live output going away: pause the player first, so it does not sit in 'play' writing to a closed
             # output (17 Nov 2026: stuck at 0:36 with the pause icon after an unplug). No resume on plug-in.
             mpd_pause_if_playing(f"{self.route} -> {want}, {reason}")
-            if not self.bt and not bt_connected_pcm(read_bt_status()):
-                stream_pause_if_playing(f"{self.route} -> {want}, {reason}")
         idle = False
         self.standby = False
         self.idle_since = None

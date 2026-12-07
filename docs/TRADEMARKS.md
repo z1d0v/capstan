@@ -1,7 +1,7 @@
 # Trademarks
 
 Capstan is an independent, unofficial open-source community project. It is not affiliated with, endorsed by,
-or sponsored by Sony Group Corporation, TIDAL, Qobuz, or Omarchy.
+or sponsored by Sony Group Corporation or Omarchy.
 
 ## Nominative Hardware & Interoperability References
 
@@ -11,7 +11,6 @@ identify compatible hardware, codecs, or optional user-supplied services:
 - **Sony Group Corporation:** Sony, Walkman, NW-WM1AM2, NW-WM1ZM2, S-Master HX, DSEE Ultimate, Vinyl Processor,
   DC Phase Linearizer, and LDAC.
 - **Japan Audio Society:** Hi-Res Audio (Capstan ships only an original minimalist "HR" badge, never the JAS logo).
-- **TIDAL / Qobuz:** Referenced only for optional integration with the standalone `capstan-stream` companion app.
 - **Bluetooth SIG / Wi-Fi Alliance:** Bluetooth, Wi-Fi.
 
 ## No Third-Party Logos or Proprietary Artwork

@@ -781,41 +781,14 @@ def mpd_state():
     return None
 
 
-def stream_state(status_glob="/run/user/*/capstan-stream/stream.json"):
-    """Return 'play' or 'pause' if an active capstan-stream daemon is running, else None."""
-    for st_path in glob.glob(status_glob):
-        try:
-            with open(st_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict) or not data.get("active"):
-                continue
-            pid = int(data.get("pid") or 0)
-            if pid <= 0:
-                continue
-            try:
-                os.kill(pid, 0)
-            except PermissionError:
-                pass
-            except OSError:
-                continue
-            st = str(data.get("state") or "").lower()
-            if st in ("playing", "buffering"):
-                return "play"
-            if st == "paused":
-                return "pause"
-        except (OSError, ValueError, TypeError):
-            continue
-    return None
-
-
 def play_pause_kind():
     """Map a play/pause key to an OSD kind.
 
-    The key is a toggle. Check an active capstan-stream daemon first, then MPD,
-    and report the *intended* resulting state (play -> pause, pause/stop -> play).
-    If neither can be queried, report 'play' and leave the OSD to show a generic cue.
+    The key is a toggle: query MPD and report the *intended* resulting state
+    (play -> pause, pause/stop -> play). If MPD cannot be queried, report 'play'
+    and leave the OSD to show a generic cue.
     """
-    st = stream_state() or mpd_state()
+    st = mpd_state()
     if st == "play":
         return "pause"
     if st in ("pause", "stop"):

@@ -9,7 +9,7 @@ class HitsMixin:
         """Return 'home', 'redraw', 'player-sound', or ''."""
         if not rid:
             return ""
-        for step in (self._hit_nav, self._hit_stream, self._hit_settings, self._hit_search, self._hit_theme, self._hit_bt, self._hit_wifi):
+        for step in (self._hit_nav, self._hit_settings, self._hit_search, self._hit_theme, self._hit_bt, self._hit_wifi):
             out = step(rid)
             if out is not None:
                 return out
@@ -41,54 +41,8 @@ class HitsMixin:
             self.push(target)
             return "redraw"
 
-    def _hit_stream(self, rid: str) -> str | None:
-        """Streaming accounts and quality (capstan-stream >= 0.8.0-4). None = not this group's tap."""
-        from .state_stream import service_of_page
-
-        if rid in ("field:qobuz-email", "field:qobuz-password"):
-            self.qobuz_focus(rid.split("-", 1)[1])
-            return "redraw"
-        if rid == "qobuz-eye":
-            self.toggle_qobuz_show_password()
-            return "redraw"
-        if rid == "action:qobuz-signin-submit":
-            self.submit_qobuz_sign_in()
-            return "redraw"
-        if not rid.startswith(("action:stream-", "choice:stream-q:")):
-            return None
-        if rid.startswith("choice:stream-q:"):
-            parts = rid.split(":")
-            if len(parts) == 4:
-                self.set_stream_quality(parts[2], parts[3])
-            return "redraw"
-        what = rid.split(":", 1)[1]
-        if what == "stream-signin-tidal":
-            self.start_stream_login("tidal")
-        elif what == "stream-signin-qobuz":
-            self.open_qobuz_sign_in()
-        elif what == "stream-login-retry":
-            self.start_stream_login("tidal", retry=True)
-        elif what == "stream-login-cancel":
-            self.cancel_stream_login()
-        elif what == "stream-login-close":
-            self.go_back()
-        elif what == "stream-signout-cancel":
-            self.go_back()
-        elif what.startswith("stream-signout-confirm-"):
-            service = what.rsplit("-", 1)[1]
-            if service == service_of_page(self.page):
-                self.confirm_stream_sign_out(service)
-        elif what.startswith("stream-signout-"):
-            self.open_stream_sign_out(what.rsplit("-", 1)[1])
-        else:
-            return ""
-        return "redraw"
-
     def _hit_settings(self, rid: str) -> str | None:
         """Display, home, battery, radio and USB switches and the timeout choice. None = not this group's tap."""
-        if rid == "toggle:stream-dsee":
-            self.toggle_stream_dsee()
-            return "redraw"
         if rid == "toggle:always-on":
             self.toggle_always_on()
             return "redraw"

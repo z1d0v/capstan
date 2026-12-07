@@ -30,7 +30,7 @@
 #          same route skips the DSD policy subprocess (~0.5 s), so the hold lasts about as long as the DAC power-up.
 pkgname=capstan-audio
 pkgver=0.7.0
-pkgrel=9
+pkgrel=10
 pkgdesc="Capstan audio: jack-aware routing and volume daemon, CXD3778GF DAC table loader, MPD outputs and DSP restore (NW-WM1AM2 / WM1ZM2)"
 arch=('any')
 license=('MIT')
@@ -41,7 +41,7 @@ source=('capstan-audio-route' 'capstan-audio-route.service' 'capstan-audio.tmpfi
         'capstan-dac-tables' 'capstan-dac-tables.service' 'capstan-dac-tables.default' 'sudoers'
         'asound.conf' 'ucm-imx-audio-cxd3778gf.conf' 'ucm-HiFi.conf' 'mpd-outputs.conf'
         'capstan-dsp-restore.service' '81-capstan-audio-user.preset' 'audio.conf' 'aloop-618.conf' 'LICENSE')
-sha256sums=('30069282c901c57334fbea54ab2bad7765533024c0e59c8e9f5af59726fc5ae2'
+sha256sums=('2fb9dcb0453b12a5a1435e5aa9abbef884bdd42b3ecbf4179d7ebcea1af2ce48'
             '1c85ff601f33ff7f96a10c3598dbc1d95e3fc6e211beaf4ae899c33b16b2b609'
             '084f38ea3052e73cb9ef907d589294eaef851ed75a6874536845f9879858cb95'
             '64098cdc3b094db2b1a97291928e058029972d0a2d9eed9aa1902212f860103c'
@@ -56,7 +56,7 @@ sha256sums=('30069282c901c57334fbea54ab2bad7765533024c0e59c8e9f5af59726fc5ae2'
             '0329408811590d8c2aef8448f7f7dd4bf7c46ef1a6678a2e964d50e47fb1615f'
             '25c4b47337d1e0865f34b79cf32857b612e22366904f9c31a9e14fd48b4727f8'
             '500aecfae7535ef949be4f15f5b69d86df4b93bf4c68e193e242f04613cc6e75'
-            'cfad1638aedf62f7fbe802e21bbff195668ed51b47369a9362f5667a21ba9cce'
+            'e861b62b4dba43217592a0e106042c5ebaa1c65d7d8feb4d1cb991c555df161a'
             '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968')
 
 package() {

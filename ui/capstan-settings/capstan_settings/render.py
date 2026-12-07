@@ -245,7 +245,7 @@ def _list() -> bool:
 
 # Value texts that are words (sentence-cased in list style). Network names, addresses
 # and other device-supplied values are never touched.
-_CAP_NAV_VALUE_IDS = {"sound", "wireless", "usb", "wifi", "bluetooth", "streaming", "home"}
+_CAP_NAV_VALUE_IDS = {"sound", "wireless", "usb", "wifi", "bluetooth", "home"}
 _CAP_VALUE_IDS = {"state", "health", "boot-to-player", "wifi-security", "bt-kind", "wifi-signal", "wifi-band"}
 
 
@@ -439,13 +439,6 @@ def _field_display(state, row) -> tuple[str, str, bool]:
         else:
             shown = "•" * len(secret)
         return shown, "PIN", focused
-    if rid in ("qobuz-email", "qobuz-password"):
-        focused = (getattr(state, "qobuz_field", "") or "") == rid.split("-", 1)[1]
-        if rid == "qobuz-email":
-            return str(getattr(state, "_qobuz_email", "") or ""), _hint("email"), focused
-        secret = str(getattr(state, "_qobuz_pw", "") or "")
-        shown = secret if getattr(state, "qobuz_show_password", False) else "\u2022" * len(secret)
-        return shown, _hint("password"), focused
     focused = (getattr(state, "wifi_field", "") or "") == ("psk" if rid == "wifi-psk" else "ssid")
     if rid == "wifi-ssid":
         text = str(getattr(state, "wifi_other_ssid", "") or "")
@@ -945,17 +938,6 @@ def _row_passkey(cr, row, rect, texts: list[str], c: _RowCtx) -> None:
     _show(cr, x + (w - tw) / 2, y + (h - th) / 2, label, T.display, _C("text"), bold=True)
 
 
-def _row_qr(cr, row, rect, texts: list[str], c: _RowCtx) -> None:
-    from capstan_ui.qrcode import paint_qr
-
-    x, y, w, h = rect
-    url = (getattr(row, "value", "") or "").strip()
-    if not url:
-        return
-    sz = min(float(w), float(h) - 16.0)
-    paint_qr(cr, x + (w - sz) / 2.0, y + (h - sz) / 2.0, sz, url)
-
-
 def _row_bt_dev(cr, row, rect, texts: list[str], c: _RowCtx) -> None:
     x, y, w, h = rect
     value_r = c.value_r
@@ -999,7 +981,7 @@ def _row_field(cr, row, rect, texts: list[str], c: _RowCtx) -> None:
         x, w = float(L.LEFT0), float(L.INNER0)
         rect = (x, y, w, h)
     _paint_input_box(cr, rect, focused=focused, listed=listed)
-    eye = row.id in ("wifi-psk", "bt-pin", "qobuz-password")
+    eye = row.id in ("wifi-psk", "bt-pin")
     right_lim = (L.field_eye_rect(rect)[0] - 8) if eye else (x + w - 16)
     tx = x + 20.0
     wt = int(T.body_weight)
@@ -1012,13 +994,10 @@ def _row_field(cr, row, rect, texts: list[str], c: _RowCtx) -> None:
             lh = text_size("Ag", T.title, weight=wt)[1]
             tw = _show(cr, tx, y + (h - lh) / 2.0, text, T.title, _C("text"), weight=wt)[0]
             # Never append the raw passphrase; bullets or the visible name are fine.
-            # The Qobuz e-mail is personal data too: only bullets go into the text list.
-            secret_field = row.id in ("wifi-psk", "bt-pin", "qobuz-password", "qobuz-email")
+            secret_field = row.id in ("wifi-psk", "bt-pin")
             shown_secret = (
                 (row.id == "wifi-psk" and getattr(state, "wifi_show_psk", True))
                 or (row.id == "bt-pin" and getattr(state, "bt_show_pin", True))
-                or (row.id == "qobuz-password" and getattr(state, "qobuz_show_password", False))
-                or row.id == "qobuz-email"
             )
             if not secret_field or not shown_secret:
                 texts.append(text)
@@ -1039,7 +1018,6 @@ def _row_field(cr, row, rect, texts: list[str], c: _RowCtx) -> None:
         ex, ey, ew, eh = L.field_eye_rect(rect)
         visible = (
             getattr(state, "bt_show_pin", True) if row.id == "bt-pin"
-            else getattr(state, "qobuz_show_password", False) if row.id == "qobuz-password"
             else getattr(state, "wifi_show_psk", True)
         )
         icon = "eye" if visible else "eye_off"
@@ -1054,7 +1032,7 @@ def _row_action(cr, row, rect, texts: list[str], c: _RowCtx) -> None:
     disabled = bool(getattr(row, "disabled", False))
     label = _label(row)   # sentence case in every theme (0.8.0)
     if L.form_action_row(row):
-        # Consistent form buttons (Sign in / Cancel / Try again / Join / Pair):
+        # Consistent form buttons (Cancel / Join / Pair / Forget):
         # matches Theme's Options (outlined) + Apply (primary accent fill).
         draw_theme_pad(cr, rect, label, primary=bool(row.selected), disabled=disabled)
     elif listed:
@@ -1276,9 +1254,6 @@ def _draw_row(cr, row, rect, texts: list[str], *, flash: bool = False, query: st
         return
     if row.kind == "passkey":
         _row_passkey(cr, row, rect, texts, c)
-        return
-    if row.kind == "qr":
-        _row_qr(cr, row, rect, texts, c)
         return
     if row.kind == "bt-dev":
         _row_bt_dev(cr, row, rect, texts, c)
@@ -1909,13 +1884,9 @@ def settings_frame_key(state, *, battery: str | None = None, page: str | None = 
         getattr(state, "bt_show_pin", None) if is_current else None,
         getattr(state, "bt_field", None) if is_current else None,
         len(getattr(state, "_bt_pin", "") or "") if is_current else None,
-        getattr(state, "qobuz_field", None) if is_current else None,
-        getattr(state, "qobuz_show_password", None) if is_current else None,
-        len(getattr(state, "_qobuz_pw", "") or "") if is_current else None,
-        hash(getattr(state, "_qobuz_email", "") or "") if is_current else None,
         (bool(getattr(state, "caret_on", True))
          if is_current and (getattr(state, "search_focused", False) or getattr(state, "wifi_field", "")
-                            or getattr(state, "bt_field", "") or getattr(state, "qobuz_field", ""))
+                            or getattr(state, "bt_field", ""))
          else None),
         ((state.pending_action_label(), int(getattr(state, "pulse_phase", 0)) % 6)
          if is_current and hasattr(state, "pending_action_label") and state.pending_action_label()
