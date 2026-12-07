@@ -46,9 +46,39 @@ class TestLowpowerBatteryRows(unittest.TestCase):
         self.assertFalse(row.on)
         self.assertEqual(row.help, "lowpower")
 
-        rows_on = battery_rows(self.BASE_SYS, lowpower={"mode": "screen-off", "available": True})
+        rows_on = battery_rows(self.BASE_SYS, lowpower={"mode": "screen-off", "available": True, "sleep_s": 20})
         row_on = next(r for r in rows_on if r.id == "lowpower")
         self.assertTrue(row_on.on)
+        self.assertIn("light sleep", row_on.detail)
+
+    def test_status_badge_and_m7_drain_row(self):
+        rows_act = battery_rows(
+            self.BASE_SYS,
+            lowpower={"mode": "screen-off", "available": True, "active": True, "sleep_s": 20},
+            drain={"discharging": {"samples": 2, "avg_ma": 80.0, "screen_off_avg_ma": 90.0, "lowpower_avg_ma": 55.0}},
+        )
+        lp_row = next(r for r in rows_act if r.id == "lowpower")
+        self.assertEqual(lp_row.status, "active")
+        m7_drain = next(r for r in rows_act if r.id == "drain-lowpower")
+        self.assertEqual(m7_drain.label, "screen off (M7)")
+        self.assertEqual(m7_drain.value, "55 mA")
+
+        rows_dsp = battery_rows(
+            self.BASE_SYS,
+            lowpower={
+                "mode": "screen-off",
+                "available": True,
+                "active": False,
+                "reason": "DSP path in use (effects on)",
+            },
+        )
+        self.assertEqual(next(r for r in rows_dsp if r.id == "lowpower").status, "bypassed (effects)")
+
+        rows_pend = battery_rows(
+            self.BASE_SYS,
+            lowpower={"mode": "screen-off", "available": True, "active": False, "pending": "lowpower"},
+        )
+        self.assertEqual(next(r for r in rows_pend if r.id == "lowpower").status, "next track")
 
 
 class TestLowpowerState(unittest.TestCase):
@@ -130,7 +160,28 @@ class TestLowpowerState(unittest.TestCase):
         self.assertEqual(help_mod.help_title("lowpower"), "low-power audio")
         body = help_mod.help_body("lowpower")
         self.assertIn("Cortex-M7", body)
+        self.assertIn("light sleep", body)
         self.assertIn("track boundary", body)
+
+    def test_optimistic_toggle_visible_before_worker_finishes(self):
+        pending_jobs = []
+        runner = FakeRunner(lambda argv: (0, json.dumps({
+            "ok": True,
+            "lowpower": {"mode": "screen-off", "available": True},
+        })))
+        st = SettingsState(
+            system={"battery_pct": 75, "charging": False, "plugged": False},
+            sys_runner=runner,
+            spawn=pending_jobs.append,
+            idle_add=lambda fn: fn(),
+        )
+        st.apply_lowpower({"mode": "off", "available": True})
+        st.nav = ["hub", "battery"]
+        self.assertFalse(next(r for r in st.rows() if r.id == "lowpower").on)
+        st.handle_hit("toggle:lowpower")
+        # Before the async worker runs, rows() must already reflect the optimistic ON override.
+        self.assertTrue(next(r for r in st.rows() if r.id == "lowpower").on)
+        self.assertEqual(len(pending_jobs), 1)
 
 
 class TestLowpowerDeepLink(unittest.TestCase):

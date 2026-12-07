@@ -46,6 +46,8 @@ class DataMixin:
                 self._drain_busy = False
                 if data:
                     self.apply_battery_drain(data)
+                    if self.writes is not None:
+                        self.writes.on_change()
                 return False
 
             if self.idle_add is None:

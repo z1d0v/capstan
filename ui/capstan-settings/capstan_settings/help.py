@@ -57,9 +57,10 @@ def help_body(topic: str, about: Mapping[str, Any] | None = None, *, wifi_join: 
     if topic == "lowpower":
         return (
             "Plays plain stereo PCM (44.1 to 192 kHz) through this device's low-power Cortex-M7 core "
-            "while the screen is off, letting the main processors idle for longer battery life.\n\n"
-            "Switches happen cleanly at the next track boundary and never alter DSD or active sound "
-            "effects."
+            "while the screen is off. Between refills of its 32-second audio buffer, the main processors "
+            "enter light sleep on battery for longer playback time.\n\n"
+            "Switches happen cleanly at the next track boundary and never alter DSD, streaming, "
+            "Bluetooth, or active sound effects."
         )
     if topic == "home-library":
         return ("The library tile shows album, track and artist counts on the home screen. "

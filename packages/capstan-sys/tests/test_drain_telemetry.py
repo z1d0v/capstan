@@ -58,6 +58,18 @@ class DrainTelemetryTests(unittest.TestCase):
         dl.reset()
         self.assertEqual(dl.summary()["samples"], 0)
 
+    def test_drain_logger_splits_m7_lowpower_vs_a53_screen_off(self):
+        dl = cs.DrainLogger(maxlen=10)
+        # 180 s screen off on A53 at 120 mA (-6000 uAh)
+        dl.record(1000.0, 180.0, -6000, 4000, 80, False, False, lowpower=False)
+        # 180 s screen off on Cortex-M7 LPA at 60 mA (-3000 uAh)
+        dl.record(1180.0, 180.0, -3000, 4000, 79, False, False, lowpower=True)
+        s = dl.summary(full_uah=3_000_000, kernel="6.18.0-capstan")
+        dis = s["discharging"]
+        self.assertEqual(dis["screen_off_avg_ma"], 90.0)
+        self.assertEqual(dis["a53_screen_off_avg_ma"], 120.0)
+        self.assertEqual(dis["lowpower_avg_ma"], 60.0)
+
     def test_snapshot_and_battery_drain_command(self):
         with tempfile.TemporaryDirectory() as t:
             bat = Path(t) / "bat"

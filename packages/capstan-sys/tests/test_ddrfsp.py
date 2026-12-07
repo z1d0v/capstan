@@ -106,6 +106,18 @@ class DdrFsp(LowPower):
         self.assertFalse(self.tick(cd.DDR_FSP_SETTLE_S))
         self.assertEqual(self.cpus(), ["1", "1", "1"])
 
+    def test_release_invokes_callback_only_when_lowered(self):
+        if self.flag != "yes":
+            self.skipTest("FSP1 off: nothing is lowered")
+        events = []
+        self.d._on_ddr_release = events.append
+        self.assertFalse(self.d.ddr_release("already-high"))
+        self.assertEqual(events, [])
+        self.tick(0)
+        self.assertTrue(self.tick(cd.DDR_FSP_SETTLE_S))
+        self.assertTrue(self.d.ddr_release("screen on"))
+        self.assertEqual(events, ["screen on"])
+
 
 class DdrFspOff(DdrFsp):
     flag = "no"

@@ -30,7 +30,7 @@
 # a865edf, 0.6.0-2..3 there; omitted without capstan-radio-autooff); modern spells Bluetooth with a capital mid-sentence.
 pkgname=capstan-settings
 pkgver=0.9.0rc1
-pkgrel=1
+pkgrel=2
 pkgdesc="Capstan full-screen settings: hub, display, home, theme, battery, storage and about"
 arch=(any)
 license=(MIT)

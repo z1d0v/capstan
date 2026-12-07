@@ -482,7 +482,7 @@ class DrainLogger:
     def reset(self):
         self.samples.clear()
 
-    def record(self, ts, dt_s, du_uah, voltage_mv, pct, charging, screen_on):
+    def record(self, ts, dt_s, du_uah, voltage_mv, pct, charging, screen_on, lowpower=None):
         if dt_s <= 0 or du_uah == 0:
             return
         cur_ma = (du_uah / dt_s) * 3.6
@@ -497,6 +497,7 @@ class DrainLogger:
             "pct": pct,
             "charging": bool(charging),
             "screen_on": None if screen_on is None else bool(screen_on),
+            "lowpower": None if lowpower is None else bool(lowpower),
         })
 
     @staticmethod
@@ -531,8 +532,12 @@ class DrainLogger:
         dis_agg = self._agg(dis, full_uah=full_uah, sign=-1)
         son = [s for s in dis if s["screen_on"] is True]
         soff = [s for s in dis if s["screen_on"] is False]
+        lp_on = [s for s in soff if s.get("lowpower") is True]
+        lp_off = [s for s in soff if s.get("lowpower") is False]
         dis_agg["screen_on_avg_ma"] = self._agg(son, sign=-1)["avg_ma"]
         dis_agg["screen_off_avg_ma"] = self._agg(soff, sign=-1)["avg_ma"]
+        dis_agg["lowpower_avg_ma"] = self._agg(lp_on, sign=-1)["avg_ma"]
+        dis_agg["a53_screen_off_avg_ma"] = self._agg(lp_off, sign=-1)["avg_ma"]
         return {
             "ok": True,
             "kernel": kernel if kernel is not None else os.uname().release,
@@ -665,7 +670,9 @@ class Sys:
     @property
     def dsp(self):
         if self._dsp is None:
-            self._dsp = capstan_dsp.Dsp()
+            self._dsp = capstan_dsp.Dsp(
+                on_ddr_release=lambda why: self.apply_quiet_profile(f"ddr-release:{why}"),
+            )
         return self._dsp
 
     def brightness_max(self):
@@ -1024,9 +1031,11 @@ class Sys:
         )
         if self.rate.last_step is not None:
             dt_s, du_uah, _ = self.rate.last_step
+            lp_active = bool(self._dsp.lp_active()) if self._dsp is not None else False
             self.drain.record(
                 time.time(), dt_s, du_uah, bat["voltage_mv"],
                 bat["battery_pct"], bat["charging"], self.screen_on(),
+                lowpower=lp_active,
             )
         # Full + plugged: advertise 0 minutes to full even if the estimator
         # was just reset (update() already returns (None, 0) for Full).
@@ -1669,14 +1678,19 @@ def _auto_suspend_due(cfg, now, off_since, mpd_state, plugged, inhibited, lp_pla
             return False, "low-power suspend disabled"
         if off_since is None:
             return False, "screen on"
+        if ext_playing:
+            return False, f"playing: {', '.join(ext_playing)}"
         if resleep_since is not None:
             awake = now - resleep_since
             if awake < cfg.get("lowpower_resleep_s", 5):
                 return False, "refill wake: settling"
             if not lp_full and awake < LP_RESLEEP_MAX_S:
                 return False, "refill wake: buffer not full yet"
-        elif now - off_since < secs:
-            return False, "not idle long enough"
+        else:
+            if now - off_since < secs:
+                return False, "not idle long enough"
+            if lp_full is False and now - off_since < secs + LP_RESLEEP_MAX_S:
+                return False, "LP buffer not full yet"
         if inhibited:
             return False, "idle-inhibit"
         if plugged and not cfg.get("when_plugged"):
@@ -2337,7 +2351,7 @@ class Idle:
         lp = cfg.get("while_lowpower_s", 0) > 0 and self.s.dsp.lp_playing() is True
         if not lp:
             self.resleep_since = None
-        lp_full = self.s.dsp.lp_buffer_full() if (lp and self.resleep_since is not None) else None
+        lp_full = self.s.dsp.lp_buffer_full() if lp else None
         due, why = auto_suspend_due(cfg, now, self.off_since, self.mpd_state(), self.s.plugged(),
                                     os.path.exists(IDLE_INHIBIT_FILE), lp_playing=lp,
                                     resleep_since=self.resleep_since, lp_full=lp_full,

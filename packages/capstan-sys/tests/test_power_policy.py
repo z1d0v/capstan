@@ -34,7 +34,7 @@ class Conf(unittest.TestCase):
     def test_shipped_file_defaults(self):
         self.assertEqual(
             m.load_power_conf(str(PKG / "power.conf")),
-            {**DEFAULTS, "pause_sleep_s": 30, "auto_suspend_min": 10},
+            {**DEFAULTS, "pause_sleep_s": 30, "auto_suspend_min": 10, "while_lowpower_s": 20},
         )
 
     def test_missing_file_is_off(self):
@@ -92,6 +92,22 @@ class LowPowerDecision(unittest.TestCase):
         self.assertFalse(self.due(now=989.0))          # 19 s
         self.assertFalse(self.due(plugged=True))
         self.assertFalse(self.due(inhibited=True))
+        # External player (e.g. capstan-stream) blocks LP suspend too.
+        self.assertFalse(m.auto_suspend_due(self.LP, 1000.0, 970.0, "play", False, False,
+                                            lp_playing=True, ext_playing=("capstan-stream",))[0])
+
+    def test_initial_lp_suspend_waits_for_buffer_fill_up_to_cap(self):
+        # Just past while_lowpower_s (20 s) with lp_full=False: wait for MPD to top up the M7 ring.
+        due, why = m.auto_suspend_due(self.LP, 995.0, 970.0, "play", False, False, lp_playing=True, lp_full=False)
+        self.assertFalse(due)
+        self.assertIn("buffer", why)
+        # Once lp_full=True: suspend immediately.
+        due, _ = m.auto_suspend_due(self.LP, 995.0, 970.0, "play", False, False, lp_playing=True, lp_full=True)
+        self.assertTrue(due)
+        # After secs + LP_RESLEEP_MAX_S cap (e.g. short last track): suspend anyway.
+        due, _ = m.auto_suspend_due(self.LP, 970.0 + 20.0 + m.LP_RESLEEP_MAX_S, 970.0, "play", False, False,
+                                    lp_playing=True, lp_full=False)
+        self.assertTrue(due)
 
     def test_paused_on_lp_uses_the_normal_policy(self):
         self.assertFalse(self.due(mpd="pause"))                                       # auto_suspend_min 0

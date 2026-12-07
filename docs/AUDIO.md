@@ -35,7 +35,7 @@ Background (static analysis of Sony's GPL code and the Android HAL) is in `notes
 |---|---|---|---|---|---|
 | **hw:1,0** (pcmC1D0p) | CXD3778GF_ICX / cxd3778gf-hires-out | SAI3 (30c30000), via the MD6000 [I] | ICX (SDIN1) | 3.5 mm SE **or** 4.4 mm BTL, whichever `headphone amp` selects | S16_LE, S24_LE, S32_LE, DSD_U8, DSD_U16_LE, **DSD_U32_LE**; 2 ch; machine list 11025 22050 44100 48000 88200 96000 176400 192000 352800 384000 (+2822400, not usable) |
 | **hw:1,1** (pcmC1D1p / C1D1c) | CXD3778GF_STD / cxd3778gf-standard | SAI5 (30c50000) | STD (SDIN2) | same analogue output, mixed in the codec | S16/S24/S32_LE, 2 ch, codec rate list; capture S16 44.1k only. **No FPGA** |
-| hw:1,2 (pcmC1D2p) | CXD3778GF_ICX_LOW_POWER | rpmsg-i2s (Cortex-M7 LPA) | ICX | — | Android low-power offload. Not for Linux |
+| hw:1,2 (pcmC1D2p) | CXD3778GF_ICX_LOW_POWER | rpmsg-i2s (Cortex-M7 LPA) | ICX | — | Cortex-M7 low-power PCM offload (`lowpower` MPD output on cold-boot 6.18 LPA kernel; see [LOWPOWER-M7.md](LOWPOWER-M7.md)) |
 | **hw:1,3** (pcmC1D3p) | CXD3778GF_ICX_PCMDSD / cxd3778gf-pcmdsd-out | SAI3 → MD6000 PCM2DSD | ICX (DSD mode) | BTL only | **352800 / 384000 S32_LE only** (8fs PCM in, DSD256 out) = "DSD Remastering" |
 
 - `aplay -L`: `null`, `sysdefault:CARD=imxaudiocxd3778`, plus `walkman_hires` (hw:1,0), `walkman_remaster` (hw:1,3) and `walkman_std` (dmix 48k S32 on hw:1,1, the default) from `/etc/asound.conf`.

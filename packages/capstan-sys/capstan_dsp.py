@@ -567,12 +567,14 @@ class DdrFsp:
 
 
 class Dsp:
-    def __init__(self, root="", mpd_targets=None, run=subprocess.run, retry_s=10.0, jack_btl=None):
+    def __init__(self, root="", mpd_targets=None, run=subprocess.run, retry_s=10.0, jack_btl=None,
+                 on_ddr_release=None):
         self.root = root
         self._targets = mpd_targets
         self.run = run
         self.retry_s = retry_s
         self._jack_btl = jack_btl  # injected for tests: a callable, or a string ("btl" / "none")
+        self._on_ddr_release = on_ddr_release
         self.lock = threading.RLock()
         self.dsd_forced = False
         self._last_dsd = False
@@ -1305,7 +1307,8 @@ class Dsp:
             waited += LP_STUCK_POLL_S
             e2 = dict(c.cmd("status")).get("elapsed")
             p = self.out_pcm(LP_OUTPUT)
-            if (e1 is not None and e2 != e1) or (p0 and p and p["state"] == "RUNNING" and p["hw"] != p0["hw"]):
+            if ((e1 is not None and e2 != e1)
+                    or (p0 and p and p["state"] in ("RUNNING", "DRAINING") and p["hw"] != p0["hw"])):
                 self._log(f"resume check: lowpower alive (hw_ptr {p0 and p0['hw']} -> {p and p['hw']}, "
                           f"elapsed {e1} -> {e2})")
                 return True, e2
@@ -1432,6 +1435,7 @@ class Dsp:
             out["dsd_se_ready"] = self.se_native_ready()
             out["dsd_mode"] = self.intended_dsd_mode()
             out["dsd_gain_db"] = self.load_dsd_pcm_gain_db()
+            snap = None
             try:
                 c = self.mpd()
                 try:
@@ -1445,11 +1449,23 @@ class Dsp:
             except (MPDError, OSError):
                 pass
             out["dsee"]["active"] = self.dsee_active(st, out["output"])
+            lp_conf = self.load_lowpower_conf()
+            lp_power = self.load_lowpower_power_conf()
+            lp_reason = None
+            if snap is not None:
+                _, lp_reason = self.lp_eligible(snap, st, conf=lp_conf)
             out["lowpower"] = {
-                "mode": self.load_lowpower_conf()["mode"],
+                "mode": lp_conf["mode"],
                 "available": self.lp_pcm_ready(),
                 "screen_off": self.screen_off if self.screen_told else None,
                 "active": out["output"] == LP_OUTPUT,
+                "pending": self._lp_pending,
+                "reason": lp_reason,
+                "sleep_s": lp_power["while_lowpower_s"],
+                "sleep_mode": lp_power["lowpower_sleep"],
+                "ddr_fsp1": lp_power["lowpower_ddr_fsp1"],
+                "ddr_fsp1_active": bool(self.ddr.low),
+                "ddr_fsp1_available": self.ddr.available(),
             }
             gain_on = out["dsd"] and out["dsd_gain_db"] > 0 and out["dsd_mode"] == "pcm"
             out["dsd_forced"] = bool(out["dsd"] and self.effects_on(st) and not gain_on)
@@ -1770,19 +1786,37 @@ class Dsp:
             self._lp_failed = None      # a new song: LP may be tried again
         return LP_OUTPUT if self.lp_eligible(snap, st)[0] else "bitperfect"
 
-    def ddr_fsp1_enabled(self):
+    def load_lowpower_power_conf(self):
+        """Read M7 sleep / DDR FSP1 knobs from power.conf for status reporting."""
+        out = {"while_lowpower_s": 0, "lowpower_sleep": "s2idle", "lowpower_ddr_fsp1": False}
         cp = configparser.ConfigParser()
         try:
             cp.read(self.p(POWER_CONF))
-            return cp.getboolean("suspend", "lowpower_ddr_fsp1", fallback=False)
+            out["while_lowpower_s"] = max(0, min(3600, cp.getint("suspend", "while_lowpower_s", fallback=0)))
+            sm = cp.get("suspend", "lowpower_sleep", fallback="s2idle").strip().lower()
+            if sm in ("s2idle", "deep"):
+                out["lowpower_sleep"] = sm
+            out["lowpower_ddr_fsp1"] = cp.getboolean("suspend", "lowpower_ddr_fsp1", fallback=False)
         except (configparser.Error, ValueError, OSError):
-            return False
+            pass
+        return out
+
+    def ddr_fsp1_enabled(self):
+        return self.load_lowpower_power_conf()["lowpower_ddr_fsp1"]
 
     def ddr_release(self, why):
         """Back to FSP0 + all CPUs (before an output switch, screen on, deep suspend, exit). Cheap when not low."""
+        released = False
         if self.ddr.low or os.path.exists(self.p(DDR_FSP_STATE)):
             self.ddr.raise_(why)
+            released = True
         self._ddr_since = None
+        if released and self._on_ddr_release is not None:
+            try:
+                self._on_ddr_release(why)
+            except Exception as e:
+                self._log(f"ddr release hook ({why}): {e}")
+        return released
 
     def ddr_maybe_lower(self, now=None):
         """capstan-sys screen-off tick: lower DDR once LP has played steadily (buffer full) for DDR_FSP_SETTLE_S."""

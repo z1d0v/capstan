@@ -511,8 +511,27 @@ def battery_rows(sys: Mapping[str, Any], *, lowpower: Mapping[str, Any] | None =
                             on=bool(sys["direct_dc"]), help="direct-dc"))
     power_saving: list[Row] = []
     if isinstance(lowpower, Mapping) and lowpower.get("available") is True:
+        lp_on = lowpower.get("mode") == "screen-off"
+        sleep_s = int(lowpower.get("sleep_s") or 0)
+        lp_detail = (
+            "Cortex-M7 · screen-off + light sleep"
+            if sleep_s > 0
+            else "Cortex-M7 · screen-off PCM"
+        )
+        lp_status = ""
+        if lp_on:
+            reason = str(lowpower.get("reason") or "")
+            if lowpower.get("active") is True:
+                lp_status = "active"
+            elif lowpower.get("pending") == "lowpower":
+                lp_status = "next track"
+            elif "DSP" in reason or "effect" in reason.lower():
+                lp_status = "bypassed (effects)"
+            elif reason == "DSD":
+                lp_status = "bypassed (DSD)"
         power_saving.append(Row("lowpower", "low-power audio", kind="toggle",
-                                on=(lowpower.get("mode") == "screen-off"), help="lowpower"))
+                                on=lp_on, help="lowpower", detail=lp_detail,
+                                status=lp_status))
     details: list[Row] = []
     if _has(sys, "charge_full_uah"):
         details.append(Row("full", "full capacity", value=mah_text(sys["charge_full_uah"])))
@@ -541,6 +560,8 @@ def battery_rows(sys: Mapping[str, Any], *, lowpower: Mapping[str, Any] | None =
             drain_rows.append(Row("drain-screen-on", "screen on", value=f"{float(dis['screen_on_avg_ma']):.0f} mA"))
         if _has(dis, "screen_off_avg_ma"):
             drain_rows.append(Row("drain-screen-off", "screen off", value=f"{float(dis['screen_off_avg_ma']):.0f} mA"))
+        if _has(dis, "lowpower_avg_ma"):
+            drain_rows.append(Row("drain-lowpower", "screen off (M7)", value=f"{float(dis['lowpower_avg_ma']):.0f} mA"))
     rows: list[Row] = []
     for rid, title, group in (("s-status", "status:", status), ("s-charging", "charging:", charging),
                               ("s-power-saving", "power saving:", power_saving),
@@ -1408,7 +1429,8 @@ def rows_for(page: str, st: Any) -> list[Row]:
     if page == "usb":
         return usb_rows(getattr(st, "effective_usb", lambda: {})())
     if page == "battery":
-        return battery_rows(sys, lowpower=getattr(st, "lowpower", None), drain=getattr(st, "battery_drain", None))
+        lp = st.effective_lowpower() if hasattr(st, "effective_lowpower") else getattr(st, "lowpower", None)
+        return battery_rows(sys, lowpower=lp, drain=getattr(st, "battery_drain", None))
     if page == "storage":
         return storage_rows(st.storage)
     if page == "about":

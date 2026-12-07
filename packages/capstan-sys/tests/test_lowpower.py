@@ -195,9 +195,41 @@ class Switching(LowPower):
         self.assertEqual(st["output"], "lowpower")
         self.assertEqual(
             st["lowpower"],
-            {"mode": "screen-off", "available": True, "screen_off": True, "active": True},
+            {
+                "mode": "screen-off",
+                "available": True,
+                "screen_off": True,
+                "active": True,
+                "pending": None,
+                "reason": "ok",
+                "sleep_s": 0,
+                "sleep_mode": "s2idle",
+                "ddr_fsp1": False,
+                "ddr_fsp1_active": False,
+                "ddr_fsp1_available": False,
+            },
         )
         self.assertIsNone(cd.Dsp(root=self.root).status()["lowpower"]["screen_off"])   # CLI: not told
+
+    def test_resume_check_accepts_draining_lp_stream(self):
+        self.to_lowpower()
+        sub = Path(self.root) / f"proc/asound/{cd.ALSA_CARD}/pcm2p/sub0"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "hw_params").write_text("rate: 44100 (44100/1)\nperiod_size: 44100\nbuffer_size: 176400\n")
+        hw = [1000]
+
+        def fake_sleep(_s):
+            hw[0] += 44100
+            (sub / "status").write_text(f"state: DRAINING\ntrigger_time: 10.0\nhw_ptr: {hw[0]}\nappl_ptr: {hw[0]}\n")
+
+        (sub / "status").write_text(f"state: DRAINING\ntrigger_time: 10.0\nhw_ptr: {hw[0]}\nappl_ptr: {hw[0]}\n")
+        self.d.sleep = fake_sleep
+        c = self.d.mpd()
+        try:
+            moving, _ = self.d._lp_moving_after_resume(c, "40.000")
+        finally:
+            c.close()
+        self.assertTrue(moving)
 
 
 class Eligibility(LowPower):
