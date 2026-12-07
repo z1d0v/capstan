@@ -15,8 +15,8 @@
 #          capstan-player-ui for frame 1; capstan-session-start starts capstan-wallpaper.service after it).
 # 0.8.0-1: Capstan 0.8.0 (VERSION 0.8.0, the About page); other files as in 0.7.0-3.
 pkgname=capstan-base
-pkgver=0.8.0
-pkgrel=2
+pkgver=0.8.1
+pkgrel=1
 pkgdesc="Capstan system defaults for the NW-WM1AM2 / WM1ZM2: capstan group, session-user config, presets, kernel, journald, logind, USB network"
 arch=('any')
 license=('MIT')
@@ -36,7 +36,7 @@ sha256sums=('27cb6dcb104ad49c9888e9ce873d20f1f6e5b16caa2a1d313bb082b8d686cf9d'
             '9c58b7010d482cc53760573e0163b9f88c041ab0b2d6e813c0814396f62073d7'
             '1397d9cf8e92f95cc966a849800f53228eb8a9825ef2bbe139966ded3f12f679'
             'f54126be440a01969cfb090a188f50c39d20e10506b6e3a9a4dd57c0f6946d8b'
-            'a66780da23103beaf12432b418508966b31a2a3a787f9468a5b6cdaa8667c1ef'
+            'aaf6721dc37c40b4233accfc081f25776ff3bd1d2a4b9d5cea760d1c2cf86665'
             '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968'
             '8afb03f85eb87af24508f2ed05733b277a92457b6ff6ef7bc27a7a0a43796da5')
 

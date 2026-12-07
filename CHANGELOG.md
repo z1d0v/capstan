@@ -3,6 +3,24 @@
 All notable changes to Capstan are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.1] - 2026-12-07
+
+### Added
+- **On-device Wi-Fi joining (`capstan-sys`):** Implemented `wifi connect`,
+  `wifi known`, `wifi forget`, and `wifi autoconnect` over `/run/capstan/sys.sock`
+  backed by `iwd` (writing `0600` profiles atomically without placing passphrases
+  on `argv` or in logs, rolling back failed profiles, waiting for `systemd-networkd`
+  DHCP IPv4, and reporting `ip` and security types in status/scan output).
+
+### Fixed
+- **Stream-to-library playback handoff (`capstan-player`, `capstan-widgets`,
+  `capstan-shell`):** Switching from a playing or paused stream back to a local
+  library track now synchronously stops the stream and immediately updates the
+  full-screen player, home mini-player, and lock/shade chrome instead of staying
+  stuck on the paused stream.
+- **Wi-Fi capability probe (`capstan-shell`):** Tightened `probe_wifi_connect()`
+  so older `capstan-sys` daemons without `connect` are accurately detected.
+
 ## [0.8.0] - 2026-12-04
 
 Initial public release of Capstan for the Sony NW-WM1AM2 and NW-WM1ZM2.

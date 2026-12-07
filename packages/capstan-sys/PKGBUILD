@@ -87,8 +87,8 @@
 #          others' suspends are held on PrepareForSleep. Checked on the AM2 1 Dec 2026 (T1b, a userspace 1.5 s hold
 #          of the same kind): suspend 1.6 s after the unplug, the replug into the Mac woke it on IRQ 45 (fusb307).
 pkgname=capstan-sys
-pkgver=0.8.0
-pkgrel=6
+pkgver=0.8.1
+pkgrel=1
 pkgdesc="Capstan battery, charger, backlight, screen timeout, power, DSP and radio control helper (NW-WM1AM2 / WM1ZM2)"
 arch=('any')
 license=('MIT')

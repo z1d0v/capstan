@@ -11,8 +11,8 @@
 # capstan-player 0.7.0-2: no 0.4 s audio.json poll (the no-output route it watched is always False); MPRIS Position and
 #   PlaybackStatus no longer read audio.json on each call.
 pkgname=capstan-player
-pkgver=0.8.0
-pkgrel=4
+pkgver=0.8.1
+pkgrel=1
 pkgdesc="Capstan music player: built-in MPRIS service and shared library index"
 arch=(any)
 license=(MIT)

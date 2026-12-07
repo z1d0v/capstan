@@ -1,6 +1,6 @@
 # Capstan image manifest: the release, its kernel and boot image, the root layout and every package version.
 # ci/test.sh checks the "package" lines against the PKGBUILDs; image/mkimage.sh copies this file to out/.
-release   capstan 0.8.0 (2026-11-30)
+release   capstan 0.8.1 (2026-12-07)
 kernel    6.18.37-capstan618-31 (NXP lf-6.18.37-2.1.0 + the Capstan series; cold-boot tooling kernel618 d4cfc41)
 cmdline   rootwait root=PARTLABEL=userdata rootfstype=ext4 init=/usr/lib/systemd/systemd loglevel=3 quiet
           drm_kms_helper.fbdev_emulation=0 printk.devkmsg=on clk_imx8mp.mcore_booted=1 swiotlb=65536 cma=256M
@@ -14,7 +14,7 @@ pinned    systemd 259.5 (capstan-systemd, generated from the pinned Arch Linux A
 package   capstan-device-am2                  0.7.0-2
 package   capstan-aquamarine                  0.16.0-1
 package   capstan-audio                       0.7.0-8
-package   capstan-base                        0.8.0-2
+package   capstan-base                        0.8.1-1
 package   capstan-bluealsa                    5.0.0-10
 package   capstan-boot                        0.7.0-3
 package   capstan-clock                       0.7.0-2
@@ -35,7 +35,7 @@ package   capstan-session-hyprland            0.7.0-1
 package   capstan-session-sway                0.7.0-2
 package   capstan-splash                      0.7.0-6
 package   capstan-sway                        1.12-1
-package   capstan-sys                         0.8.0-6
+package   capstan-sys                         0.8.1-1
 package   capstan-theme                       0.8.0-5
 package   capstan-theme-atlas-liner           0.8.0-5
 package   capstan-theme-midnight-gold         0.8.0-3
@@ -45,11 +45,11 @@ package   capstan-theme-tokyo-night           1:0.8.0-3
 package   capstan-theme-washi                 0.8.0-3
 package   capstan-wlroots                     0.20.2-1
 package   capstan-wvkbd                       0.21-3
-package   capstan-player                      0.8.0-4
+package   capstan-player                      0.8.1-1
 package   capstan-settings                    0.8.0-14
-package   capstan-shell                       0.8.0-5
+package   capstan-shell                       0.8.1-1
 package   capstan-ui                          0.8.0-10
-package   capstan-widgets                     0.8.0-9
+package   capstan-widgets                     0.8.1-1
 
 # Optional, from its own repository (not built by ci/build-packages.sh):
-optional  capstan-stream                      0.8.0-13 (standalone repository: TIDAL/Qobuz bit-perfect streaming daemon & portrait UI)
+optional  capstan-stream                      0.8.1-1 (standalone repository: TIDAL/Qobuz bit-perfect streaming daemon & portrait UI)
