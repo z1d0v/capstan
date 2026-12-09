@@ -135,50 +135,67 @@ class QuietAudioProfileTests(unittest.TestCase):
             proc = d / "proc"
             (proc / "irq" / "42").mkdir(parents=True)
             (proc / "irq" / "77").mkdir(parents=True)
+            (proc / "irq" / "88").mkdir(parents=True)
+            (proc / "irq" / "89").mkdir(parents=True)
             (proc / "1001").mkdir(parents=True)
             (proc / "1002").mkdir(parents=True)
             (proc / "interrupts").write_text(
                 " 42: 100 0 0 0 GICv3 30c30000.sai3\n"
                 " 77: 200 0 0 0 GICv3 30bd0000.sdma\n"
+                " 88: 300 0 0 0 GICv3 30e10000.dma-controller\n"
+                " 89: 400 0 0 0 GICv3 audio-controller\n"
                 " 99: 500 0 0 0 GICv3 timer\n",
                 encoding="utf-8",
             )
-            (proc / "irq" / "42" / "smp_affinity_list").write_text("0-3\n")
-            (proc / "irq" / "77" / "smp_affinity_list").write_text("0-3\n")
+            for irq in ("42", "77", "88", "89"):
+                (proc / "irq" / irq / "smp_affinity_list").write_text("0-3\n")
             (proc / "1001" / "comm").write_text("capstan-dsp\n")
             (proc / "1002" / "comm").write_text("mpd\n")
+
+            cpufreq = d / "cpufreq"
+            cpufreq.mkdir()
+            (cpufreq / "cpuinfo_min_freq").write_text("1200000\n")
+            (cpufreq / "cpuinfo_max_freq").write_text("1800000\n")
+            (cpufreq / "scaling_max_freq").write_text("1800000\n")
 
             aff_calls: list[tuple[int, set[int]]] = []
             prof = capstan_quiet.QuietAudioProfile(
                 state_file=str(d / "audio_quiet"),
                 flag_file=str(d / "audio-quiet"),
                 proc_dir=str(proc),
+                cpufreq_dir=str(cpufreq),
                 cpu_count=4,
                 set_affinity=lambda pid, cpus: aff_calls.append((pid, set(cpus))),
             )
             prof.save_mode("auto")
 
-            # Unplugged on battery: never engages!
+            # Unplugged on battery: never engages or caps CPU clock!
             r_bat = prof.apply(plugged=False, direct_dc=False)
             self.assertFalse(r_bat["active"])
             self.assertFalse((d / "audio-quiet").exists())
+            self.assertEqual((cpufreq / "scaling_max_freq").read_text().strip(), "1800000")
 
-            # Plugged in: engages, writes flag, pins IRQs to CPU3, DSP->CPU3, stream->CPU2
+            # Plugged in: engages, writes flag, pins 6.18 audio IRQs to CPU3, DSP->CPU3, mpd->CPU2, holds 1.2 GHz
             aff_calls.clear()
             r_usb = prof.apply(plugged=True, direct_dc=False)
             self.assertTrue(r_usb["active"])
             self.assertTrue((d / "audio-quiet").exists())
-            self.assertEqual((proc / "irq" / "42" / "smp_affinity_list").read_text().strip(), "3")
-            self.assertEqual((proc / "irq" / "77" / "smp_affinity_list").read_text().strip(), "3")
+            self.assertEqual(r_usb["cpu_max_khz"], 1200000)
+            self.assertEqual((cpufreq / "scaling_max_freq").read_text().strip(), "1200000")
+            for irq in ("42", "77", "88", "89"):
+                self.assertEqual((proc / "irq" / irq / "smp_affinity_list").read_text().strip(), "3")
             self.assertIn((1001, {3}), aff_calls)
             self.assertIn((1002, {2}), aff_calls)
 
-            # Unplugged again: restores 0-3 and removes flag
+            # Unplugged again: restores 0-3, restores 1.8 GHz max clock, and removes flag
             aff_calls.clear()
             r_off = prof.apply(plugged=False, direct_dc=False)
             self.assertFalse(r_off["active"])
             self.assertFalse((d / "audio-quiet").exists())
-            self.assertEqual((proc / "irq" / "42" / "smp_affinity_list").read_text().strip(), "0-3")
+            self.assertEqual(r_off["cpu_max_khz"], 1800000)
+            self.assertEqual((cpufreq / "scaling_max_freq").read_text().strip(), "1800000")
+            for irq in ("42", "77", "88", "89"):
+                self.assertEqual((proc / "irq" / irq / "smp_affinity_list").read_text().strip(), "0-3")
             self.assertIn((1001, {0, 1, 2, 3}), aff_calls)
             self.assertIn((1002, {0, 1, 2, 3}), aff_calls)
 

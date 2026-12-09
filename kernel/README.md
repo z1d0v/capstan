@@ -6,13 +6,14 @@ Sony Walkman NW-WM1AM2 / NW-WM1ZM2 (ICX1298). The patches are GPL-2.0, like
 the kernel they apply to. This directory is not a kernel tree: NXP's source
 already lives at [github.com/nxp-imx/linux-imx](https://github.com/nxp-imx/linux-imx).
 
-The series is the `capstan618-31` branch: 60 commits on that tag, including a
-BC1.2 re-run at gadget pull-up, configurable f_uac2 streaming alt-setting names, and a sleeping (not
-busy-waiting) samsung-dsim video check.
+The series is the `capstan618-34` branch: 62 commits on that tag, including a
+BC1.2 re-run at gadget pull-up, configurable f_uac2 streaming alt-setting names, a sleeping (not
+busy-waiting) samsung-dsim video check, `cyttsp5` boot reset-sentinel/sysinfo retry hardening,
+and USB-C dock suspend current retention (`bq25898_icx_charger`).
 
 | Path | What it is |
 |---|---|
-| [patches/](patches/) | 60 patches, applied in order with `git am` |
+| [patches/](patches/) | 62 patches, applied in order with `git am` |
 | [dts/](dts/) | Board DTS (the source of truth after the patches; five files) |
 | [config/capstan618.fragment](config/capstan618.fragment) | Config fragment merged on top of `imx_v8_defconfig` |
 | [config/capstan618_defconfig](config/capstan618_defconfig) | Full defconfig from that merge |

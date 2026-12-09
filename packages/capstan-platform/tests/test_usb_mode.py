@@ -15,13 +15,14 @@ MODE = PKG / "capstan-usb-mode"
 
 # 6.18 f_uac2 attributes (string ones) plus the Capstan kernel patch's alt names
 BASE_ATTRS = ["p_chmask", "c_chmask", "c_ssize", "c_sync", "c_srate",
+              "c_volume_present", "c_mute_present",
               "function_name", "if_ctrl_name", "clksrc_in_name", "clksrc_out_name",
               "c_it_name", "c_it_ch_name", "c_ot_name", "c_fu_vol_name"]
 ALT_ATTRS = ["c_alt0_name", "c_alt1_name", "p_alt0_name", "p_alt1_name"]
 
 
 class Uac2(unittest.TestCase):
-    def run_setup(self, attrs):
+    def run_setup(self, attrs, sync_arg=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         u = Path(tmp.name) / "uac2.usb0"
@@ -29,7 +30,10 @@ class Uac2(unittest.TestCase):
         for a in attrs:
             (u / a).write_text("")
         env = dict(os.environ, CAPSTAN_USB_MODE_LOG=str(Path(tmp.name) / "log"))
-        subprocess.run(["sh", str(MODE), "_uac2-setup", str(u)], check=True, env=env)
+        cmd = ["sh", str(MODE), "_uac2-setup", str(u)]
+        if sync_arg is not None:
+            cmd.append(sync_arg)
+        subprocess.run(cmd, check=True, env=env)
         return u
 
     def read(self, u, a):
@@ -48,8 +52,14 @@ class Uac2(unittest.TestCase):
         self.assertEqual(self.read(u, "p_chmask"), "0")
         self.assertEqual(self.read(u, "c_chmask"), "3")
         self.assertEqual(self.read(u, "c_ssize"), "4")
+        self.assertEqual(self.read(u, "c_sync"), "asynchronous")
+        self.assertEqual(self.read(u, "c_srate"), "44100,48000,88200,96000,176400,192000,352800,384000")
+        self.assertEqual(self.read(u, "c_volume_present"), "0")
+        self.assertEqual(self.read(u, "c_mute_present"), "0")
+
+    def test_adaptive_fallback_for_mtp_combo(self):
+        u = self.run_setup(BASE_ATTRS, sync_arg="adaptive")
         self.assertEqual(self.read(u, "c_sync"), "adaptive")
-        self.assertEqual(self.read(u, "c_srate"), "44100,48000,88200,96000,176400,192000")
 
     def test_kernel_without_alt_names(self):
         u = self.run_setup(BASE_ATTRS)  # the flashed 6.18-20 kernel: no *_alt*_name attributes

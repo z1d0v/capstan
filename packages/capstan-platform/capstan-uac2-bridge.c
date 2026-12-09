@@ -15,11 +15,19 @@
  *   CAPSTAN_AUDIO_SOCKET) so the current route, user mute and safe-start volume are honoured;
  *   the DAC is never opened at a hardware volume above the stored user volume.
  *
- * Clock drift (adaptive USB mode):
- *   While playback buffer fill stays inside [low_water, high_water], samples pass bit-for-bit
- *   unchanged. If adaptive USB-vs-SAI3 crystal drift pushes the playback buffer to the edge of
- *   underrun or overrun, a single frame is inserted or dropped at the quietest / lowest-slope point
- *   in the period (avoiding periodic xrun clicks). Pass --drift off to disable adjustment.
+ * Clock matching:
+ *   When mainline f_uac2 exposes "Capture Pitch 1000000" (asynchronous USB sync), the bridge
+ *   watches total queued frames and nudges USB feedback by +/-0.01% steps (+/-100 ppm) so the
+ *   host paces itself to the Walkman's crystal with zero dropped/inserted frames and zero
+ *   resampling. When running in adaptive USB mode (no Capture Pitch control), samples pass
+ *   bit-for-bit unchanged inside [low_water, high_water] and a single frame is inserted or
+ *   dropped at the quietest point only if crystal drift reaches a watermark (disabled for DSD).
+ *
+ * DoP (DSD over PCM):
+ *   On 176.4 kHz (DSD64) and 352.8 kHz (DSD128) bit-perfect streams (--dop auto, default),
+ *   alternating 0x05/0xFA markers are detected across 8 periods before opening the DAC so DoP
+ *   never plays as PCM noise, then unpacked into native SND_PCM_FORMAT_DSD_U32_LE at rate/2
+ *   (88.2 / 176.4 kHz ALSA frame rate for CXD3778GF).
  */
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
@@ -84,6 +92,7 @@ typedef struct {
 	unsigned buffer_periods;
 	bool use_dsp;
 	bool drift_auto;
+	bool dop_auto;
 	bool pause_mpd;
 	bool prepare_dac;      /* honour capstan-audio-route before opening the DAC */
 	bool once;
@@ -91,7 +100,11 @@ typedef struct {
 
 typedef struct {
 	const char *state;
-	unsigned rate;
+	const char *format;    /* "pcm" or "dsd_native" */
+	const char *sync;      /* "async" or "adaptive" */
+	unsigned rate;         /* Hz (DSD bit rate when format is dsd_native) */
+	unsigned bits;         /* 32 for PCM, 1 for DSD */
+	int pitch_ppm;         /* -100, 0, +100 when async feedback is active */
 	uint64_t frames;
 	uint64_t xruns;
 	uint64_t drift_inserts;
@@ -129,7 +142,12 @@ static void write_status(const config_t *cfg, const char *cap_dev, const stats_t
 		return;
 	fprintf(f, "{\"state\":");
 	json_str(f, st->state ? st->state : "unknown");
-	fprintf(f, ",\"rate\":%u,\"channels\":%u,\"bits\":32,\"capture\":", st->rate, CHANNELS);
+	fprintf(f, ",\"format\":");
+	json_str(f, st->format ? st->format : "pcm");
+	fprintf(f, ",\"sync\":");
+	json_str(f, st->sync ? st->sync : "adaptive");
+	fprintf(f, ",\"rate\":%u,\"channels\":%u,\"bits\":%u,\"pitch_ppm\":%d,\"capture\":",
+		st->rate, CHANNELS, st->bits ? st->bits : 32u, st->pitch_ppm);
 	json_str(f, cap_dev ? cap_dev : "");
 	fprintf(f, ",\"playback\":");
 	json_str(f, cfg->raw_out ? cfg->raw_out : cfg->playback);
@@ -564,6 +582,85 @@ static size_t apply_drift_adjust(int32_t *buf, size_t nframes, int adj)
 	return nframes + 1;
 }
 
+/* ---- DoP (DSD over PCM) detection & native DSD_U32_LE unpacking ---- */
+
+static bool dop_rate_eligible(unsigned rate)
+{
+	return rate == 176400u || rate == 352800u;
+}
+
+/*
+ * Check whether an S32_LE stereo period carries DoP markers: bits [31:24] in every frame
+ * alternate 0x05 / 0xFA and match across L and R channels. Requires >= 32 frames.
+ */
+static bool dop_check_period(const int32_t *s, size_t frames, uint8_t *last_marker)
+{
+	if (frames < 32)
+		return false;
+	uint8_t prev = *last_marker;
+	for (size_t i = 0; i < 32; i++) {
+		uint8_t ml = (uint8_t)(((uint32_t)s[i * 2] >> 24) & 0xffu);
+		uint8_t mr = (uint8_t)(((uint32_t)s[i * 2 + 1] >> 24) & 0xffu);
+		if ((ml != 0x05u && ml != 0xFAu) || mr != ml) {
+			*last_marker = 0;
+			return false;
+		}
+		if (i > 0 && ml == prev) {
+			*last_marker = 0;
+			return false;
+		}
+		prev = ml;
+	}
+	*last_marker = (uint8_t)(((uint32_t)s[(frames - 1) * 2] >> 24) & 0xffu);
+	return true;
+}
+
+/*
+ * Unpack pairs of DoP S32_LE stereo frames into stereo DSD_U32_LE frames (oldest byte in MSB):
+ * each S32_LE DoP sample carries 16 DSD bits in bits [23:8]. Carries an odd half-frame across
+ * calls via *have_half / *hl / *hr. Safe for in-place use (out == in).
+ */
+static size_t dop_unpack_u32(const int32_t *in, size_t in_frames, int32_t *out,
+			     bool *have_half, uint32_t *hl, uint32_t *hr)
+{
+	size_t o = 0;
+	for (size_t i = 0; i < in_frames; i++) {
+		uint32_t l = ((uint32_t)in[i * 2] >> 8) & 0xffffu;
+		uint32_t r = ((uint32_t)in[i * 2 + 1] >> 8) & 0xffffu;
+		if (!*have_half) {
+			*hl = l;
+			*hr = r;
+			*have_half = true;
+		} else {
+			out[o * 2] = (int32_t)((*hl << 16) | l);
+			out[o * 2 + 1] = (int32_t)((*hr << 16) | r);
+			o++;
+			*have_half = false;
+		}
+	}
+	return o;
+}
+
+/*
+ * Hysteresis controller for async USB feedback ("Capture Pitch 1000000"):
+ *   +1 -> +0.01% (ask host to send faster; queue below target - win)
+ *   -1 -> -0.01% (ask host to send slower; queue above target + win)
+ *    0 -> nominal (inside target +/- win/2)
+ */
+static int pitch_decide(long queue_frames, long target_frames, long win_frames, int cur_step)
+{
+	if (win_frames < 1)
+		win_frames = 1;
+	if (queue_frames > target_frames + win_frames)
+		return -1;
+	if (queue_frames < target_frames - win_frames)
+		return 1;
+	if (queue_frames > target_frames - win_frames / 2 &&
+	    queue_frames < target_frames + win_frames / 2)
+		return 0;
+	return cur_step;
+}
+
 /* ---- Sink abstraction: ALSA playback PCM, capstan-dsp pipe, or raw output file ---- */
 
 typedef struct {
@@ -574,8 +671,9 @@ typedef struct {
 	snd_pcm_uframes_t buffer_frames;
 } sink_t;
 
-static int open_alsa_pcm(snd_pcm_t **out, const char *dev, snd_pcm_stream_t stream,
-			 unsigned rate, snd_pcm_uframes_t *period_io, snd_pcm_uframes_t *buf_io)
+static int open_alsa_pcm_fmt(snd_pcm_t **out, const char *dev, snd_pcm_stream_t stream,
+			     snd_pcm_format_t fmt, unsigned rate,
+			     snd_pcm_uframes_t *period_io, snd_pcm_uframes_t *buf_io)
 {
 	snd_pcm_t *h = NULL;
 	int err = snd_pcm_open(&h, dev, stream, 0);
@@ -586,7 +684,7 @@ static int open_alsa_pcm(snd_pcm_t **out, const char *dev, snd_pcm_stream_t stre
 	snd_pcm_hw_params_alloca(&hw);
 	if ((err = snd_pcm_hw_params_any(h, hw)) < 0 ||
 	    (err = snd_pcm_hw_params_set_access(h, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
-	    (err = snd_pcm_hw_params_set_format(h, hw, SND_PCM_FORMAT_S32_LE)) < 0 ||
+	    (err = snd_pcm_hw_params_set_format(h, hw, fmt)) < 0 ||
 	    (err = snd_pcm_hw_params_set_channels(h, hw, CHANNELS)) < 0) {
 		snd_pcm_close(h);
 		return err;
@@ -615,7 +713,9 @@ static int open_alsa_pcm(snd_pcm_t **out, const char *dev, snd_pcm_stream_t stre
 	if (snd_pcm_sw_params_current(h, sw) == 0) {
 		snd_pcm_sw_params_set_avail_min(h, sw, p);
 		if (stream == SND_PCM_STREAM_PLAYBACK) {
-			snd_pcm_uframes_t start_th = p * 2;
+			snd_pcm_uframes_t start_th = b / 2;
+			if (start_th < p)
+				start_th = p;
 			if (start_th > b)
 				start_th = b;
 			snd_pcm_sw_params_set_start_threshold(h, sw, start_th);
@@ -629,8 +729,14 @@ static int open_alsa_pcm(snd_pcm_t **out, const char *dev, snd_pcm_stream_t stre
 	return 0;
 }
 
-static int sink_open(sink_t *s, const config_t *cfg, unsigned rate,
-		     snd_pcm_uframes_t period_frames, snd_pcm_uframes_t buffer_frames)
+static int open_alsa_pcm(snd_pcm_t **out, const char *dev, snd_pcm_stream_t stream,
+			 unsigned rate, snd_pcm_uframes_t *period_io, snd_pcm_uframes_t *buf_io)
+{
+	return open_alsa_pcm_fmt(out, dev, stream, SND_PCM_FORMAT_S32_LE, rate, period_io, buf_io);
+}
+
+static int sink_open_fmt(sink_t *s, const config_t *cfg, snd_pcm_format_t fmt, unsigned rate,
+			 snd_pcm_uframes_t period_frames, snd_pcm_uframes_t buffer_frames)
 {
 	memset(s, 0, sizeof *s);
 	s->fd = -1;
@@ -638,7 +744,7 @@ static int sink_open(sink_t *s, const config_t *cfg, unsigned rate,
 	s->period_frames = period_frames;
 	s->buffer_frames = buffer_frames;
 
-	if (cfg->use_dsp) {
+	if (cfg->use_dsp && fmt == SND_PCM_FORMAT_S32_LE) {
 		int pfd[2];
 		if (pipe(pfd) < 0)
 			return -errno;
@@ -685,8 +791,14 @@ static int sink_open(sink_t *s, const config_t *cfg, unsigned rate,
 		return 0;
 	}
 
-	return open_alsa_pcm(&s->pcm, cfg->playback, SND_PCM_STREAM_PLAYBACK,
-			     rate, &s->period_frames, &s->buffer_frames);
+	return open_alsa_pcm_fmt(&s->pcm, cfg->playback, SND_PCM_STREAM_PLAYBACK,
+				 fmt, rate, &s->period_frames, &s->buffer_frames);
+}
+
+static int sink_open(sink_t *s, const config_t *cfg, unsigned rate,
+		     snd_pcm_uframes_t period_frames, snd_pcm_uframes_t buffer_frames)
+{
+	return sink_open_fmt(s, cfg, SND_PCM_FORMAT_S32_LE, rate, period_frames, buffer_frames);
 }
 
 static void sink_close(sink_t *s)
@@ -762,12 +874,14 @@ static int sink_write(sink_t *s, const int32_t *buf, size_t nframes, uint64_t *x
 	return 0;
 }
 
-/* ---- UAC2 "Capture Rate" ALSA kcontrol watcher ---- */
+/* ---- UAC2 "Capture Rate" & "Capture Pitch 1000000" ALSA kcontrol watcher ---- */
 
 typedef struct {
 	snd_ctl_t *ctl;
 	snd_ctl_elem_id_t *rate_id;
+	snd_ctl_elem_id_t *pitch_id;
 	bool has_rate_ctl;
+	bool has_pitch_ctl;
 } uac2_ctl_t;
 
 static void ctl_close(uac2_ctl_t *c)
@@ -776,11 +890,16 @@ static void ctl_close(uac2_ctl_t *c)
 		snd_ctl_elem_id_free(c->rate_id);
 		c->rate_id = NULL;
 	}
+	if (c->pitch_id) {
+		snd_ctl_elem_id_free(c->pitch_id);
+		c->pitch_id = NULL;
+	}
 	if (c->ctl) {
 		snd_ctl_close(c->ctl);
 		c->ctl = NULL;
 	}
 	c->has_rate_ctl = false;
+	c->has_pitch_ctl = false;
 }
 
 static int ctl_open(uac2_ctl_t *c, const char *card_ctl)
@@ -791,7 +910,8 @@ static int ctl_open(uac2_ctl_t *c, const char *card_ctl)
 		return err;
 
 	snd_ctl_elem_id_malloc(&c->rate_id);
-	if (!c->rate_id) {
+	snd_ctl_elem_id_malloc(&c->pitch_id);
+	if (!c->rate_id || !c->pitch_id) {
 		ctl_close(c);
 		return -ENOMEM;
 	}
@@ -808,7 +928,33 @@ static int ctl_open(uac2_ctl_t *c, const char *card_ctl)
 		c->has_rate_ctl = true;
 		snd_ctl_subscribe_events(c->ctl, 1);
 	}
+
+	snd_ctl_elem_id_set_interface(c->pitch_id, SND_CTL_ELEM_IFACE_PCM);
+	snd_ctl_elem_id_set_device(c->pitch_id, 0);
+	snd_ctl_elem_id_set_subdevice(c->pitch_id, 0);
+	snd_ctl_elem_id_set_name(c->pitch_id, "Capture Pitch 1000000");
+	snd_ctl_elem_info_set_id(info, c->pitch_id);
+	if (snd_ctl_elem_info(c->ctl, info) == 0) {
+		snd_ctl_elem_info_get_id(info, c->pitch_id);
+		c->has_pitch_ctl = true;
+	}
 	return 0;
+}
+
+/* Set async USB feedback pitch step: +1 = +0.01% (+100 ppm), -1 = -0.01% (-100 ppm), 0 = nominal. */
+static int ctl_set_pitch_step(uac2_ctl_t *c, int step)
+{
+	if (!c || !c->ctl || !c->has_pitch_ctl)
+		return -ENOENT;
+	if (step > 1)
+		step = 1;
+	else if (step < -1)
+		step = -1;
+	snd_ctl_elem_value_t *val;
+	snd_ctl_elem_value_alloca(&val);
+	snd_ctl_elem_value_set_id(val, c->pitch_id);
+	snd_ctl_elem_value_set_integer(val, 0, 1000000L + 100L * (long)step);
+	return snd_ctl_elem_write(c->ctl, val);
 }
 
 static int ctl_read_rate(uac2_ctl_t *c, unsigned *rate_out)
@@ -888,7 +1034,7 @@ static int run_raw_mode(const config_t *cfg)
 {
 	unsigned rate = cfg->fixed_rate ? cfg->fixed_rate : cfg->fallback_rate;
 	unsigned pframes = choose_period_frames(cfg, rate);
-	stats_t st = {.state = "streaming", .rate = rate};
+	stats_t st = {.state = "streaming", .format = "pcm", .sync = "adaptive", .rate = rate, .bits = 32};
 
 	if (maybe_pause_mpd(cfg) < 0)
 		return 1;
@@ -917,6 +1063,10 @@ static int run_raw_mode(const config_t *cfg)
 		return 1;
 	}
 
+	bool check_dop = cfg->dop_auto && !cfg->use_dsp && dop_rate_eligible(rate);
+	bool dop = false, have_half = false;
+	uint8_t dop_last = 0;
+	uint32_t hl = 0, hr = 0;
 	int rc = 0;
 	while (!g_stop) {
 		size_t want = (size_t)pframes * FRAME_BYTES;
@@ -936,11 +1086,26 @@ static int run_raw_mode(const config_t *cfg)
 		size_t nframes = got / FRAME_BYTES;
 		if (nframes == 0)
 			break;
-		if (sink_write(&sink, buf, nframes, &st.xruns) < 0) {
+		if (check_dop && dop_check_period(buf, nframes, &dop_last)) {
+			dop = true;
+			st.format = "dsd_native";
+			st.rate = rate * 16u;
+			st.bits = 1u;
+		} else if (dop) {
+			dop = false;
+			have_half = false;
+			st.format = "pcm";
+			st.rate = rate;
+			st.bits = 32u;
+		}
+		size_t out_frames = dop ? dop_unpack_u32(buf, nframes, buf, &have_half, &hl, &hr) : nframes;
+		if (out_frames == 0)
+			continue;
+		if (sink_write(&sink, buf, out_frames, &st.xruns) < 0) {
 			rc = 1;
 			break;
 		}
-		st.frames += nframes;
+		st.frames += out_frames;
 	}
 
 	free(buf);
@@ -958,8 +1123,6 @@ static int stream_session(const config_t *cfg, const char *cap_dev, uac2_ctl_t *
 {
 	snd_pcm_uframes_t cap_period = choose_period_frames(cfg, rate);
 	snd_pcm_uframes_t cap_buf = cap_period * cfg->buffer_periods;
-	snd_pcm_uframes_t pb_period = cap_period;
-	snd_pcm_uframes_t pb_buf = cap_buf;
 
 	if (maybe_pause_mpd(cfg) < 0)
 		return 1;
@@ -973,46 +1136,71 @@ static int stream_session(const config_t *cfg, const char *cap_dev, uac2_ctl_t *
 		return err;
 	}
 
-	sink_t sink;
-	err = sink_open(&sink, cfg, rate, pb_period, pb_buf);
-	if (err < 0) {
-		if (err == -EBUSY) {
-			st->state = "busy";
-			write_status(cfg, cap_dev, st);
-		}
-		logmsg("playback %s (%u Hz): %s", cfg->playback, rate, snd_strerror(err));
-		snd_pcm_close(cap);
-		return err;
-	}
+	bool use_async = (ctl && ctl->has_pitch_ctl && cfg->drift_auto);
+	bool check_dop = (cfg->dop_auto && !cfg->use_dsp && dop_rate_eligible(rate));
+	if (ctl && ctl->has_pitch_ctl)
+		ctl_set_pitch_step(ctl, 0);
 
 	size_t max_frames = (size_t)cap_period;
 	int32_t *buf = malloc((max_frames + 1) * FRAME_BYTES);
 	if (!buf) {
-		sink_close(&sink);
 		snd_pcm_close(cap);
 		return -ENOMEM;
 	}
 
-	st->state = "streaming";
-	st->rate = rate;
-	write_status(cfg, cap_dev, st);
-	logmsg("streaming %u Hz S32_LE stereo (%s -> %s%s, period=%lu buf=%lu)",
-	       rate, cap_dev, cfg->playback, cfg->use_dsp ? " via capstan-dsp" : "",
-	       (unsigned long)cap_period, (unsigned long)sink.buffer_frames);
+	sink_t sink;
+	memset(&sink, 0, sizeof sink);
+	sink.fd = -1;
+	sink.child = -1;
+	int opened_dsd = -1; /* -1 = not open yet, 0 = PCM S32_LE, 1 = DSD_U32_LE */
+	bool dop = false, have_half = false;
+	uint8_t dop_last = 0;
+	uint32_t hl = 0, hr = 0;
+	int dop_seen = 0;
 
-	/* Drift watermarks: keep playback fill inside [1 period .. buffer - 1 period]. */
+	st->state = "streaming";
+	st->format = "pcm";
+	st->sync = use_async ? "async" : "adaptive";
+	st->rate = rate;
+	st->bits = 32u;
+	st->pitch_ppm = 0;
+
+	/* Open playback immediately unless DoP detection needs to classify 176.4/352.8 kHz first. */
+	if (!check_dop) {
+		snd_pcm_uframes_t pb_period = cap_period;
+		snd_pcm_uframes_t pb_buf = cap_buf;
+		err = sink_open_fmt(&sink, cfg, SND_PCM_FORMAT_S32_LE, rate, pb_period, pb_buf);
+		if (err < 0) {
+			if (err == -EBUSY) {
+				st->state = "busy";
+				write_status(cfg, cap_dev, st);
+			}
+			logmsg("playback %s (%u Hz): %s", cfg->playback, rate, snd_strerror(err));
+			free(buf);
+			snd_pcm_close(cap);
+			return err;
+		}
+		opened_dsd = 0;
+		write_status(cfg, cap_dev, st);
+		logmsg("streaming %u Hz S32_LE stereo (%s -> %s%s, sync=%s, period=%lu buf=%lu)",
+		       rate, cap_dev, cfg->playback, cfg->use_dsp ? " via capstan-dsp" : "",
+		       st->sync, (unsigned long)cap_period, (unsigned long)sink.buffer_frames);
+		if (sink.pcm && !use_async) {
+			memset(buf, 0, max_frames * FRAME_BYTES);
+			sink_write(&sink, buf, max_frames, &st->xruns);
+		}
+	}
+
 	snd_pcm_sframes_t low_water = (snd_pcm_sframes_t)sink.period_frames;
 	snd_pcm_sframes_t high_water = (snd_pcm_sframes_t)(sink.buffer_frames > sink.period_frames * 2
 							   ? sink.buffer_frames - sink.period_frames
 							   : sink.buffer_frames);
 	unsigned drift_cooldown = 8;
 	unsigned status_tick = 0;
-
-	/* Prefill 1 silent period before first write so USB jitter doesn't immediately underrun. */
-	if (sink.pcm) {
-		memset(buf, 0, max_frames * FRAME_BYTES);
-		sink_write(&sink, buf, max_frames, &st->xruns);
-	}
+	bool async_prime = true;
+	long async_target = 0;
+	int pitch_step = 0;
+	int mul = 1;
 
 	int ret = 0;
 	while (!g_stop) {
@@ -1058,8 +1246,72 @@ static int stream_session(const config_t *cfg, const char *cap_dev, uac2_ctl_t *
 			break;
 		}
 
-		size_t out_frames = (size_t)n;
-		if (cfg->drift_auto && sink.pcm && drift_cooldown == 0) {
+		size_t in_frames = (size_t)n;
+		if (check_dop) {
+			bool is_d = dop_check_period(buf, in_frames, &dop_last);
+			dop_seen = is_d ? (dop_seen < 0 ? 1 : dop_seen + 1)
+					: (dop_seen > 0 ? -1 : dop_seen - 1);
+			if (dop_seen >= 8)
+				dop = true;
+			else if (dop_seen <= -8)
+				dop = false;
+			if (opened_dsd < 0 && dop_seen > -8 && dop_seen < 8)
+				continue; /* hold opening DAC (~40 ms) so DoP never plays as PCM noise */
+		}
+
+		int want_dsd = dop ? 1 : 0;
+		if (opened_dsd != want_dsd) {
+			if (opened_dsd >= 0)
+				sink_close(&sink);
+			have_half = false;
+			mul = want_dsd ? 2 : 1;
+			unsigned dac_rate = rate / (unsigned)mul;
+			snd_pcm_format_t dac_fmt = want_dsd ? SND_PCM_FORMAT_DSD_U32_LE : SND_PCM_FORMAT_S32_LE;
+			snd_pcm_uframes_t pb_period = cap_period / (unsigned)mul;
+			if (pb_period < 32)
+				pb_period = 32;
+			snd_pcm_uframes_t pb_buf = pb_period * cfg->buffer_periods;
+			err = sink_open_fmt(&sink, cfg, dac_fmt, dac_rate, pb_period, pb_buf);
+			if (err < 0) {
+				if (err == -EBUSY) {
+					st->state = "busy";
+					write_status(cfg, cap_dev, st);
+				}
+				logmsg("playback %s (%s @ %u Hz): %s", cfg->playback,
+				       snd_pcm_format_name(dac_fmt), dac_rate, snd_strerror(err));
+				ret = err;
+				break;
+			}
+			opened_dsd = want_dsd;
+			low_water = (snd_pcm_sframes_t)sink.period_frames;
+			high_water = (snd_pcm_sframes_t)(sink.buffer_frames > sink.period_frames * 2
+							 ? sink.buffer_frames - sink.period_frames
+							 : sink.buffer_frames);
+			async_prime = true;
+			async_target = 0;
+			if (pitch_step != 0 && ctl && ctl->has_pitch_ctl) {
+				ctl_set_pitch_step(ctl, 0);
+				pitch_step = 0;
+				st->pitch_ppm = 0;
+			}
+			st->format = want_dsd ? "dsd_native" : "pcm";
+			st->rate = want_dsd ? rate * 16u : rate;
+			st->bits = want_dsd ? 1u : 32u;
+			write_status(cfg, cap_dev, st);
+			logmsg("streaming %s @ %u Hz (%s -> %s%s, sync=%s, period=%lu buf=%lu)",
+			       want_dsd ? "DSD (DoP->DSD_U32_LE)" : "PCM S32_LE",
+			       dac_rate, cap_dev, cfg->playback,
+			       (!want_dsd && cfg->use_dsp) ? " via capstan-dsp" : "",
+			       st->sync, (unsigned long)sink.period_frames,
+			       (unsigned long)sink.buffer_frames);
+		}
+
+		size_t out_frames = dop ? dop_unpack_u32(buf, in_frames, buf, &have_half, &hl, &hr)
+					: in_frames;
+		if (out_frames == 0)
+			continue;
+
+		if (!use_async && !dop && cfg->drift_auto && sink.pcm && drift_cooldown == 0) {
 			snd_pcm_sframes_t delay = 0;
 			if (snd_pcm_delay(sink.pcm, &delay) == 0 && delay >= 0) {
 				if (delay < low_water) {
@@ -1083,14 +1335,45 @@ static int stream_session(const config_t *cfg, const char *cap_dev, uac2_ctl_t *
 		}
 		st->frames += out_frames;
 
+		/* Asynchronous USB feedback via mainline f_uac2 "Capture Pitch 1000000". */
+		if (use_async && sink.pcm) {
+			if (async_prime) {
+				if (snd_pcm_state(sink.pcm) == SND_PCM_STATE_RUNNING)
+					async_prime = false;
+			} else {
+				snd_pcm_sframes_t dd = 0;
+				snd_pcm_sframes_t ca = snd_pcm_avail(cap);
+				if (snd_pcm_delay(sink.pcm, &dd) == 0 && dd >= 0) {
+					long q = (long)dd * (long)mul + (ca > 0 ? (long)ca : 0L);
+					if (async_target == 0) {
+						async_target = q;
+					} else {
+						int want = pitch_decide(q, async_target, (long)cap_period, pitch_step);
+						if (want != pitch_step) {
+							if (ctl_set_pitch_step(ctl, want) == 0) {
+								pitch_step = want;
+								st->pitch_ppm = want * 100;
+								logmsg("async feedback %+d ppm (queue=%ld target=%ld)",
+								       st->pitch_ppm, q, async_target);
+							}
+						}
+					}
+				}
+			}
+		}
+
 		if (++status_tick >= 200) { /* ~1 Hz status refresh while streaming */
 			status_tick = 0;
 			write_status(cfg, cap_dev, st);
 		}
 	}
 
+	if (ctl && ctl->has_pitch_ctl)
+		ctl_set_pitch_step(ctl, 0);
+	st->pitch_ppm = 0;
 	free(buf);
-	sink_close(&sink);
+	if (opened_dsd >= 0)
+		sink_close(&sink);
 	snd_pcm_drop(cap);
 	snd_pcm_close(cap);
 	return ret;
@@ -1175,6 +1458,48 @@ static int run_self_test(void)
 		return 1;
 	}
 
+	/* 7. DoP detection & native DSD_U32_LE unpacking (including odd-frame carry) */
+	int32_t dop_in[66 * 2];
+	for (size_t i = 0; i < 66; i++) {
+		uint32_t m = (i & 1) ? 0xFAu : 0x05u;
+		uint32_t dl = (uint32_t)(0x1100u + i);
+		uint32_t dr = (uint32_t)(0x2200u + i);
+		dop_in[i * 2] = (int32_t)((m << 24) | (dl << 8));
+		dop_in[i * 2 + 1] = (int32_t)((m << 24) | (dr << 8));
+	}
+	uint8_t last_m = 0;
+	if (!dop_rate_eligible(176400) || !dop_rate_eligible(352800) || dop_rate_eligible(96000) ||
+	    !dop_check_period(dop_in, 66, &last_m) || last_m != 0xFAu) {
+		fprintf(stderr, "self-test FAIL: dop_check_period valid stream\n");
+		return 1;
+	}
+	int32_t pcm_fake[64 * 2] = {0};
+	if (dop_check_period(pcm_fake, 64, &last_m)) {
+		fprintf(stderr, "self-test FAIL: dop_check_period false positive on zeros\n");
+		return 1;
+	}
+	int32_t dsd_out[33 * 2];
+	bool half = false;
+	uint32_t hl = 0, hr = 0;
+	size_t n1 = dop_unpack_u32(dop_in, 33, dsd_out, &half, &hl, &hr);
+	size_t n2 = dop_unpack_u32(dop_in + 33 * 2, 33, dsd_out + n1 * 2, &half, &hl, &hr);
+	if (n1 != 16 || n2 != 17 || half ||
+	    (uint32_t)dsd_out[0] != 0x11001101u || (uint32_t)dsd_out[1] != 0x22002201u ||
+	    (uint32_t)dsd_out[32 * 2] != 0x11401141u || (uint32_t)dsd_out[32 * 2 + 1] != 0x22402241u) {
+		fprintf(stderr, "self-test FAIL: dop_unpack_u32 n1=%zu n2=%zu half=%d w0=%08x\n",
+			n1, n2, (int)half, (unsigned)dsd_out[0]);
+		return 1;
+	}
+
+	/* 8. Async feedback pitch hysteresis */
+	if (pitch_decide(1300, 1000, 200, 0) != -1 ||
+	    pitch_decide(700, 1000, 200, 0) != 1 ||
+	    pitch_decide(1050, 1000, 200, -1) != 0 ||
+	    pitch_decide(1150, 1000, 200, -1) != -1) {
+		fprintf(stderr, "self-test FAIL: pitch_decide hysteresis\n");
+		return 1;
+	}
+
 	puts("self-test ok");
 	return 0;
 }
@@ -1190,16 +1515,17 @@ static void usage(FILE *f)
 		"  --fallback-rate HZ   rate when kernel lacks Capture Rate control (default: %u)\n"
 		"  --period-ms MS       target ALSA period duration in ms (default: 5)\n"
 		"  --period-frames N    explicit ALSA period size in frames\n"
-		"  --buffer-periods N   ALSA ring buffer size in periods (default: 4)\n"
-		"  --drift auto|off     adaptive clock-drift insert/drop protection (default: auto)\n"
+		"  --buffer-periods N   ALSA ring buffer size in periods (default: 8)\n"
+		"  --drift auto|off     async Capture Pitch / adaptive drift control (default: auto)\n"
+		"  --dop auto|off       auto-detect DoP DSD64/DSD128 and unpack to native DSD (default: auto)\n"
 		"  --no-pause-mpd       do not pause MPD when USB host starts streaming\n"
-		"  --no-prepare-dac    skip capstan-audio-route apply (unsafe; tests/debug)\n"
+		"  --no-prepare-dac     skip capstan-audio-route apply (unsafe; tests/debug)\n"
 		"  --status PATH        JSON status file (default: %s; empty to disable)\n"
 		"  --once               exit after first streaming session or card removal\n"
 		"  --find-card          print detected UAC2 ALSA card id and exit\n"
 		"  --raw-in PATH        read raw stereo S32_LE PCM from file (host tests)\n"
-		"  --raw-out PATH       write raw stereo S32_LE PCM to file (host tests)\n"
-		"  --self-test          run built-in drift/helper self-tests and exit\n"
+		"  --raw-out PATH       write raw stereo S32_LE / DSD_U32_LE to file (host tests)\n"
+		"  --self-test          run built-in drift/DoP/helper self-tests and exit\n"
 		"  --help               show this help\n",
 		DEFAULT_PLAYBACK, DEFAULT_FALLBACK_RATE, DEFAULT_STATUS);
 }
@@ -1216,9 +1542,10 @@ int main(int argc, char **argv)
 		.fallback_rate = DEFAULT_FALLBACK_RATE,
 		.period_ms = 5,
 		.period_frames = 0,
-		.buffer_periods = 4,
+		.buffer_periods = 8,
 		.use_dsp = false,
 		.drift_auto = true,
+		.dop_auto = true,
 		.pause_mpd = true,
 		.prepare_dac = true,
 		.once = false,
@@ -1262,6 +1589,14 @@ int main(int argc, char **argv)
 			else if (!strcmp(v, "off")) cfg.drift_auto = false;
 			else {
 				fprintf(stderr, "capstan-uac2-bridge: --drift expects auto|off\n");
+				return 2;
+			}
+		} else if (!strcmp(a, "--dop") && i + 1 < argc) {
+			const char *v = argv[++i];
+			if (!strcmp(v, "auto")) cfg.dop_auto = true;
+			else if (!strcmp(v, "off")) cfg.dop_auto = false;
+			else {
+				fprintf(stderr, "capstan-uac2-bridge: --dop expects auto|off\n");
 				return 2;
 			}
 		} else if (!strcmp(a, "--no-pause-mpd")) {
@@ -1322,8 +1657,10 @@ int main(int argc, char **argv)
 			continue;
 		}
 
-		logmsg("attached to %s (ctl=%s, rate_ctl=%s)", cap_dev, ctl_dev,
-		       ctl.has_rate_ctl ? "yes" : "no");
+		logmsg("attached to %s (ctl=%s, rate_ctl=%s, pitch_ctl=%s)", cap_dev, ctl_dev,
+		       ctl.has_rate_ctl ? "yes" : "no", ctl.has_pitch_ctl ? "yes" : "no");
+		if (ctl.has_pitch_ctl)
+			ctl_set_pitch_step(&ctl, 0);
 
 		while (!g_stop) {
 			unsigned rate = cfg.fixed_rate;

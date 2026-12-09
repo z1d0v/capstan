@@ -1,7 +1,7 @@
 # Capstan 6.18 (NXP lf-6.18.37-2.1.0) for the Sony NW-WM1AM2, phase 1.
 # Applied on top of arch/arm64/configs/imx_v8_defconfig by mk-618.sh (scripts/kconfig/merge_config.sh).
 # uname -r = 6.18.37-capstan618-2 (release 1 = bundle-618-1, built from commit b42fce7 of this repo) (no setlocalversion suffix)
-CONFIG_LOCALVERSION="-capstan618-17"
+CONFIG_LOCALVERSION="-capstan618-34"
 # CONFIG_LOCALVERSION_AUTO is not set
 
 # kexec: this kernel can itself kexec (next test kernel / back-to-back tests without a reboot)
@@ -49,17 +49,22 @@ CONFIG_BLK_DEV_INITRD=y
 CONFIG_RD_LZ4=y
 CONFIG_RD_GZIP=y
 
-# Display: upstream LCDIFv3 + Samsung DSIM + ST7703 (Sony ICX1298 variant), etnaviv instead of galcore
+# Display: upstream LCDIFv3 + Samsung DSIM + ST7703 (Sony ICX1298 variant), etnaviv instead of galcore.
+# Built in (=y) so the panel and GPU are ready before PID 1 starts instead of waiting on udev coldplug (~2.5 s),
+# with fbdev emulation, fbcon and boot logo disabled so fbcon never holds console_lock during early boot (SH-43).
 CONFIG_DRM=y
-CONFIG_DRM_IMX_LCDIF=m
-CONFIG_DRM_SAMSUNG_DSIM=m
-CONFIG_DRM_PANEL_SITRONIX_ST7703=m
-CONFIG_DRM_ETNAVIV=m
+CONFIG_DRM_IMX_LCDIF=y
+CONFIG_DRM_SAMSUNG_DSIM=y
+CONFIG_DRM_PANEL_SITRONIX_ST7703=y
+CONFIG_DRM_ETNAVIV=y
 CONFIG_DRM_ETNAVIV_THERMAL=y
+# CONFIG_DRM_FBDEV_EMULATION is not set
+# CONFIG_FRAMEBUFFER_CONSOLE is not set
+# CONFIG_LOGO is not set
 # CONFIG_MXC_GPU_VIV is not set
 # CONFIG_DRM_IMX_SEC_DSIM is not set
 CONFIG_BACKLIGHT_CLASS_DEVICE=y
-CONFIG_BACKLIGHT_PWM=m
+CONFIG_BACKLIGHT_PWM=y
 CONFIG_BACKLIGHT_LM3630A=m
 CONFIG_PWM=y
 CONFIG_PWM_IMX27=y
@@ -106,6 +111,9 @@ CONFIG_SQUASHFS=m
 CONFIG_CRYPTO_USER_API_HASH=m
 CONFIG_CRYPTO_USER_API_SKCIPHER=m
 CONFIG_SND_USB_AUDIO=m
+# Mainline 6.18 snd-aloop with timer_source (e.g. timer_source=imxaudiocxd3778.0.0)
+# for optional zero-resampling DAC-clocked loopback endpoints (AirPlay/Spotify/Roon).
+CONFIG_SND_ALOOP=m
 CONFIG_IKCONFIG=y
 CONFIG_IKCONFIG_PROC=y
 
@@ -181,3 +189,34 @@ CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y
 CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y
 # capstan618-17: systemd-modules-load asks for it (iwd modules-load.d)
 CONFIG_PKCS8_PRIVATE_KEY_PARSER=m
+
+# --- Tier 2 boot-time & AVB Image-size trim (SH-43) ---
+# Disable large imx_v8_defconfig built-ins for hardware the NW-WM1AM2 does not have.
+# Shrinking uncompressed Image directly cuts U-Boot's ~2.4 s software SHA-256 AVB check
+# as well as kernel load/initcall time. RPMSG_VIRTIO (M7 LPA) stays enabled.
+# CONFIG_KVM is not set
+# CONFIG_XEN is not set
+# CONFIG_PCI is not set
+# CONFIG_FEC is not set
+# CONFIG_STMMAC_ETH is not set
+# CONFIG_CAN is not set
+# CONFIG_MEDIA_SUPPORT is not set
+# CONFIG_NFS_FS is not set
+# CONFIG_NFSD is not set
+# CONFIG_DRM_MXSFB is not set
+# CONFIG_DRM_IMX_CDNS_MHDP is not set
+# CONFIG_DRM_IMX_DCSS is not set
+# CONFIG_VIRTIO_BLK is not set
+# CONFIG_VIRTIO_CONSOLE is not set
+# CONFIG_VIRTIO_NET is not set
+# capstan618-31: dependants of the trim above that otherwise break the build.
+# The Wave6/Wave511 VPU control drivers select MXC_MUR, which needs VIDEO_DEV (gone with MEDIA_SUPPORT):
+# modpost fails on v4l2_ctrl_* / imx_mur_*. FEC_UIO stays =y without FEC/STMMAC and fails to link.
+# The NW-WM1AM2 has no VPU users and no Ethernet MAC.
+# CONFIG_MXC_VIDEO_WAVE6_CTRL is not set
+# CONFIG_MXC_VIDEO_WAVE511_CTRL is not set
+# CONFIG_FEC_UIO is not set
+# capstan618-34: drop unused OP-TEE / TEE subsystem (hardware runs Sony Trusty, not OP-TEE;
+# Capstan only needs the minimal SNVS RTC/pwrkey fast-SMC in patch 0014).
+# CONFIG_TEE is not set
+# CONFIG_OPTEE is not set

@@ -70,11 +70,16 @@ mtp_conf() {     # umtprd.conf for CAPSTAN_USER's ~/Music/Library (the MPD music
   sed -e "s|@MUSIC@|$home/Music/Library|" -e "s|@UID@|$uid|" -e "s|@GID@|$gid|" "$UMTPRD_TEMPLATE" > "$UMTPRD_CONF"
 }
 
-uac2_setup() {   # U = the uac2 function dir
+uac2_setup() {   # U = the uac2 function dir; $1 = sync mode (asynchronous|adaptive)
+  sync_mode=${1:-${CAPSTAN_UAC2_SYNC:-asynchronous}}
   echo 0 > $U/p_chmask                               # no device->host stream
   echo 3 > $U/c_chmask; echo 4 > $U/c_ssize          # host->device stereo, 32-bit slots
-  echo adaptive > $U/c_sync                          # no feedback IN endpoint (dwc3 runs out of IN eps with ncm+acm+mtp)
-  echo 44100,48000,88200,96000,176400,192000 > $U/c_srate 2>>"$LOG" || echo 48000 > $U/c_srate
+  echo "$sync_mode" > $U/c_sync                      # async enables Capture Pitch feedback; adaptive when paired with mtp
+  echo 44100,48000,88200,96000,176400,192000,352800,384000 > $U/c_srate 2>>"$LOG" \
+    || echo 44100,48000,88200,96000,176400,192000 > $U/c_srate 2>>"$LOG" \
+    || echo 48000 > $U/c_srate
+  put c_volume_present 0                             # keep volume control on the Walkman hardware amp
+  put c_mute_present   0
   uac2_names
 }
 
@@ -83,9 +88,10 @@ apply)
   shift
   [ -d $C/ncm.usb0 ] || { log "no base gadget"; exit 1; }
   uac2_mode=
+  has_mtp=0
   for f in "$@"; do case $f in
     uac2|uac2-dsp) uac2_mode=$f ;;
-    mtp) [ -x "$UMTPRD" ] || { echo "capstan-usb-mode: $UMTPRD not installed" >&2; exit 1; } ;;
+    mtp) [ -x "$UMTPRD" ] || { echo "capstan-usb-mode: $UMTPRD not installed" >&2; exit 1; }; has_mtp=1 ;;
     *) echo "capstan-usb-mode: unknown function '$f' (uac2, uac2-dsp, mtp)" >&2; exit 2 ;;
   esac; done
   cat "/sys/class/udc/$(udc)/state" > /run/capstan-usb-mode.prestate
@@ -105,7 +111,9 @@ apply)
       [ -e $C/ffs.mtp ] || ln -s $G/functions/ffs.mtp $C/ ;;
     uac2|uac2-dsp)
       U=$G/functions/uac2.usb0; mkdir -p $U
-      uac2_setup
+      # With MTP also bound, dwc3 runs out of IN endpoints if uac2 claims a feedback IN ep.
+      if [ "$has_mtp" = 1 ]; then uac2_sync=${CAPSTAN_UAC2_SYNC:-adaptive}; else uac2_sync=${CAPSTAN_UAC2_SYNC:-asynchronous}; fi
+      uac2_setup "$uac2_sync"
       [ -e $C/uac2.usb0 ] || ln -s $U $C/ ;;
   esac; done
   if bind; then
@@ -138,6 +146,6 @@ status)
 _mtp-conf)     # tests: write the umtprd.conf only
   mtp_conf ;;
 _uac2-setup)   # tests: write the UAC2 attributes into an existing (fake) function dir
-  U=$2; uac2_setup ;;
+  U=$2; uac2_setup "${3:-}" ;;
 *) echo "usage: capstan-usb-mode apply [uac2|uac2-dsp] [mtp] | confirm | revert | status" >&2; exit 2 ;;
 esac

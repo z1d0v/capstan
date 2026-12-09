@@ -298,9 +298,54 @@ class Uac2BridgeTests(unittest.TestCase):
             self.assertIn("not opening the DAC", r.stderr)
             self.assertFalse(out_p.exists())
 
+    def test_dop_dsd64_unpack_and_status(self):
+        with tempfile.TemporaryDirectory() as t:
+            in_p = Path(t) / "dop.pcm"
+            out_p = Path(t) / "dsd.raw"
+            st_p = Path(t) / "usb-dac.json"
+            frames = 1024  # 176.4 kHz DoP -> 512 stereo DSD_U32_LE frames
+            dop_in = bytearray()
+            want_out = bytearray()
+            for i in range(frames):
+                marker = 0xFA if (i & 1) else 0x05
+                dl = (0x3000 + i) & 0xFFFF
+                dr = (0x9000 + i) & 0xFFFF
+                dop_in += struct.pack("<II", (marker << 24) | (dl << 8), (marker << 24) | (dr << 8))
+            for i in range(0, frames, 2):
+                wl = (((0x3000 + i) & 0xFFFF) << 16) | ((0x3000 + i + 1) & 0xFFFF)
+                wr = (((0x9000 + i) & 0xFFFF) << 16) | ((0x9000 + i + 1) & 0xFFFF)
+                want_out += struct.pack("<II", wl, wr)
+            in_p.write_bytes(bytes(dop_in))
+            subprocess.run(
+                [str(self.bin), "--raw-in", str(in_p), "--raw-out", str(out_p),
+                 "--rate", "176400", "--no-pause-mpd", "--status", str(st_p)],
+                check=True,
+            )
+            self.assertEqual(out_p.read_bytes(), bytes(want_out))
+            st = json.loads(st_p.read_text())
+            self.assertEqual(st["format"], "dsd_native")
+            self.assertEqual(st["rate"], 2822400)
+            self.assertEqual(st["bits"], 1)
+            self.assertEqual(st["frames"], frames // 2)
+
+            # With --dop off, the exact same input passes through bit-for-bit as PCM
+            out_pcm = Path(t) / "pcm.raw"
+            subprocess.run(
+                [str(self.bin), "--raw-in", str(in_p), "--raw-out", str(out_pcm),
+                 "--rate", "176400", "--dop", "off", "--no-pause-mpd", "--status", str(st_p)],
+                check=True,
+            )
+            self.assertEqual(out_pcm.read_bytes(), bytes(dop_in))
+            st2 = json.loads(st_p.read_text())
+            self.assertEqual(st2["format"], "pcm")
+            self.assertEqual(st2["rate"], 176400)
+            self.assertEqual(st2["bits"], 32)
+
     def test_bad_args(self):
         r = subprocess.run([str(self.bin), "--drift", "bogus"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
+        r2 = subprocess.run([str(self.bin), "--dop", "bogus"], capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 2)
 
 
 if __name__ == "__main__":

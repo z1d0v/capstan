@@ -25,7 +25,7 @@
 # 0.7.0-1 (Capstan 0.7.0): release version, was 0.5.0-9; same files as 0.5.0-9.
 pkgname=capstan-platform
 pkgver=0.7.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Capstan platform plumbing: panel bind (capstan-display), USB-C gadget network (capstan-usb-gadget), on-demand USB audio/MTP (capstan-usb-mode + capstan-uac2-bridge), no units for the internal eMMC"
 arch=('aarch64')
 license=('MIT')
@@ -42,8 +42,8 @@ sha256sums=('ee5a6d353f363a3d2c74a480515d168737752eed5d684e1e304c9c0a03b404be'
             '97ca50301247117ba38dc20f36e738a854e91d419e3ac3efdc71ba248cd43e40'
             '79bee1a82fae442fea5e7a04126ad476af60cdbd7b7c304fa311371bc09bfa46'
             'ead227b3537b3a96525db44c0ef355d1390a5a2eb94b5a23185fb83c31120e52'
-            '0a8f7d6da9997ed68981d996098d3dacb1b13344ab25a8a3e47df304c571c9db'
-            '4852faf0004a9c2645f1d17701d24782a19168b3e472b7cd9ae2da1ee4f68994'
+            '79e03d955245601a9ff651b808a601782d08f42cb519e1907cfcc21cd86ef17c'
+            '940a9c798f4bd2e505214809be56319bca17cd3b23b4ba1b5715320ad8beadd4'
             '8db9132d8071a4017ae102f5b50702d1a28bb73620f7c3ae3141623bcdff3062'
             'a593b69340cd7c01f40c2a5c5eeb26e7479a2f7f318579d9ce93c4d991d16b0a'
             'fa07f231db3e81abdc0772908054056b386a5f4dce9a66d8d82b05def77fa11e'

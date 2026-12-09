@@ -11,8 +11,10 @@ When active:
 - Writes /run/capstan/audio-quiet so capstan-dsp enters SCHED_FIFO + mlockall.
 - Pins SAI3 / SDMA audio IRQs to CPU 3 (best-effort; skipped cleanly if absent).
 - Pins capstan-dsp PIDs to CPU 3 and mpd PIDs to CPU 2.
+- Holds cpufreq scaling_max_freq at 1.2 GHz to prevent DVFS/PMIC voltage hops.
 When inactive:
-- Removes /run/capstan/audio-quiet and restores CPU affinity across all cores.
+- Removes /run/capstan/audio-quiet, restores CPU affinity across all cores,
+  and restores scaling_max_freq to cpuinfo_max_freq.
 """
 from __future__ import annotations
 
@@ -22,7 +24,12 @@ import re
 QUIET_MODES = ("off", "auto", "on")
 DEFAULT_STATE_FILE = "/var/lib/capstan/audio_quiet"
 DEFAULT_FLAG_FILE = "/run/capstan/audio-quiet"
-AUDIO_IRQ_KEYWORDS = ("sai3", "30c30000", "sdma", "30bd0000", "302c0000")
+DEFAULT_CPUFREQ_DIR = "/sys/devices/system/cpu/cpufreq/policy0"
+STEADY_CPU_KHZ = 1200000
+AUDIO_IRQ_KEYWORDS = (
+    "sai3", "30c30000", "audio-controller",
+    "sdma", "30e10000", "30bd0000", "302c0000",
+)
 AUDIO_CPU = 3
 STREAM_CPU = 2
 
@@ -78,15 +85,20 @@ class QuietAudioProfile:
         state_file: str = DEFAULT_STATE_FILE,
         flag_file: str = DEFAULT_FLAG_FILE,
         proc_dir: str = "/proc",
+        cpufreq_dir: str = DEFAULT_CPUFREQ_DIR,
+        steady_khz: int = STEADY_CPU_KHZ,
         cpu_count: int | None = None,
         set_affinity=None,
     ) -> None:
         self.state_file = state_file
         self.flag_file = flag_file
         self.proc_dir = proc_dir
+        self.cpufreq_dir = cpufreq_dir
+        self.steady_khz = int(steady_khz)
         self.cpu_count = cpu_count if cpu_count is not None else (os.cpu_count() or 1)
         self._set_affinity = set_affinity or os.sched_setaffinity
         self.active = False
+        self._clock_pinned = False
 
     def load_mode(self) -> str:
         try:
@@ -152,6 +164,43 @@ class QuietAudioProfile:
                 applied[name] = ok_pids
         return applied
 
+    def _apply_cpu_clock(self, active: bool) -> int | None:
+        """Hold scaling_max_freq at steady_khz while Quiet mode is active; restore on exit."""
+        if not self.cpufreq_dir or self.steady_khz <= 0:
+            return None
+        max_path = os.path.join(self.cpufreq_dir, "scaling_max_freq")
+        info_max_path = os.path.join(self.cpufreq_dir, "cpuinfo_max_freq")
+        info_min_path = os.path.join(self.cpufreq_dir, "cpuinfo_min_freq")
+        try:
+            with open(info_max_path, "r", encoding="utf-8") as f:
+                hw_max = int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+        if active:
+            target = min(self.steady_khz, hw_max)
+            try:
+                with open(info_min_path, "r", encoding="utf-8") as f:
+                    hw_min = int(f.read().strip())
+                target = max(target, hw_min)
+            except (OSError, ValueError):
+                pass
+            try:
+                with open(max_path, "w", encoding="utf-8") as f:
+                    f.write(f"{target}\n")
+                self._clock_pinned = True
+                return target
+            except OSError:
+                return None
+        if self._clock_pinned:
+            try:
+                with open(max_path, "w", encoding="utf-8") as f:
+                    f.write(f"{hw_max}\n")
+                self._clock_pinned = False
+                return hw_max
+            except OSError:
+                return None
+        return None
+
     def apply(self, *, plugged: bool, direct_dc: bool = False) -> dict:
         mode = self.load_mode()
         want = self.should_engage(mode, plugged=plugged, direct_dc=direct_dc)
@@ -163,6 +212,7 @@ class QuietAudioProfile:
                 pass
             irqs = self._pin_irqs(str(AUDIO_CPU)) if self.cpu_count >= 4 else []
             procs = self._pin_processes(True)
+            cpu_max_khz = self._apply_cpu_clock(True)
         else:
             try:
                 os.unlink(self.flag_file)
@@ -171,11 +221,13 @@ class QuietAudioProfile:
             all_range = f"0-{max(0, self.cpu_count - 1)}"
             irqs = self._pin_irqs(all_range) if self.cpu_count >= 4 else []
             procs = self._pin_processes(False)
+            cpu_max_khz = self._apply_cpu_clock(False)
         return {
             "mode": mode,
             "active": self.active,
             "irqs": irqs,
             "procs": procs,
+            "cpu_max_khz": cpu_max_khz,
         }
 
     def status(self, *, plugged: bool, direct_dc: bool = False) -> dict:

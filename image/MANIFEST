@@ -26,7 +26,7 @@ package   capstan-levels                      0.8.0-2
 package   capstan-library-sync                0.7.0-3
 package   capstan-modules-late                0.7.0-1
 package   capstan-mpd                         0.24.19-4
-package   capstan-platform                    0.7.0-2
+package   capstan-platform                    0.7.0-3
 package   capstan-radio                       0.7.0-1
 package   capstan-radio-autooff               0.7.0-2
 package   capstan-regdb                       2023.09.01-1
@@ -35,7 +35,7 @@ package   capstan-session-hyprland            0.7.0-1
 package   capstan-session-sway                0.7.0-2
 package   capstan-splash                      0.7.0-6
 package   capstan-sway                        1.12-1
-package   capstan-sys                         0.9.0rc1-3
+package   capstan-sys                         0.9.0rc1-4
 package   capstan-theme                       0.8.0-5
 package   capstan-theme-atlas-liner           0.8.0-5
 package   capstan-theme-midnight-gold         0.8.0-3

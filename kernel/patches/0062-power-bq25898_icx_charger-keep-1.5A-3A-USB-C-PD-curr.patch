@@ -1,0 +1,47 @@
+From 9941285fdd31ce59ccd511ac70d7c0fbc026e0d7 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:38:09 +0000
+Subject: [PATCH 62/62] power: bq25898_icx_charger: keep 1.5A/3A USB-C PD
+ current during USB suspend
+
+---
+ drivers/power/supply/bq25898_icx_charger.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/power/supply/bq25898_icx_charger.c b/drivers/power/supply/bq25898_icx_charger.c
+index 3bdc31683..42299a7d8 100644
+--- a/drivers/power/supply/bq25898_icx_charger.c
++++ b/drivers/power/supply/bq25898_icx_charger.c
+@@ -3005,6 +3005,18 @@ static void bq25898_chg_usb_work(struct bq25898_device *bq)
+ 	bq25898_cc_new_update(bq, cc_new);
+ }
+ 
++/* Capstan: some USB-C docks/hubs advertise 1.5 A or 3 A with the PD
++ * "USB suspend supported" flag and then suspend the idle data link,
++ * causing the stock driver to cut input current to suspend level (100 mA)
++ * so charging and Direct DC fail. Keeping the offered 1.5 A / 3 A current
++ * while suspended fixes docks without ever exceeding the port's offer;
++ * default-power ports (100 / 500 mA) keep the standard suspend rule.
++ */
++static bool ignore_usb_suspend = true;
++module_param(ignore_usb_suspend, bool, 0644);
++MODULE_PARM_DESC(ignore_usb_suspend,
++		 "Keep 1.5 A / 3 A USB-C PD current offer during USB link suspend (default Y)");
++
+ static void bq25898_chg_usb_pd_work(struct bq25898_device *bq)
+ {	enum	bq25898_icx_pd_properties	prop;
+ 	enum	charge_config_index cc_new = CHARGE_CONFIG_NONE;
+@@ -3057,6 +3069,10 @@ static void bq25898_chg_usb_pd_work(struct bq25898_device *bq)
+ 	default:
+ 		return;
+ 	}
++	if (usb_suspend && ignore_usb_suspend &&
++	    (prop == BQ25898_ICX_PD_SINK_1R5A ||
++	     prop == BQ25898_ICX_PD_SINK_3R0A))
++		usb_suspend = false;
+ 	if (usb_suspend) {
+ 		/* Down VBUS current when data link suspends.
+ 		 * See PD 7.2.4 Suspend Power Consumption and
+-- 
+2.56.1
+

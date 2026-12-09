@@ -1,0 +1,107 @@
+From 970d809ed650630d2b002d4fad9ae1a7eea0efdc Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:38:09 +0000
+Subject: [PATCH 61/62] Input: cyttsp5: ignore boot reset sentinel outside
+ launch-app and retry sysinfo
+
+---
+ drivers/input/touchscreen/cyttsp5.c | 35 ++++++++++++++++++++++++++---
+ 1 file changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/input/touchscreen/cyttsp5.c b/drivers/input/touchscreen/cyttsp5.c
+index ffb5392fd..25aa94d3c 100644
+--- a/drivers/input/touchscreen/cyttsp5.c
++++ b/drivers/input/touchscreen/cyttsp5.c
+@@ -196,6 +196,7 @@ struct cyttsp5_hid_desc {
+ struct cyttsp5 {
+ 	struct device *dev;
+ 	struct completion cmd_done;
++	bool want_sentinel;	/* launch-app reply is the reset sentinel */
+ 	struct cyttsp5_sysinfo sysinfo;
+ 	struct cyttsp5_hid_desc hid_desc;
+ 	u8 cmd_buf[CYTTSP5_PREALLOCATED_CMD_BUFFER];
+@@ -246,6 +247,9 @@ static int cyttsp5_write(struct cyttsp5 *ts, unsigned int reg, u8 *data,
+ 	if (size + 1 > HID_OUTPUT_MAX_CMD_SIZE)
+ 		return -E2BIG;
+ 
++	/* Drop any stale completion before issuing a command that awaits cmd_done */
++	reinit_completion(&ts->cmd_done);
++
+ 	/* High bytes of register address needed as first byte of cmd */
+ 	cmd[0] = (reg >> 8) & 0xFF;
+ 
+@@ -629,15 +633,18 @@ static int cyttsp5_hid_output_bl_launch_app(struct cyttsp5 *ts)
+ 	put_unaligned_le16(crc, &cmd[8]);
+ 	cmd[10] = HID_OUTPUT_BL_EOP;
+ 
++	ts->want_sentinel = true;
+ 	rc = cyttsp5_write(ts, HID_OUTPUT_REG, cmd,
+ 			   HID_OUTPUT_BL_LAUNCH_APP_SIZE);
+ 	if (rc) {
++		ts->want_sentinel = false;
+ 		dev_err(ts->dev, "Failed to write command %d", rc);
+ 		return rc;
+ 	}
+ 
+ 	rc = wait_for_completion_interruptible_timeout(&ts->cmd_done,
+ 				msecs_to_jiffies(CY_HID_OUTPUT_TIMEOUT_MS));
++	ts->want_sentinel = false;
+ 	if (rc <= 0) {
+ 		dev_err(ts->dev, "HID output cmd execution timed out\n");
+ 		rc = -ETIMEDOUT;
+@@ -712,7 +719,13 @@ static irqreturn_t cyttsp5_handle_irq(int irq, void *handle)
+ 
+ 	size = get_unaligned_le16(&ts->input_buf[0]);
+ 	if (size == 0) {
+-		/* reset */
++		/*
++		 * Reset sentinel: only expected as the reply to launch-app.
++		 * Completing cmd_done on a stray boot sentinel shifts every
++		 * subsequent command reply off by one.
++		 */
++		if (!ts->want_sentinel)
++			return IRQ_HANDLED;
+ 		report_id = 0;
+ 		size = 2;
+ 	} else {
+@@ -780,7 +793,7 @@ static int cyttsp5_fill_all_touch(struct cyttsp5 *ts)
+ 
+ static int cyttsp5_startup(struct cyttsp5 *ts)
+ {
+-	int error;
++	int error, i;
+ 
+ 	error = cyttsp5_deassert_int(ts);
+ 	if (error) {
+@@ -810,11 +823,27 @@ static int cyttsp5_startup(struct cyttsp5 *ts)
+ 		return error;
+ 	}
+ 
+-	error = cyttsp5_hid_output_get_sysinfo(ts);
++	/* Retry sysinfo if a stale reply leaves sensing geometry zeroed */
++	for (i = 0; i < 5; i++) {
++		error = cyttsp5_hid_output_get_sysinfo(ts);
++		if (!error && ts->sysinfo.sensing_conf_data.max_tch &&
++		    ts->sysinfo.sensing_conf_data.res_x &&
++		    ts->sysinfo.sensing_conf_data.res_y)
++			break;
++		dev_warn(ts->dev, "sysinfo attempt %d unusable (r=%d), retrying\n",
++			 i + 1, error);
++		msleep(50);
++	}
+ 	if (error) {
+ 		dev_err(ts->dev, "Error on getting sysinfo r=%d\n", error);
+ 		return error;
+ 	}
++	if (!ts->sysinfo.sensing_conf_data.max_tch ||
++	    !ts->sysinfo.sensing_conf_data.res_x ||
++	    !ts->sysinfo.sensing_conf_data.res_y) {
++		dev_err(ts->dev, "sysinfo geometry remained zero after retries\n");
++		return -ENODEV;
++	}
+ 
+ 	return error;
+ }
+-- 
+2.56.1
+
