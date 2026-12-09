@@ -43,8 +43,8 @@
 # capstan-widgets 0.7.0-2: the player's 1 s time tick stops with the panel off (PanelWatch, like the spectrum) and
 #   catches up on the first lit frame; home tile and lock-screen covers are decoded once and cached at device-pixel size.
 pkgname=capstan-widgets
-pkgver=0.9.0rc1
-pkgrel=2
+pkgver=0.9.0
+pkgrel=1
 pkgdesc="Capstan home-screen tiles, gold open-player button, and the full-screen player UI"
 arch=(any)
 license=(MIT)

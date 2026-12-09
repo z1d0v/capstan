@@ -1,20 +1,20 @@
 # Capstan image manifest: the release, its kernel and boot image, the root layout and every package version.
 # ci/test.sh checks the "package" lines against the PKGBUILDs; image/mkimage.sh copies this file to out/.
-release   capstan 0.9.0rc1 (2026-12-07)
-kernel    6.18.37-capstan618-31 (NXP lf-6.18.37-2.1.0 + the Capstan series; cold-boot tooling kernel618 d4cfc41)
+release   capstan 0.9.0 (2026-12-09)
+kernel    6.18.37-capstan618-34 (NXP lf-6.18.37-2.1.0 + the Capstan series, 62 patches)
 cmdline   rootwait root=PARTLABEL=userdata rootfstype=ext4 init=/usr/lib/systemd/systemd loglevel=3 quiet
           drm_kms_helper.fbdev_emulation=0 printk.devkmsg=on clk_imx8mp.mcore_booted=1 swiotlb=65536 cma=256M
           wm618.maxup=0 panic=10   (no clk_ignore_unused / pd_ignore_unused; the leading rootwait is swallowed)
 boot_a    3287f53a506e6fc740bd674f3038687048ef69c9e8eebae6688e82ebe0b80b28  (64 MiB AVB image on the reference player)
 root      emmc: PARTLABEL=userdata, ext4 LABEL=CAPSTAN_ROOT (CAPSTAN_ROOT_TARGET=emmc, the default)
           rescue/sd: microSD p1 FAT32 AM2FAT + p2 ext4 AM2ROOT (CAPSTAN_RESCUE on AM2FAT selects it)
-kmodules  /usr/lib/modules/6.18.37-capstan618-31 from the kernel build (not a package)
+kmodules  /usr/lib/modules/6.18.37-capstan618-34 from the kernel build (not a package)
 pinned    systemd 259.5 (capstan-systemd, generated from the pinned Arch Linux ARM PKGBUILD; IgnorePkg)
 
 package   capstan-device-am2                  0.7.0-2
 package   capstan-aquamarine                  0.16.0-1
 package   capstan-audio                       0.7.0-10
-package   capstan-base                        0.9.0rc1-1
+package   capstan-base                        0.9.0-1
 package   capstan-bluealsa                    5.0.0-11
 package   capstan-boot                        0.7.0-3
 package   capstan-clock                       0.7.0-2
@@ -35,7 +35,7 @@ package   capstan-session-hyprland            0.7.0-1
 package   capstan-session-sway                0.7.0-2
 package   capstan-splash                      0.7.0-6
 package   capstan-sway                        1.12-1
-package   capstan-sys                         0.9.0rc1-4
+package   capstan-sys                         0.9.0-1
 package   capstan-theme                       0.8.0-5
 package   capstan-theme-atlas-liner           0.8.0-5
 package   capstan-theme-midnight-gold         0.8.0-3
@@ -45,8 +45,8 @@ package   capstan-theme-tokyo-night           1:0.8.0-3
 package   capstan-theme-washi                 0.8.0-3
 package   capstan-wlroots                     0.20.2-1
 package   capstan-wvkbd                       0.21-3
-package   capstan-player                      0.9.0rc1-2
-package   capstan-settings                    0.9.0rc1-3
-package   capstan-shell                       0.9.0rc1-2
-package   capstan-ui                          0.9.0rc1-2
-package   capstan-widgets                     0.9.0rc1-2
+package   capstan-player                      0.9.0-1
+package   capstan-settings                    0.9.0-1
+package   capstan-shell                       0.9.0-1
+package   capstan-ui                          0.9.0-1
+package   capstan-widgets                     0.9.0-1

@@ -3,33 +3,77 @@
 All notable changes to Capstan are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.9.0rc1] - 2026-12-07
+## [0.9.0] - 2026-12-09
+
+Focused, local-library-first release bringing Cortex-M7 low-power audio offload,
+asynchronous bit-perfect USB DAC with DoP DSD, Quiet/Studio clock and IRQ
+isolation, a player-first UX across every theme, and Linux `6.18.37-capstan618-34`
+hardware hardening.
 
 ### Added
-- **Unified Library & Streaming Player (`capstan-player-ui`, `capstan-ui`, `capstan-shell`):**
-  Replaced the separate streaming UI with a unified mode inside `capstan-player-ui`
-  (`Library` offline vs `Streaming` online). Switching modes from Quick Settings
-  or the in-app mode pill automatically turns Wi-Fi on and fast-connects to known
-  networks (`capstan-sys wifi reconnect`), letting `capstan-radio-autooff` power
-  Wi-Fi back down after idle. In Streaming mode, the Library tab shows
-  `Albums | Playlists | Tracks` with `TIDAL | Qobuz` at top right, the full-screen
-  Player shows a subtle `STREAMING · TIDAL` / `QOBUZ` badge (with live seek and
-  spectrum), and switching modes keeps active playback running until you press
-  Play on another source.
-- **Streaming-aware Sound page (`capstan-player-ui`):** Keeps the identical Sound
-  layout while disabling local-MPD-only controls (`Remaster DSD`, `Volume leveling`)
-  with a clear `Local only` label when streaming, keeping EQ, PEQ, Crossfeed,
-  DSEE, DC Phase Linearizer, Vinyl Processor, and Normalizer active.
-- **Manual connect on known Wi-Fi networks (`capstan-settings`, `capstan-sys`):**
-  Added a `Connect` button on known disconnected networks in Settings, displayed
-  the connected SSID (e.g., `P1`) in Settings hub and Wireless rows, and kicked
-  an immediate `iwd` scan on `wifi on` for ~2 s auto-reconnection.
+- **Cortex-M7 Low-Power Audio Offload (LPA) & Drain Telemetry (`capstan-sys`, `capstan-settings`, `docs/LOWPOWER-M7.md`):**
+  - Offloads screen-off stereo PCM playback to the i.MX8MP Cortex-M7 (`lowpower`
+    ALSA output) while putting the Cortex-A53 cluster into `s2idle` on a 20 s
+    wake-and-refill cadence, waiting for the initial LP buffer fill before the
+    first suspend and preserving `DRAINING` recovery on wake.
+  - Added live M7 vs. A53 screen-off current telemetry (`lowpower_avg_ma` vs.
+    `a53_screen_off_avg_ma`) in `capstan-sys battery drain`, rich `lowpower`
+    status reporting in `capstan-sys dsp status`, an optimistic Low-Power Audio
+    toggle and drain readout in Settings → Battery, and dedicated architecture
+    documentation in `docs/LOWPOWER-M7.md`.
+- **Asynchronous USB DAC with DoP DSD64/DSD128 & 384 kHz (`capstan-platform`):**
+  - `capstan-usb-mode` now configures mainline `f_uac2` in `asynchronous` sync
+    mode for standalone USB DAC (`uac2` / `uac2-dsp`), advertises PCM rates up
+    to `384 kHz` (`44.1`–`384 kHz`), disables the host software volume/mute
+    feature unit, and falls back to `adaptive` automatically when paired with
+    `mtp` to stay within the DWC3 IN-endpoint budget.
+  - `capstan-uac2-bridge` drives mainline `f_uac2`’s `"Capture Pitch 1000000"`
+    asynchronous feedback control (`±0.01%` / `±100 ppm` hysteresis steps) so
+    the host paces audio to the Walkman’s crystal with zero dropped/inserted
+    samples and zero resampling, and auto-detects DoP markers (`0x05`/`0xFA`
+    across 8 periods before opening the DAC so DoP never plays as PCM noise) to
+    unpack DSD64 (`176.4 kHz`) and DSD128 (`352.8 kHz`) into native
+    `DSD_U32_LE` at `88.2` / `176.4 kHz` (`--dop auto|off`).
+- **Quiet / Studio Mode Steady CPU Clock & 6.18 IRQ Pinning (`capstan-sys`):**
+  - Engaging Quiet mode now holds `scaling_max_freq` at a steady `1.2 GHz` to
+    eliminate DVFS and PMIC I2C voltage hops during playback, restoring
+    `cpuinfo_max_freq` on exit (with zero battery impact in `mode="auto"`).
+  - Updated audio IRQ pinning (`AUDIO_IRQ_KEYWORDS`) to match Linux 6.18
+    audiomix SDMA2 (`30e10000`) and SAI3 (`audio-controller`) IRQs on CPU 3,
+    and re-applies the Quiet profile when `DdrFsp` releases.
+- **Linux `6.18.37-capstan618-34` Kernel Hardening (62 patches):**
+  - `cyttsp5` touchscreen boot reliability fix (`0061`): ignores stray
+    boot-time reset sentinels (`size == 0`) outside `launch-app`, clears stale
+    `cmd_done` completions before every command, and retries `get_sysinfo` when
+    sensing geometry is zeroed.
+  - `bq25898_icx_charger` USB-C dock/hub suspend fix (`0062`): retains 1.5 A /
+    3 A USB-C PD current offers across USB link suspend (`ignore_usb_suspend=Y`,
+    default on; standard 100/500 mA ports unchanged), fixing charging and
+    Direct DC through docks and hubs.
+- **Manual Wi-Fi Connect & Faster Reconnection (`capstan-settings`, `capstan-sys`):**
+  - Added a `Connect` action on known disconnected networks in Settings,
+    surfaced the connected SSID in the Settings hub and Wireless rows, and
+    triggered an immediate `iwd` scan on `wifi on` for ~2 s auto-reconnection.
 
 ### Changed
-- **Player-first across all themes (`capstan-ui`, `capstan-shell`):** All themes
-  now open directly into the Player (`template.HOME = False`), keeping the clean
-  full-screen Player ↔ floating mini-player + bottom tabs workflow without a
-  separate Home launcher page.
+- **Player-first UX across every theme (`capstan-ui`, `capstan-shell`):** All
+  six shipped themes now open directly into the full-screen Player
+  (`template.HOME = False`), keeping the streamlined Player ↔ floating
+  mini-player + bottom navigation workflow without a separate Home launcher.
+- **Leaner 6.18 kernel image (`capstan618_defconfig`):** Dropped unused
+  `CONFIG_TEE` / `CONFIG_OPTEE` from the 6.18 kernel defconfig (~130 KiB
+  smaller uncompressed `Image`; the WM1AM2 uses Sony Trusty rather than OP-TEE,
+  and Capstan’s minimal SNVS RTC/power-key fast-SMC in patch `0014` stays
+  intact).
+
+### Removed
+- **Online streaming integration (`capstan-stream`, TIDAL, Qobuz):** Completely
+  removed all online streaming code, UI, Settings pages, Quick Settings mode
+  toggle, daemon hooks, tests, and documentation across Capstan (−7,551 lines
+  across 93 files) to focus strictly on a fast, bit-perfect local-library DAP
+  and USB DAC. Restored the clean local Library header and preserved the
+  generic `/run/capstan/playback.d/` hook, Wi-Fi, Bluetooth, USB DAC, and
+  Cortex-M7 LPA.
 
 ## [0.8.1] - 2026-12-07
 
