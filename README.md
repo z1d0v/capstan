@@ -3,7 +3,7 @@
 [![Lint](https://github.com/z1d0v/capstan/actions/workflows/lint.yml/badge.svg)](https://github.com/z1d0v/capstan/actions/workflows/lint.yml)
 [![Test](https://github.com/z1d0v/capstan/actions/workflows/test.yml/badge.svg)](https://github.com/z1d0v/capstan/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Release: 0.8.0](https://img.shields.io/badge/version-0.8.0-c5a059.svg)](VERSION)
+[![Release: 0.9.2](https://img.shields.io/badge/version-0.9.2-c5a059.svg)](VERSION)
 
 **Drive your own device.** A lean, fast-booting Arch Linux ARM operating system
 for the Sony Walkman NW-WM1AM2 and NW-WM1ZM2 digital audio players. Built as a
@@ -21,13 +21,20 @@ DAC with a responsive, purpose-built Wayland music interface.
 
 ## Features
 
-- **Bit-perfect DAC & DSD:** Direct ALSA routing to the CXD3778GF on 3.5 mm
-  single-ended and 4.4 mm balanced outputs, with startup volume capping,
-  unplug-to-pause protection, and native DSD on balanced output.
+- **Bit-perfect DAC, DSD & Async USB DAC:** Direct ALSA routing to the
+  CXD3778GF on 3.5 mm single-ended and 4.4 mm balanced outputs, with startup
+  volume capping, unplug-to-pause protection, native DSD on balanced output,
+  and an asynchronous bit-perfect USB DAC gadget supporting up to 384 kHz PCM
+  and DoP DSD64/DSD128.
+- **Cortex-M7 Low-Power Audio & Deep Sleep:** Screen-off stereo PCM playback
+  offloads to the i.MX8MP Cortex-M7 coprocessor with automatic `400 MT/s` DDR
+  (`FSP1`) scaling and full Cortex-A53 `deep` sleep between 32-second ring
+  refills, plus full-off CXD3778GF power-down in idle standby.
 - **Modular DSP pipeline:** Optional `capstan-dsp` chain with 10-band EQ,
-  phase linearizer, dynamic normalizer, ReplayGain, and a -1 dBFS limiter —
-  plus owner-extracted vendor wrappers (Vinyl Processor and DSEE Ultimate via
-  `capstan-effects-am2`). Untouched PCM stays bit-perfect.
+  16-band parametric EQ (AutoEQ/EqualizerAPO import), Bauer/BS2B headphone
+  crossfeed, phase linearizer, dynamic normalizer, ReplayGain, and a -1 dBFS
+  limiter — plus owner-extracted vendor wrappers (Vinyl Processor and DSEE
+  Ultimate via `capstan-effects-am2`). Untouched PCM stays bit-perfect.
 - **Fast Wayland UI:** `sway` 1.12 with wlroots pixman at ~60 fps on the
   720×1280 portrait panel (Hyprland optional), hardware keys, edge gestures,
   six themes, per-theme boot splashes, and live spectrum visualizers.
@@ -83,20 +90,24 @@ from your own device.
 - [Build Guide](docs/BUILD.md) — host setup, kernel, `boot.img`, packages, and rootfs image
 - [Architecture](docs/ARCHITECTURE.md) — boot chain, services, storage, and security model
 - [Audio & DSP](docs/AUDIO.md) — CXD3778GF routing, ALSA/UCM, MPD, DSD, and effects
+- [Cortex-M7 Low-Power Audio](docs/LOWPOWER-M7.md) — M7 offload, `400 MT/s` DDR scaling, and `deep` sleep refills
 - [System Control](docs/SYSTEM.md) · [Compositor](docs/COMPOSITOR.md) · [Radio](docs/RADIO.md) · [Themes](docs/THEMES.md) · [Recovery](docs/RECOVERY.md) · [Vendor Files](docs/VENDOR-FILES.md)
 - [Documentation Index](docs/README.md) · [Changelog](CHANGELOG.md)
 
 ## Status
 
-Capstan **v0.8.0** runs day to day on the Sony NW-WM1AM2 (and targets the
+Capstan **v0.9.2** runs day to day on the Sony NW-WM1AM2 (and targets the
 NW-WM1ZM2):
 
-- **Working:** Linux 6.18 eMMC/microSD boot (~11 s to UI), per-theme boot
-  splash, bit-perfect PCM/DSD, Cortex-M7 low-power audio, modular DSP,
-  ~60 fps `sway` touch UI with six themes and spectrum visualizers, Wi-Fi,
-  Bluetooth A2DP, and DAC standby wake.
-- **In progress:** One-step installer, hardware-verified LDAC testing,
-  suspend button-wake validation, and additional hardware targets.
+- **Working:** Linux `6.18.37-capstan618-38` eMMC/microSD boot (~11 s to UI),
+  per-theme boot splash, bit-perfect PCM/DSD, Cortex-M7 low-power audio with
+  `deep` sleep and automatic `400 MT/s` DDR `busfreq`, asynchronous USB DAC
+  (384 kHz + DoP DSD), full-off DAC idle standby, modular DSP (10-band EQ,
+  PEQ, crossfeed, ReplayGain, phase linearizer, normalizer, Vinyl, DSEE),
+  ~60 fps `sway` touch UI with six themes and spectrum visualizers, Wi-Fi, and
+  Bluetooth A2DP.
+- **In progress:** One-step installer, hardware-verified LDAC testing, and
+  additional hardware targets.
 
 ## Contributing & License
 

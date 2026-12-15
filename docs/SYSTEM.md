@@ -153,11 +153,13 @@ wake.
 A first `mem`/`deep` pass (power-key wake, and an unplugged rtcwake that
 brought the panel back) was done on 16 Nov 2026. A plugged rtcwake while
 the screen was on did not bring the panel back; that is what the 0.1.0-7
-resume policy above is for. Remaining: `s2idle` vs `deep`, a long
-battery-drain measurement, and native confirmation of a hung-player force
-off. Since capstan-sys 0.7.0-3 the packaged defaults are `auto_suspend_min = 10` and `pause_sleep_s = 30`
-(validated on the NW-WM1AM2, 6.18 eMMC root, 30 Nov 2026). `power.conf` and `audio.conf` are pacman backup files:
-an edited copy is kept and the new defaults land in `.pacnew`, so merge them by hand.
+resume policy above is for. Since `capstan-sys` 0.7.0-3 the packaged defaults
+are `auto_suspend_min = 10` and `pause_sleep_s = 30`, and since `0.9.2`
+(`6.18.37-capstan618-38`) both idle standby (`sleep_mode = deep`, with
+CXD3778GF full-off standby) and active Cortex-M7 playback
+(`lowpower_sleep = deep`, with autonomous ~24 s MU1 refill wakes) use `deep`
+sleep. `power.conf` and `audio.conf` are pacman backup files: an edited copy
+is kept and new defaults land in `.pacnew`, so merge them by hand.
 
 1. Read-only first: `cat /sys/power/mem_sleep` and the wakeup flags, e.g.
    `grep . /sys/class/input/*/device/power/wakeup /sys/devices/platform/*snvs*/*/power/wakeup 2>/dev/null`.
