@@ -1,0 +1,660 @@
+From 75f6cb15d723d9356e528af4ce8047d55fbb9d80 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 10:34:20 +0000
+Subject: [PATCH 64/64] arm64/soc: imx8mp-icx1298: route all 19 PM domains via
+ ATF and port Sony 5.4 FSP1 400 MT/s busfreq
+
+- Replace gpcv2 (gpc@303a0000) in imx8mp-icx1298-coldboot.dts with all 19
+  Sony 5.4 fsl,imx8m-pm-domain nodes (domain-index 0..18 -> IMX_SIP_GPC),
+  keeping hsiomix active-wakeup/rpm-always-on and IMX8MP_CLK_HSIO_ROOT in
+  init-on-array so ATF's pu_domain_status stays in sync with hardware.
+- Port Sony 5.4 busfreq enable-ddr-400mts (FSP1 = 400 MT/s via sys_pll1_800m
+  and dram_alt_src = 400 MHz) and enable-gic-100mts (gic_div = origin / 5)
+  into busfreq-imx8mq.c and enable both on imx8mp-icx1298-coldboot.dts.
+- Balance audiomix_pd clock refcounts across LPA suspend/resume via
+  lpa_kept_on and sync rpm-always-on domains into ATF at probe.
+- Map SRC_GPR10 (0x30390098) once at probe in imx-pcm-rpmsg-icx.c instead
+  of calling ioremap/iounmap inside atomic pcm trigger.
+---
+ .../dts/freescale/imx8mp-icx1298-coldboot.dts | 292 ++++++++++++++++--
+ drivers/soc/imx/busfreq-imx8mq.c              |  94 ++++--
+ drivers/soc/imx/imx8m_pm_domains.c            |  14 +-
+ sound/soc/fsl/imx-pcm-rpmsg-icx.c             |  37 ++-
+ 4 files changed, 370 insertions(+), 67 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/freescale/imx8mp-icx1298-coldboot.dts b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-coldboot.dts
+index 7e9f0b0aa..6172dd8f5 100644
+--- a/arch/arm64/boot/dts/freescale/imx8mp-icx1298-coldboot.dts
++++ b/arch/arm64/boot/dts/freescale/imx8mp-icx1298-coldboot.dts
+@@ -8,7 +8,10 @@
+  *    at 0x55000000, buffers from vdevbuffer)
+  *  - rpmsg_i2s: Sony low-power playback (LPA) DAI, hw:N,2
+  *  - audio_reserved as a DMA pool (5.4: LPA/SAI buffers come from it)
+- *  - busfreq (DDR DVFS through ATF; lcdif/dsim/esdhc/dwc3/SAI vote)
++ *  - busfreq (DDR DVFS through ATF at Sony's 400 MT/s FSP1 + 100 MHz GIC)
++ *  - all 19 SoC power domains routed via ATF IMX_SIP_GPC (fsl,imx8m-pm-domain)
++ *    matching Sony's 5.4 DTB so Sony's bl31 pu_domain_status stays in sync
++ *    during M7 LPA deep suspend (DSM)
+  *
+  * Never use this DTB with kexec from Android: the M7 vrings would be
+  * re-initialised under a running remote and DDR DVFS state is unknown.
+@@ -17,28 +20,215 @@
+ #include "imx8mp-icx1298-charger.dts"
+ 
+ /*
+- * Match NXP imx8mp-evk-rpmsg.dts: hand AUDIOMIX power-domain control to ATF
+- * (fsl,imx8m-pm-domain -> IMX_SIP_GPC) so Sony's bl31 tracks AUDIOMIX state
+- * alongside SRC_GPR9 during M7 LPA deep suspend, and mark active-wakeup so
+- * Linux genpd leaves AUDIOMIX powered while rpmsg-i2s streams.
++ * Remove mainline gpcv2 (direct GPC MMIO) so every power-domain transition
++ * goes through Sony's ATF IMX_SIP_GPC (fsl,imx8m-pm-domain), matching Sony
++ * 5.4's DTB and keeping ATF's internal pu_domain_status in sync during
++ * PSCI SYSTEM_SUSPEND (both normal DSM and M7 LPA DSM).
+  */
+-/delete-node/ &pgc_audio;
++/delete-node/ &gpc;
+ 
+ / {
+-	audiomix_pd: audiomix-pd {
+-		compatible = "fsl,imx8m-pm-domain";
+-		#power-domain-cells = <0>;
+-		domain-index = <5>;
+-		domain-name = "audiomix";
+-		active-wakeup;
+-		clocks = <&clk IMX8MP_CLK_AUDIO_AHB_ROOT>,
+-			 <&clk IMX8MP_CLK_AUDIO_AXI_ROOT>;
+-		assigned-clocks = <&clk IMX8MP_CLK_AUDIO_AHB>,
+-				  <&clk IMX8MP_CLK_AUDIO_AXI_SRC>;
+-		assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_800M>,
+-					 <&clk IMX8MP_SYS_PLL1_800M>;
+-		assigned-clock-rates = <400000000>,
+-				       <800000000>;
++	power-domains {
++		compatible = "simple-bus";
++
++		hsiomix_pd: hsiomix-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			active-wakeup;
++			rpm-always-on;
++			#power-domain-cells = <0>;
++			domain-index = <0>;
++			domain-name = "hsiomix";
++			clocks = <&clk IMX8MP_CLK_HSIO_AXI>,
++				 <&clk IMX8MP_CLK_HSIO_ROOT>;
++			assigned-clocks = <&clk IMX8MP_CLK_HSIO_AXI>;
++			assigned-clock-parents = <&clk IMX8MP_SYS_PLL2_500M>;
++			assigned-clock-rates = <500000000>;
++		};
++
++		pcie_pd: pcie-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <1>;
++			domain-name = "pcie";
++			parent-domains = <&hsiomix_pd>;
++		};
++
++		usbotg1_pd: usbotg1-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <2>;
++			domain-name = "usb_otg1";
++			parent-domains = <&hsiomix_pd>;
++		};
++
++		usbotg2_pd: usbotg2-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <3>;
++			domain-name = "usb_otg2";
++			parent-domains = <&hsiomix_pd>;
++		};
++
++		mlmix_pd: mlmix-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <4>;
++			domain-name = "mlmix";
++			clocks = <&clk IMX8MP_CLK_ML_AXI>,
++				 <&clk IMX8MP_CLK_ML_AHB>,
++				 <&clk IMX8MP_CLK_NPU_ROOT>;
++			assigned-clocks = <&clk IMX8MP_CLK_ML_CORE>,
++					  <&clk IMX8MP_CLK_ML_AXI>,
++					  <&clk IMX8MP_CLK_ML_AHB>;
++			assigned-clock-parents = <&clk IMX8MP_SYS_PLL2_1000M>,
++						 <&clk IMX8MP_SYS_PLL1_800M>,
++						 <&clk IMX8MP_SYS_PLL1_800M>;
++			assigned-clock-rates = <1000000000>,
++					       <800000000>,
++					       <400000000>;
++		};
++
++		audiomix_pd: audiomix-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <5>;
++			domain-name = "audiomix";
++			active-wakeup;
++			clocks = <&clk IMX8MP_CLK_AUDIO_AHB_ROOT>,
++				 <&clk IMX8MP_CLK_AUDIO_AXI_ROOT>;
++			assigned-clocks = <&clk IMX8MP_CLK_AUDIO_AHB>,
++					  <&clk IMX8MP_CLK_AUDIO_AXI_SRC>;
++			assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_800M>,
++						 <&clk IMX8MP_SYS_PLL1_800M>;
++			assigned-clock-rates = <400000000>,
++					       <800000000>;
++		};
++
++		gpumix_pd: gpumix-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <6>;
++			domain-name = "gpumix";
++			clocks = <&clk IMX8MP_CLK_GPU_ROOT>,
++				 <&clk IMX8MP_CLK_GPU_AHB>,
++				 <&clk IMX8MP_CLK_GPU_AXI>;
++			assigned-clocks = <&clk IMX8MP_CLK_GPU_AXI>,
++					  <&clk IMX8MP_CLK_GPU_AHB>;
++			assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_800M>,
++						 <&clk IMX8MP_SYS_PLL1_800M>;
++			assigned-clock-rates = <800000000>, <400000000>;
++		};
++
++		gpu2d_pd: gpu2d-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <7>;
++			domain-name = "gpu2d";
++			parent-domains = <&gpumix_pd>;
++			clocks = <&clk IMX8MP_CLK_GPU2D_ROOT>;
++		};
++
++		gpu3d_pd: gpu3d-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <8>;
++			domain-name = "gpu3d";
++			parent-domains = <&gpumix_pd>;
++			clocks = <&clk IMX8MP_CLK_GPU3D_ROOT>,
++				 <&clk IMX8MP_CLK_GPU3D_SHADER_CORE>;
++		};
++
++		vpumix_pd: vpumix-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <9>;
++			domain-name = "vpumix";
++			clocks = <&clk IMX8MP_CLK_VPU_ROOT>;
++		};
++
++		vpug1_pd: vpug1-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <10>;
++			domain-name = "vpu_g1";
++			parent-domains = <&vpumix_pd>;
++			clocks = <&clk IMX8MP_CLK_VPU_G1_ROOT>;
++		};
++
++		vpug2_pd: vpug2-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <11>;
++			domain-name = "vpu_g2";
++			parent-domains = <&vpumix_pd>;
++			clocks = <&clk IMX8MP_CLK_VPU_G2_ROOT>;
++		};
++
++		vpuh1_pd: vpuh1-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <12>;
++			domain-name = "vpu_h1";
++			parent-domains = <&vpumix_pd>;
++			clocks = <&clk IMX8MP_CLK_VPU_VC8KE_ROOT>;
++		};
++
++		mediamix_pd: mediamix-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <13>;
++			domain-name = "mediamix";
++			clocks = <&clk IMX8MP_CLK_MEDIA_AXI_ROOT>,
++				 <&clk IMX8MP_CLK_MEDIA_APB_ROOT>;
++		};
++
++		ispdwp_pd: ispdwp-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <14>;
++			domain-name = "ispdwp";
++			parent-domains = <&mediamix_pd>;
++			clocks = <&clk IMX8MP_CLK_MEDIA_ISP_ROOT>;
++		};
++
++		mipiphy1_pd: mipiphy1-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <15>;
++			domain-name = "mipi_phy1";
++			parent-domains = <&mediamix_pd>;
++		};
++
++		mipiphy2_pd: mipiphy2-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <16>;
++			domain-name = "mipi_phy2";
++			parent-domains = <&mediamix_pd>;
++		};
++
++		hdmimix_pd: hdmimix-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <17>;
++			domain-name = "hdmimix";
++			clocks = <&clk IMX8MP_CLK_HDMI_ROOT>,
++				 <&clk IMX8MP_CLK_HDMI_APB>,
++				 <&clk IMX8MP_CLK_HDMI_REF_266M>;
++			assigned-clocks = <&clk IMX8MP_CLK_HDMI_AXI>,
++					  <&clk IMX8MP_CLK_HDMI_APB>;
++			assigned-clock-parents = <&clk IMX8MP_SYS_PLL2_500M>,
++						 <&clk IMX8MP_SYS_PLL1_133M>;
++			assigned-clock-rates = <500000000>, <133000000>;
++		};
++
++		hdmiphy_pd: hdmiphy-pd {
++			compatible = "fsl,imx8m-pm-domain";
++			#power-domain-cells = <0>;
++			domain-index = <18>;
++			domain-name = "hdmi_phy";
++			parent-domains = <&hdmimix_pd>;
++		};
+ 	};
+ 
+ 	rpmsg: rpmsg {
+@@ -59,6 +249,10 @@ &mu 1 1
+ 	};
+ };
+ 
++&clk {
++	init-on-array = <IMX8MP_CLK_HSIO_ROOT>;
++};
++
+ &mu {
+ 	status = "okay";
+ };
+@@ -79,6 +273,50 @@ &dsp {
+ 	power-domains = <&audiomix_pd>;
+ };
+ 
++&media_blk_ctrl {
++	power-domains = <&mediamix_pd>,
++			<&mipiphy1_pd>,
++			<&mipiphy1_pd>,
++			<&mediamix_pd>,
++			<&mediamix_pd>,
++			<&mipiphy2_pd>,
++			<&mediamix_pd>,
++			<&ispdwp_pd>,
++			<&ispdwp_pd>,
++			<&mipiphy2_pd>;
++};
++
++&hsio_blk_ctrl {
++	power-domains = <&hsiomix_pd>, <&hsiomix_pd>,
++			<&usbotg1_pd>, <&usbotg2_pd>,
++			<&hsiomix_pd>, <&pcie_pd>;
++};
++
++&hdmi_blk_ctrl {
++	power-domains = <&hdmimix_pd>, <&hdmimix_pd>,
++			<&hdmimix_pd>, <&hdmimix_pd>,
++			<&hdmimix_pd>, <&hdmimix_pd>,
++			<&hdmimix_pd>, <&hdmiphy_pd>,
++			<&hdmimix_pd>, <&hdmimix_pd>;
++};
++
++&gpu3d {
++	power-domains = <&gpu3d_pd>;
++};
++
++&gpu2d {
++	power-domains = <&gpu2d_pd>;
++};
++
++&vpumix_blk_ctrl {
++	power-domains = <&vpumix_pd>, <&vpug1_pd>,
++			<&vpug2_pd>, <&vpuh1_pd>;
++};
++
++&npu {
++	power-domains = <&mlmix_pd>;
++};
++
+ &rpmsg_i2s {
+ 	power-domains = <&audiomix_pd>;
+ 	clocks = <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_SAI3_IPG>,
+@@ -91,5 +329,19 @@ &rpmsg_i2s {
+ };
+ 
+ &{/busfreq} {
++	clocks = <&clk IMX8MP_DRAM_PLL_OUT>, <&clk IMX8MP_CLK_DRAM_ALT>,
++		 <&clk IMX8MP_CLK_DRAM_APB>, <&clk IMX8MP_CLK_DRAM_APB>,
++		 <&clk IMX8MP_CLK_DRAM_CORE>, <&clk IMX8MP_CLK_DRAM_ALT_ROOT>,
++		 <&clk IMX8MP_SYS_PLL1_40M>, <&clk IMX8MP_SYS_PLL1_100M>,
++		 <&clk IMX8MP_SYS_PLL2_333M>, <&clk IMX8MP_CLK_NOC>,
++		 <&clk IMX8MP_CLK_AHB>, <&clk IMX8MP_CLK_MAIN_AXI>,
++		 <&clk IMX8MP_CLK_24M>, <&clk IMX8MP_SYS_PLL1_800M>,
++		 <&clk IMX8MP_DRAM_PLL>, <&clk IMX8MP_CLK_GIC>;
++	clock-names = "dram_pll", "dram_alt_src", "dram_apb_src", "dram_apb_pre_div",
++		      "dram_core", "dram_alt_root", "sys_pll1_40m", "sys_pll1_100m",
++		      "sys_pll2_333m", "noc_div", "ahb_div", "main_axi_src", "osc_24m",
++		      "sys_pll1_800m", "dram_pll_div", "gic_div";
++	enable-gic-100mts;
++	enable-ddr-400mts;
+ 	status = "okay";
+ };
+diff --git a/drivers/soc/imx/busfreq-imx8mq.c b/drivers/soc/imx/busfreq-imx8mq.c
+index afc07696e..55406dfa9 100644
+--- a/drivers/soc/imx/busfreq-imx8mq.c
++++ b/drivers/soc/imx/busfreq-imx8mq.c
+@@ -56,7 +56,11 @@ static bool cancel_reduce_bus_freq;
+ 
+ static unsigned int fsp_table[4];
+ static unsigned long origin_noc_rate;
++static unsigned long origin_gic_rate;
+ static int low_bus_mode_fsp_index;
++static int audio_bus_mode_fsp_index;
++static bool ddr_400mts;
++static bool gic_100mts;
+ /* no bypass or dll off mode support if lowest fsp > 667mts */
+ static bool bypass_support = true;
+ 
+@@ -72,6 +76,7 @@ static struct clk *dram_core_clk;
+ static struct clk *dram_apb_src;
+ static struct clk *dram_apb_pre_div;
+ static struct clk *noc_div;
++static struct clk *gic_div;
+ static struct clk *main_axi_src;
+ static struct clk *ahb_div;
+ static struct clk *osc_25m;
+@@ -100,6 +105,37 @@ static void update_bus_freq(int target_freq)
+ 	local_irq_enable();
+ }
+ 
++static void enter_bypass_low_bus(void)
++{
++	/* prepare the necessary clk before frequency change */
++	clk_prepare_enable(sys1_pll_40m);
++	clk_prepare_enable(dram_alt_root);
++	if (ddr_400mts) {
++		clk_prepare_enable(sys1_pll_800m);
++
++		update_bus_freq(audio_bus_mode_fsp_index);
++
++		clk_set_parent(dram_alt_src, sys1_pll_800m);
++		clk_set_parent(dram_core_clk, dram_alt_root);
++		clk_set_parent(dram_apb_src, sys1_pll_40m);
++		clk_set_rate(dram_apb_pre_div, 20000000);
++		clk_set_rate(dram_alt_src, 400000000);
++		clk_disable_unprepare(sys1_pll_800m);
++	} else {
++		clk_prepare_enable(sys1_pll_100m);
++
++		update_bus_freq(low_bus_mode_fsp_index);
++
++		clk_set_parent(dram_alt_src, sys1_pll_100m);
++		clk_set_parent(dram_core_clk, dram_alt_root);
++		clk_set_parent(dram_apb_src, sys1_pll_40m);
++		clk_set_rate(dram_apb_pre_div, 20000000);
++		clk_disable_unprepare(sys1_pll_100m);
++	}
++	clk_disable_unprepare(sys1_pll_40m);
++	clk_disable_unprepare(dram_alt_root);
++}
++
+ static void reduce_bus_freq(void)
+ {
+ 	u32 rate;
+@@ -114,20 +150,7 @@ static void reduce_bus_freq(void)
+ 	if (audio_bus_count) {
+ 		if (cur_bus_freq_mode == BUS_FREQ_HIGH) {
+ 			if (bypass_support) {
+-				/* prepare the necessary clk before frequency change */
+-				clk_prepare_enable(sys1_pll_40m);
+-				clk_prepare_enable(dram_alt_root);
+-				clk_prepare_enable(sys1_pll_100m);
+-
+-				update_bus_freq(low_bus_mode_fsp_index);
+-
+-				clk_set_parent(dram_alt_src, sys1_pll_100m);
+-				clk_set_parent(dram_core_clk, dram_alt_root);
+-				clk_set_parent(dram_apb_src, sys1_pll_40m);
+-				clk_set_rate(dram_apb_pre_div, 20000000);
+-				clk_disable_unprepare(sys1_pll_100m);
+-				clk_disable_unprepare(sys1_pll_40m);
+-				clk_disable_unprepare(dram_alt_root);
++				enter_bypass_low_bus();
+ 			} else {
+ 				update_bus_freq(low_bus_mode_fsp_index);
+ 				/*
+@@ -150,6 +173,8 @@ static void reduce_bus_freq(void)
+ 				return;
+ 			}
+ 			clk_set_rate(ahb_div, rate / 6);
++			if (gic_100mts && gic_div && origin_gic_rate)
++				clk_set_rate(gic_div, origin_gic_rate / 5);
+ 			clk_set_parent(main_axi_src, osc_25m);
+ 		}
+ 
+@@ -159,20 +184,7 @@ static void reduce_bus_freq(void)
+ 	} else {
+ 		if (cur_bus_freq_mode == BUS_FREQ_HIGH) {
+ 			if (bypass_support) {
+-				/* prepare the necessary clk before frequency change */
+-				clk_prepare_enable(sys1_pll_40m);
+-				clk_prepare_enable(dram_alt_root);
+-				clk_prepare_enable(sys1_pll_100m);
+-
+-				update_bus_freq(low_bus_mode_fsp_index);
+-
+-				clk_set_parent(dram_alt_src, sys1_pll_100m);
+-				clk_set_parent(dram_core_clk, dram_alt_root);
+-				clk_set_parent(dram_apb_src, sys1_pll_40m);
+-				clk_set_rate(dram_apb_pre_div, 20000000);
+-				clk_disable_unprepare(sys1_pll_100m);
+-				clk_disable_unprepare(sys1_pll_40m);
+-				clk_disable_unprepare(dram_alt_root);
++				enter_bypass_low_bus();
+ 			} else {
+ 				update_bus_freq(low_bus_mode_fsp_index);
+ 				/*
+@@ -196,6 +208,8 @@ static void reduce_bus_freq(void)
+ 				return;
+ 			}
+ 			clk_set_rate(ahb_div, rate / 6);
++			if (gic_100mts && gic_div && origin_gic_rate)
++				clk_set_rate(gic_div, origin_gic_rate / 5);
+ 			clk_set_parent(main_axi_src, osc_25m);
+ 		}
+ 
+@@ -289,6 +303,8 @@ static int set_high_bus_freq(int high_bus_freq)
+ 	clk_set_rate(noc_div, origin_noc_rate);
+ 	clk_set_rate(ahb_div, 133333333);
+ 	clk_set_parent(main_axi_src, sys2_pll_333m);
++	if (gic_100mts && gic_div && origin_gic_rate)
++		clk_set_rate(gic_div, origin_gic_rate);
+ 
+ 	high_bus_freq_mode = 1;
+ 	audio_bus_freq_mode = 0;
+@@ -478,10 +494,11 @@ static ssize_t bus_freq_status_show(struct device *dev,
+ 				struct device_attribute *attr, char *buf)
+ {
+ 	return sysfs_emit(buf,
+-		"mode=%d high=%d audio=%d low=%d active=%d suspended=%d low_fsp=%d bypass=%d fsp=%u,%u,%u,%u dram_hz=%lu\n",
++		"mode=%d high=%d audio=%d low=%d active=%d suspended=%d low_fsp=%d audio_fsp=%d ddr400=%d gic100=%d bypass=%d fsp=%u,%u,%u,%u dram_hz=%lu\n",
+ 		cur_bus_freq_mode, high_bus_count, audio_bus_count, low_bus_count,
+ 		bus_freq_scaling_is_active, busfreq_suspended,
+-		low_bus_mode_fsp_index, bypass_support ? 1 : 0,
++		low_bus_mode_fsp_index, audio_bus_mode_fsp_index,
++		ddr_400mts ? 1 : 0, gic_100mts ? 1 : 0, bypass_support ? 1 : 0,
+ 		fsp_table[0], fsp_table[1], fsp_table[2], fsp_table[3],
+ 		dram_core_clk ? clk_get_rate(dram_core_clk) : 0UL);
+ }
+@@ -537,6 +554,13 @@ static int imx8mm_init_busfreq_clk(struct platform_device *pdev)
+ 	main_axi_src = devm_clk_get(&pdev->dev, "main_axi_src");
+ 	osc_25m = devm_clk_get(&pdev->dev, "osc_24m");
+ 	sys2_pll_333m = devm_clk_get(&pdev->dev, "sys_pll2_333m");
++	if (gic_100mts) {
++		gic_div = devm_clk_get(&pdev->dev, "gic_div");
++		if (IS_ERR(gic_div)) {
++			dev_err(&pdev->dev, "failed to get gic_div clk\n");
++			return -EINVAL;
++		}
++	}
+ 
+ 	if (IS_ERR(dram_pll_clk) || IS_ERR(dram_alt_src) || IS_ERR(dram_alt_root) ||
+ 	    IS_ERR(dram_core_clk) || IS_ERR(dram_apb_src) || IS_ERR(dram_apb_pre_div) ||
+@@ -565,6 +589,8 @@ static int busfreq_probe(struct platform_device *pdev)
+ 	struct arm_smccc_res res;
+ 
+ 	busfreq_dev = &pdev->dev;
++	gic_100mts = of_property_read_bool(pdev->dev.of_node, "enable-gic-100mts");
++	ddr_400mts = of_property_read_bool(pdev->dev.of_node, "enable-ddr-400mts");
+ 
+ 	/* get the clock for DDRC */
+ 	if (of_machine_is_compatible("fsl,imx8mq"))
+@@ -582,6 +608,13 @@ static int busfreq_probe(struct platform_device *pdev)
+ 		WARN_ON(1);
+ 		return -EINVAL;
+ 	}
++	if (gic_100mts && gic_div) {
++		origin_gic_rate = clk_get_rate(gic_div);
++		if (origin_gic_rate == 0) {
++			WARN_ON(1);
++			return -EINVAL;
++		}
++	}
+ 
+ 	/*
+ 	 * Get the supported frequency, normally the lowest frequency point
+@@ -602,6 +635,7 @@ static int busfreq_probe(struct platform_device *pdev)
+ 			break;
+ 
+ 	low_bus_mode_fsp_index = i - 1;
++	audio_bus_mode_fsp_index = (i >= 2) ? (i - 2) : low_bus_mode_fsp_index;
+ 
+ 	/*
+ 	 * if lowest fsp data rate higher than 666mts, then no dll off mode or
+diff --git a/drivers/soc/imx/imx8m_pm_domains.c b/drivers/soc/imx/imx8m_pm_domains.c
+index 2b68285e3..b932094e4 100644
+--- a/drivers/soc/imx/imx8m_pm_domains.c
++++ b/drivers/soc/imx/imx8m_pm_domains.c
+@@ -42,6 +42,7 @@ struct imx8m_pm_domain {
+ 	struct clk *clk[MAX_CLK_NUM];
+ 	unsigned int num_clks;
+ 	struct regulator *reg;
++	bool lpa_kept_on;
+ };
+ 
+ enum imx8m_pm_domain_state {
+@@ -57,6 +58,11 @@ static int imx8m_pd_power_on(struct generic_pm_domain *genpd)
+ 	struct arm_smccc_res res;
+ 	int index, ret = 0;
+ 
++	if (domain->lpa_kept_on) {
++		domain->lpa_kept_on = false;
++		return 0;
++	}
++
+ 	/* power on the external supply */
+ 	if (!IS_ERR(domain->reg)) {
+ 		ret = regulator_enable(domain->reg);
+@@ -87,8 +93,10 @@ static int imx8m_pd_power_off(struct generic_pm_domain *genpd)
+ 	int index, ret = 0;
+ 
+ 	/* Keep AUDIOMIX (domain 5) and its root clocks alive while M7 LPA streams. */
+-	if (domain->domain_index == 5 && imx_lpa_is_enabled())
++	if (domain->domain_index == 5 && imx_lpa_is_enabled()) {
++		domain->lpa_kept_on = true;
+ 		return 0;
++	}
+ 
+ 	mutex_lock(&gpc_pd_mutex);
+ 	arm_smccc_smc(IMX_SIP_GPC, IMX_SIP_CONFIG_GPC_PM_DOMAIN, domain->domain_index,
+@@ -200,8 +208,10 @@ static int imx8m_pm_domain_probe(struct platform_device *pdev)
+ 	domain->pd.power_on = imx8m_pd_power_on;
+ 	if (of_property_read_bool(np, "active-wakeup"))
+ 		domain->pd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
+-	if (of_property_read_bool(np, "rpm-always-on"))
++	if (of_property_read_bool(np, "rpm-always-on")) {
+ 		domain->pd.flags |= GENPD_FLAG_RPM_ALWAYS_ON;
++		imx8m_pd_power_on(&domain->pd);
++	}
+ 
+ 	pm_genpd_init(&domain->pd, NULL, !(domain->pd.flags & GENPD_FLAG_RPM_ALWAYS_ON));
+ 
+diff --git a/sound/soc/fsl/imx-pcm-rpmsg-icx.c b/sound/soc/fsl/imx-pcm-rpmsg-icx.c
+index 324ab68d8..9ad2a4d94 100755
+--- a/sound/soc/fsl/imx-pcm-rpmsg-icx.c
++++ b/sound/soc/fsl/imx-pcm-rpmsg-icx.c
+@@ -34,26 +34,26 @@ EXPORT_SYMBOL(i2s_info_g);
+ #define LPA_ENABLED    0x00000500
+ #define IMX_SRC_BASE   0x30390000
+ #define SRC_GPR9       0x00000098
++static void __iomem *icx_src_gpr9_reg;
++
+ static void icx_lpa_enable(bool enable)
+ {
+ 	uint32_t val;
+-	void __iomem *src_gpr9_reg;
+ 
+-	src_gpr9_reg = ioremap(IMX_SRC_BASE + SRC_GPR9, sizeof(uint32_t));
+-
+-	/* Retrieve SRC GPR9 register content */
+-	val = readl(src_gpr9_reg);
+-	/* Clear LPA Flag */
+-	val &= LPA_CLEAR_MASK;
+-	/* Update content */
+-	if (enable) {
+-		val |= LPA_ENABLED;
+-		pr_info("LPA: enabled\n");
+-	} else {
+-		pr_info("LPA: disabled\n");
++	if (icx_src_gpr9_reg) {
++		/* Retrieve SRC GPR10 (0x30390098) register content */
++		val = readl(icx_src_gpr9_reg);
++		/* Clear LPA Flag */
++		val &= LPA_CLEAR_MASK;
++		/* Update content */
++		if (enable) {
++			val |= LPA_ENABLED;
++			pr_info("LPA: enabled\n");
++		} else {
++			pr_info("LPA: disabled\n");
++		}
++		writel(val, icx_src_gpr9_reg);
+ 	}
+-	writel(val, src_gpr9_reg);
+-	iounmap(src_gpr9_reg);
+ 	imx_lpa_set_enabled(enable);
+ }
+ 
+@@ -795,6 +795,13 @@ int imx_rpmsg_platform_register(struct device *dev)
+ 
+ 	i2s_info_g	=  &rpmsg_i2s->i2s_info;
+ 
++	if (!icx_src_gpr9_reg) {
++		icx_src_gpr9_reg = devm_ioremap(dev, IMX_SRC_BASE + SRC_GPR9,
++						sizeof(uint32_t));
++		if (!icx_src_gpr9_reg)
++			return -ENOMEM;
++	}
++
+ 	ret = devm_snd_soc_register_component(dev, &imx_rpmsg_soc_component,
+ 					       NULL, 0);
+ 	if (ret)
+-- 
+2.56.1
+

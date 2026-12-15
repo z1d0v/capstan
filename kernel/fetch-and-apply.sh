@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Shallow-clone NXP linux-imx at tag lf-6.18.37-2.1.0 (the NXP 6.18.37 release)
-# and apply the 60 Capstan patches in kernel/patches/. Does not build the kernel
+# and apply the 64 Capstan patches in kernel/patches/. Does not build the kernel
 # and does not write into this repository.
 #
 # Usage:
@@ -56,7 +56,7 @@ if [ -d "$DEST/.git" ]; then
   if [ "$ahead" -eq 0 ]; then
     apply_patches
     verify_dts
-    echo "applied 60 patches on $NXP_TAG in $DEST"
+    echo "applied 64 patches on $NXP_TAG in $DEST"
     exit 0
   fi
   if verify_dts; then
@@ -75,4 +75,4 @@ fi
 git clone --depth 1 --branch "$NXP_TAG" "$NXP_URL" "$DEST"
 apply_patches
 verify_dts
-echo "applied 60 patches on $NXP_TAG in $DEST"
+echo "applied 64 patches on $NXP_TAG in $DEST"

@@ -3,6 +3,52 @@
 All notable changes to Capstan are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.1] - 2026-12-15
+
+Kernel and low-power platform release (`6.18.37-capstan618-36`, 64 patches)
+fixing Cortex-M7 cold-boot auto-loading, aligning SoC power-domain management
+with the device's ATF firmware, and adding automatic `400 MT/s` DDR (`FSP1`) /
+`100 MHz` GIC `busfreq` scaling for screen-off battery playback.
+
+### Fixed
+- **Cortex-M7 `rpmsg-audio-channel` Cold-Boot Auto-Load (`0063`, `imx-i2s-rpmsg-icx`):**
+  - Added the missing `MODULE_DEVICE_TABLE(rpmsg, i2s_rpmsg_id_table)` alias
+    (`rpmsg:rpmsg-audio-channel`) so `imx-i2s-rpmsg-icx.ko` loads and binds the
+    M7 audio channel automatically on every cold boot (~7 s). Previously the
+    module had to be loaded manually, leaving `lowpower` (`hw:imxaudiocxd3778,2`)
+    unconnected after a reboot.
+- **AUDIOMIX LPA Suspend Protection & Balanced Clock Refcounting (`0063`, `0064`):**
+  - Guarded `clk-imx8mp-audiomix`, `imx8m_pm_domains`, and `fsl_rpmsg_i2s_icx`
+    with a built-in `imx_lpa_is_enabled()` state tracker and `lpa_kept_on`
+    refcount balance so `AUDIOMIX` and its clocks stay powered cleanly across
+    M7 `s2idle` sleep/wake cycles without leaking clock enable counts.
+- **Atomic-Safe `SRC_GPR10` LPA Flag Mapping (`0064`, `imx-pcm-rpmsg-icx`):**
+  - Mapped `SRC_GPR10` (`0x30390098`) once at driver probe via `devm_ioremap()`
+    instead of calling `ioremap()`/`iounmap()` inside atomic ALSA `pcm_trigger`.
+
+### Changed
+- **ATF-Managed SoC Power Domains (`0064`, `imx8mp-icx1298-coldboot.dts`):**
+  - Replaced direct `gpcv2` (`gpc@303a0000`) register writes with all 19
+    `fsl,imx8m-pm-domain` nodes (`domain-index` 0–18 routed via `IMX_SIP_GPC`),
+    including `hsiomix` (`active-wakeup; rpm-always-on;`) and
+    `IMX8MP_CLK_HSIO_ROOT` in `init-on-array`, keeping ATF's power-domain state
+    in sync with Linux across screen-off and sleep transitions.
+- **Automatic `400 MT/s` DDR (`FSP1`) & `100 MHz` GIC `busfreq` Scaling (`0063`, `0064`):**
+  - Added `enable-ddr-400mts` (`FSP1 = 400 MT/s` via `sys_pll1_800m` and
+    `dram_alt_src = 400 MHz`) and `enable-gic-100mts` (`gic_div = 100 MHz`)
+    support to `drivers/soc/imx/busfreq-imx8mq.c`, enabled both in
+    `imx8mp-icx1298-coldboot.dts`, and added live diagnostics at
+    `/sys/devices/platform/busfreq/status`.
+  - When unplugged with the screen off, LPDDR4 now drops automatically from
+    `2400 MT/s` to `400 MT/s` (and GIC from `500 MHz` to `100 MHz`) instead of
+    attempting the `100 MT/s` `FSP2` setpoint, and restores cleanly to
+    `2400 MT/s` on screen-on or USB attach.
+- **Documentation & Version Alignment (`capstan-base`, `capstan-sys`, `docs/LOWPOWER-M7.md`):**
+  - Updated `docs/LOWPOWER-M7.md`, `image/MANIFEST`, and `kernel/README.md` for
+    `6.18.37-capstan618-36` (64 patches), noting that idle/paused sleep uses
+    `deep` while active M7 playback stays on `s2idle` (the device's ATF `bl31`
+    hangs on `PSCI SYSTEM_SUSPEND` when `SRC_GPR10 = 0x500`).
+
 ## [0.9.0] - 2026-12-09
 
 Focused, local-library-first release bringing Cortex-M7 low-power audio offload,

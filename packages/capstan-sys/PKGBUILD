@@ -86,8 +86,9 @@
 #          SNK_UNATTACHED hold and restarts DRP toggling before the freeze; pause-sleep/auto-suspend wait for it,
 #          others' suspends are held on PrepareForSleep. Checked on the AM2 1 Dec 2026 (T1b, a userspace 1.5 s hold
 #          of the same kind): suspend 1.6 s after the unplug, the replug into the Mac woke it on IRQ 45 (fusb307).
+# 0.9.1-1: updated power.conf comments for 6.18.37-capstan618-36 automatic 400 MT/s DDR (FSP1) + 100 MHz GIC busfreq.
 pkgname=capstan-sys
-pkgver=0.9.0
+pkgver=0.9.1
 pkgrel=1
 pkgdesc="Capstan battery, charger, backlight, screen timeout, power, DSP and radio control helper (NW-WM1AM2 / WM1ZM2)"
 arch=('any')
@@ -109,7 +110,7 @@ sha256sums=('e76c778f80cb97cdd4109a9befe5ca058d74cfd49b63cc9c59c4875cb34deeab'
             '5eb967221e9526b4314b238f1dc65fb72ab49c6de07be79743973b2e6b7f9692'
             '4f5a8f0bca471cf5ba13297f56d918ae55f639a611065c1760d44894d0221950'
             '90f6d5f7934deadf2b2864f1d0b52fff1a4dc6f1800fc8a3b894f6c6b9a0aea7'
-            '4144e40e1a155627b0a7c4302febad92aebe76d902099b30c3c450cd5f695a30'
+            '90f0b9918306b695d6ec1706568ec65e2ced9a647011b6d94c4da2f4552c9fc6'
             '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968'
             '338259a9a282c5f62b5329924e07060f06b2cc06f17aa1f2126f07ec319b334e')
 

@@ -8,7 +8,10 @@
  *    at 0x55000000, buffers from vdevbuffer)
  *  - rpmsg_i2s: Sony low-power playback (LPA) DAI, hw:N,2
  *  - audio_reserved as a DMA pool (5.4: LPA/SAI buffers come from it)
- *  - busfreq (DDR DVFS through ATF; lcdif/dsim/esdhc/dwc3/SAI vote)
+ *  - busfreq (DDR DVFS through ATF at Sony's 400 MT/s FSP1 + 100 MHz GIC)
+ *  - all 19 SoC power domains routed via ATF IMX_SIP_GPC (fsl,imx8m-pm-domain)
+ *    matching Sony's 5.4 DTB so Sony's bl31 pu_domain_status stays in sync
+ *    during M7 LPA deep suspend (DSM)
  *
  * Never use this DTB with kexec from Android: the M7 vrings would be
  * re-initialised under a running remote and DDR DVFS state is unknown.
@@ -16,7 +19,218 @@
 
 #include "imx8mp-icx1298-charger.dts"
 
+/*
+ * Remove mainline gpcv2 (direct GPC MMIO) so every power-domain transition
+ * goes through Sony's ATF IMX_SIP_GPC (fsl,imx8m-pm-domain), matching Sony
+ * 5.4's DTB and keeping ATF's internal pu_domain_status in sync during
+ * PSCI SYSTEM_SUSPEND (both normal DSM and M7 LPA DSM).
+ */
+/delete-node/ &gpc;
+
 / {
+	power-domains {
+		compatible = "simple-bus";
+
+		hsiomix_pd: hsiomix-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			active-wakeup;
+			rpm-always-on;
+			#power-domain-cells = <0>;
+			domain-index = <0>;
+			domain-name = "hsiomix";
+			clocks = <&clk IMX8MP_CLK_HSIO_AXI>,
+				 <&clk IMX8MP_CLK_HSIO_ROOT>;
+			assigned-clocks = <&clk IMX8MP_CLK_HSIO_AXI>;
+			assigned-clock-parents = <&clk IMX8MP_SYS_PLL2_500M>;
+			assigned-clock-rates = <500000000>;
+		};
+
+		pcie_pd: pcie-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <1>;
+			domain-name = "pcie";
+			parent-domains = <&hsiomix_pd>;
+		};
+
+		usbotg1_pd: usbotg1-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <2>;
+			domain-name = "usb_otg1";
+			parent-domains = <&hsiomix_pd>;
+		};
+
+		usbotg2_pd: usbotg2-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <3>;
+			domain-name = "usb_otg2";
+			parent-domains = <&hsiomix_pd>;
+		};
+
+		mlmix_pd: mlmix-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <4>;
+			domain-name = "mlmix";
+			clocks = <&clk IMX8MP_CLK_ML_AXI>,
+				 <&clk IMX8MP_CLK_ML_AHB>,
+				 <&clk IMX8MP_CLK_NPU_ROOT>;
+			assigned-clocks = <&clk IMX8MP_CLK_ML_CORE>,
+					  <&clk IMX8MP_CLK_ML_AXI>,
+					  <&clk IMX8MP_CLK_ML_AHB>;
+			assigned-clock-parents = <&clk IMX8MP_SYS_PLL2_1000M>,
+						 <&clk IMX8MP_SYS_PLL1_800M>,
+						 <&clk IMX8MP_SYS_PLL1_800M>;
+			assigned-clock-rates = <1000000000>,
+					       <800000000>,
+					       <400000000>;
+		};
+
+		audiomix_pd: audiomix-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <5>;
+			domain-name = "audiomix";
+			active-wakeup;
+			clocks = <&clk IMX8MP_CLK_AUDIO_AHB_ROOT>,
+				 <&clk IMX8MP_CLK_AUDIO_AXI_ROOT>;
+			assigned-clocks = <&clk IMX8MP_CLK_AUDIO_AHB>,
+					  <&clk IMX8MP_CLK_AUDIO_AXI_SRC>;
+			assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_800M>,
+						 <&clk IMX8MP_SYS_PLL1_800M>;
+			assigned-clock-rates = <400000000>,
+					       <800000000>;
+		};
+
+		gpumix_pd: gpumix-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <6>;
+			domain-name = "gpumix";
+			clocks = <&clk IMX8MP_CLK_GPU_ROOT>,
+				 <&clk IMX8MP_CLK_GPU_AHB>,
+				 <&clk IMX8MP_CLK_GPU_AXI>;
+			assigned-clocks = <&clk IMX8MP_CLK_GPU_AXI>,
+					  <&clk IMX8MP_CLK_GPU_AHB>;
+			assigned-clock-parents = <&clk IMX8MP_SYS_PLL1_800M>,
+						 <&clk IMX8MP_SYS_PLL1_800M>;
+			assigned-clock-rates = <800000000>, <400000000>;
+		};
+
+		gpu2d_pd: gpu2d-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <7>;
+			domain-name = "gpu2d";
+			parent-domains = <&gpumix_pd>;
+			clocks = <&clk IMX8MP_CLK_GPU2D_ROOT>;
+		};
+
+		gpu3d_pd: gpu3d-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <8>;
+			domain-name = "gpu3d";
+			parent-domains = <&gpumix_pd>;
+			clocks = <&clk IMX8MP_CLK_GPU3D_ROOT>,
+				 <&clk IMX8MP_CLK_GPU3D_SHADER_CORE>;
+		};
+
+		vpumix_pd: vpumix-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <9>;
+			domain-name = "vpumix";
+			clocks = <&clk IMX8MP_CLK_VPU_ROOT>;
+		};
+
+		vpug1_pd: vpug1-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <10>;
+			domain-name = "vpu_g1";
+			parent-domains = <&vpumix_pd>;
+			clocks = <&clk IMX8MP_CLK_VPU_G1_ROOT>;
+		};
+
+		vpug2_pd: vpug2-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <11>;
+			domain-name = "vpu_g2";
+			parent-domains = <&vpumix_pd>;
+			clocks = <&clk IMX8MP_CLK_VPU_G2_ROOT>;
+		};
+
+		vpuh1_pd: vpuh1-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <12>;
+			domain-name = "vpu_h1";
+			parent-domains = <&vpumix_pd>;
+			clocks = <&clk IMX8MP_CLK_VPU_VC8KE_ROOT>;
+		};
+
+		mediamix_pd: mediamix-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <13>;
+			domain-name = "mediamix";
+			clocks = <&clk IMX8MP_CLK_MEDIA_AXI_ROOT>,
+				 <&clk IMX8MP_CLK_MEDIA_APB_ROOT>;
+		};
+
+		ispdwp_pd: ispdwp-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <14>;
+			domain-name = "ispdwp";
+			parent-domains = <&mediamix_pd>;
+			clocks = <&clk IMX8MP_CLK_MEDIA_ISP_ROOT>;
+		};
+
+		mipiphy1_pd: mipiphy1-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <15>;
+			domain-name = "mipi_phy1";
+			parent-domains = <&mediamix_pd>;
+		};
+
+		mipiphy2_pd: mipiphy2-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <16>;
+			domain-name = "mipi_phy2";
+			parent-domains = <&mediamix_pd>;
+		};
+
+		hdmimix_pd: hdmimix-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <17>;
+			domain-name = "hdmimix";
+			clocks = <&clk IMX8MP_CLK_HDMI_ROOT>,
+				 <&clk IMX8MP_CLK_HDMI_APB>,
+				 <&clk IMX8MP_CLK_HDMI_REF_266M>;
+			assigned-clocks = <&clk IMX8MP_CLK_HDMI_AXI>,
+					  <&clk IMX8MP_CLK_HDMI_APB>;
+			assigned-clock-parents = <&clk IMX8MP_SYS_PLL2_500M>,
+						 <&clk IMX8MP_SYS_PLL1_133M>;
+			assigned-clock-rates = <500000000>, <133000000>;
+		};
+
+		hdmiphy_pd: hdmiphy-pd {
+			compatible = "fsl,imx8m-pm-domain";
+			#power-domain-cells = <0>;
+			domain-index = <18>;
+			domain-name = "hdmi_phy";
+			parent-domains = <&hdmimix_pd>;
+		};
+	};
+
 	rpmsg: rpmsg {
 		compatible = "fsl,imx8mq-rpmsg";
 		/*
@@ -35,6 +249,10 @@
 	};
 };
 
+&clk {
+	init-on-array = <IMX8MP_CLK_HSIO_ROOT>;
+};
+
 &mu {
 	status = "okay";
 };
@@ -43,7 +261,64 @@
 	compatible = "shared-dma-pool";
 };
 
+&aips5 {
+	power-domains = <&audiomix_pd>;
+};
+
+&audio_blk_ctrl {
+	power-domains = <&audiomix_pd>;
+};
+
+&dsp {
+	power-domains = <&audiomix_pd>;
+};
+
+&media_blk_ctrl {
+	power-domains = <&mediamix_pd>,
+			<&mipiphy1_pd>,
+			<&mipiphy1_pd>,
+			<&mediamix_pd>,
+			<&mediamix_pd>,
+			<&mipiphy2_pd>,
+			<&mediamix_pd>,
+			<&ispdwp_pd>,
+			<&ispdwp_pd>,
+			<&mipiphy2_pd>;
+};
+
+&hsio_blk_ctrl {
+	power-domains = <&hsiomix_pd>, <&hsiomix_pd>,
+			<&usbotg1_pd>, <&usbotg2_pd>,
+			<&hsiomix_pd>, <&pcie_pd>;
+};
+
+&hdmi_blk_ctrl {
+	power-domains = <&hdmimix_pd>, <&hdmimix_pd>,
+			<&hdmimix_pd>, <&hdmimix_pd>,
+			<&hdmimix_pd>, <&hdmimix_pd>,
+			<&hdmimix_pd>, <&hdmiphy_pd>,
+			<&hdmimix_pd>, <&hdmimix_pd>;
+};
+
+&gpu3d {
+	power-domains = <&gpu3d_pd>;
+};
+
+&gpu2d {
+	power-domains = <&gpu2d_pd>;
+};
+
+&vpumix_blk_ctrl {
+	power-domains = <&vpumix_pd>, <&vpug1_pd>,
+			<&vpug2_pd>, <&vpuh1_pd>;
+};
+
+&npu {
+	power-domains = <&mlmix_pd>;
+};
+
 &rpmsg_i2s {
+	power-domains = <&audiomix_pd>;
 	clocks = <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_SAI3_IPG>,
 		 <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_SDMA3_ROOT>,
 		 <&audio_blk_ctrl IMX8MP_CLK_AUDIOMIX_OCRAMA_IPG>,
@@ -54,5 +329,19 @@
 };
 
 &{/busfreq} {
+	clocks = <&clk IMX8MP_DRAM_PLL_OUT>, <&clk IMX8MP_CLK_DRAM_ALT>,
+		 <&clk IMX8MP_CLK_DRAM_APB>, <&clk IMX8MP_CLK_DRAM_APB>,
+		 <&clk IMX8MP_CLK_DRAM_CORE>, <&clk IMX8MP_CLK_DRAM_ALT_ROOT>,
+		 <&clk IMX8MP_SYS_PLL1_40M>, <&clk IMX8MP_SYS_PLL1_100M>,
+		 <&clk IMX8MP_SYS_PLL2_333M>, <&clk IMX8MP_CLK_NOC>,
+		 <&clk IMX8MP_CLK_AHB>, <&clk IMX8MP_CLK_MAIN_AXI>,
+		 <&clk IMX8MP_CLK_24M>, <&clk IMX8MP_SYS_PLL1_800M>,
+		 <&clk IMX8MP_DRAM_PLL>, <&clk IMX8MP_CLK_GIC>;
+	clock-names = "dram_pll", "dram_alt_src", "dram_apb_src", "dram_apb_pre_div",
+		      "dram_core", "dram_alt_root", "sys_pll1_40m", "sys_pll1_100m",
+		      "sys_pll2_333m", "noc_div", "ahb_div", "main_axi_src", "osc_24m",
+		      "sys_pll1_800m", "dram_pll_div", "gic_div";
+	enable-gic-100mts;
+	enable-ddr-400mts;
 	status = "okay";
 };
