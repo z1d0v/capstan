@@ -203,7 +203,7 @@ class Switching(LowPower):
                 "pending": None,
                 "reason": "ok",
                 "sleep_s": 0,
-                "sleep_mode": "s2idle",
+                "sleep_mode": "deep",
                 "ddr_fsp1": False,
                 "ddr_fsp1_active": False,
                 "ddr_fsp1_available": False,

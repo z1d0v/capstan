@@ -1,7 +1,7 @@
 # Capstan 6.18 (NXP lf-6.18.37-2.1.0) for the Sony NW-WM1AM2, phase 1.
 # Applied on top of arch/arm64/configs/imx_v8_defconfig by mk-618.sh (scripts/kconfig/merge_config.sh).
 # uname -r = 6.18.37-capstan618-2 (release 1 = bundle-618-1, built from commit b42fce7 of this repo) (no setlocalversion suffix)
-CONFIG_LOCALVERSION="-capstan618-36"
+CONFIG_LOCALVERSION="-capstan618-38"
 # CONFIG_LOCALVERSION_AUTO is not set
 
 # kexec: this kernel can itself kexec (next test kernel / back-to-back tests without a reboot)

@@ -1,0 +1,43 @@
+From d40e73f2b72f8294b50361a52672c1cdf37a5dc5 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 22:37:13 +0000
+Subject: [PATCH 66/67] ASoC: cxd3778gf: default to full-off idle standby and
+ flush async resume
+
+Flush pending resume_work at the top of cxd3778gf_suspend() so rapid
+wake/sleep transitions cannot race with asynchronous codec startup, and
+enable suspend_full_off by default to power down the CXD3778GF LDO/AVDD
+and hold the codec in reset during idle system suspend.
+---
+ sound/soc/codecs/cxd3778gf/cxd3778gf_control.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c b/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
+index 88cf267f1..6e36fe604 100644
+--- a/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
++++ b/sound/soc/codecs/cxd3778gf/cxd3778gf_control.c
+@@ -197,9 +197,9 @@ static int suspend_state;
+  * in reset, LDO and AVDD off) and the resume does the full startup, the same pair Sony's late resume used.
+  * Headphone plug detection does not run while asleep (the jack state is re-read at the startup).
+  */
+-static bool suspend_full_off;
++static bool suspend_full_off = true;
+ module_param(suspend_full_off, bool, 0644);
+-MODULE_PARM_DESC(suspend_full_off, "power the codec fully down in system suspend when idle (default: off)");
++MODULE_PARM_DESC(suspend_full_off, "power the codec fully down in system suspend when idle (default: on)");
+ static bool suspended_full_off;
+ 
+ static int (*repair_electrostatic_damage)(void) = NULL;
+@@ -609,6 +609,9 @@ int cxd3778gf_suspend(struct cxd3778gf_driver_data *ddata)
+ 	if (present.icx_playback_active)
+ 		return 0;
+ 
++	/* Finish any pending async resume before checking core_active / suspended_full_off. */
++	flush_work(&cdata->resume_work);
++
+ 	mutex_lock(&early_suspend_mutex);
+ 
+ 	flush_delayed_work(&cdata->pcm_event_work);
+-- 
+2.56.1
+

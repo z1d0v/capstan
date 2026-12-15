@@ -1497,7 +1497,7 @@ def load_power_conf(path=None):
     Missing or broken file: the defaults."""
     import configparser
     cfg = {"auto_suspend_min": 0, "when_plugged": False, "wifi_off_in_suspend": True, "while_lowpower_s": 0,
-           "sleep_mode": "deep", "lowpower_sleep": "s2idle", "lowpower_resleep_s": 5,
+           "sleep_mode": "deep", "lowpower_sleep": "deep", "lowpower_resleep_s": 5,
            "pause_sleep_s": 0, "pause_sleep_wifi_kbps": 8}
     cp = configparser.ConfigParser()
     try:
@@ -2364,7 +2364,7 @@ class Idle:
     def suspend_now(self, cfg, lp=False):
         """The suspend itself, for auto-suspend and pause-sleep: mem_sleep, DDR back to FSP0 before a deep sleep,
         Wi-Fi off first (no time limit here; PrepareForSleep then finds it done), then systemctl suspend."""
-        mode = cfg.get("lowpower_sleep", "s2idle") if lp else cfg.get("sleep_mode", "deep")
+        mode = cfg.get("lowpower_sleep", "deep") if lp else cfg.get("sleep_mode", "deep")
         if mode == "deep":
             self.s.dsp.ddr_release("deep suspend")     # ATF's deep path does its own DDR setpoint switch
         if set_mem_sleep(mode) and mode != cfg.get("sleep_mode", "deep"):

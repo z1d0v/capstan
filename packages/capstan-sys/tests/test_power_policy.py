@@ -19,7 +19,7 @@ loader.exec_module(m)
 
 ON = {"auto_suspend_min": 10, "when_plugged": False}
 DEFAULTS = {"auto_suspend_min": 0, "when_plugged": False, "while_lowpower_s": 0, "wifi_off_in_suspend": True,
-            "sleep_mode": "deep", "lowpower_sleep": "s2idle", "lowpower_resleep_s": 5,
+            "sleep_mode": "deep", "lowpower_sleep": "deep", "lowpower_resleep_s": 5,
             "pause_sleep_s": 0, "pause_sleep_wifi_kbps": 8}
 
 
@@ -142,7 +142,7 @@ class SleepModes(unittest.TestCase):
         self.assertEqual((cfg["lowpower_sleep"], cfg["sleep_mode"], cfg["lowpower_resleep_s"]), ("deep", "s2idle", 600))
         with mock.patch.object(m, "log"):
             cfg = m.load_power_conf(self.tmp("[suspend]\nlowpower_sleep = hibernate\nlowpower_resleep_s = x\n"))
-        self.assertEqual((cfg["lowpower_sleep"], cfg["lowpower_resleep_s"]), ("s2idle", 5))
+        self.assertEqual((cfg["lowpower_sleep"], cfg["lowpower_resleep_s"]), ("deep", 5))
 
     def test_set_mem_sleep(self):
         f = self.tmp("s2idle [deep]\n")

@@ -87,8 +87,9 @@
 #          others' suspends are held on PrepareForSleep. Checked on the AM2 1 Dec 2026 (T1b, a userspace 1.5 s hold
 #          of the same kind): suspend 1.6 s after the unplug, the replug into the Mac woke it on IRQ 45 (fusb307).
 # 0.9.1-1: updated power.conf comments for 6.18.37-capstan618-36 automatic 400 MT/s DDR (FSP1) + 100 MHz GIC busfreq.
+# 0.9.2-1: default lowpower_sleep = deep in power.conf, capstan-sys, and capstan_dsp.py for 6.18.37-capstan618-38+.
 pkgname=capstan-sys
-pkgver=0.9.1
+pkgver=0.9.2
 pkgrel=1
 pkgdesc="Capstan battery, charger, backlight, screen timeout, power, DSP and radio control helper (NW-WM1AM2 / WM1ZM2)"
 arch=('any')
@@ -103,14 +104,14 @@ optdepends=('capstan-device: the device description in /usr/share/capstan/device
             'capstan-radio: the wifi and bluetooth verbs (iwd, bluez, capstan-bt-uart)')
 backup=('etc/sudoers.d/10-capstan-sys' 'etc/capstan/power.conf')
 source=('capstan-sys' 'capstan_device.py' 'capstan_dsp.py' 'capstan_quiet.py' 'capstan_radio.py' 'capstan-sys.service' 'sudoers' 'power.conf' 'LICENSE' 'capstan-sys.tmpfiles')
-sha256sums=('e76c778f80cb97cdd4109a9befe5ca058d74cfd49b63cc9c59c4875cb34deeab'
+sha256sums=('91b4d40c3753dd9f4ec08f1396bb259f9853af9176b9896b3b61af8ea5e83f23'
             '2d34340ca39a2e5d7c3eb476d93fa4dbac433dd19b315a824aeca74b84d5ed2d'
-            '77a32c3c64fd4c0acc0b79ea27c62e2974cc1b1921162861a4879aff9c7d69fd'
+            'be337c42fc15ae1a1f00c39e96c0a191393854ce37700a174220c4dfdf7d4299'
             '3d94818401b4de1adc19bbe399259e65f5f986b81c43d953ced643e12236073f'
             '5eb967221e9526b4314b238f1dc65fb72ab49c6de07be79743973b2e6b7f9692'
             '4f5a8f0bca471cf5ba13297f56d918ae55f639a611065c1760d44894d0221950'
             '90f6d5f7934deadf2b2864f1d0b52fff1a4dc6f1800fc8a3b894f6c6b9a0aea7'
-            '90f0b9918306b695d6ec1706568ec65e2ced9a647011b6d94c4da2f4552c9fc6'
+            'cae27b80cb99272d328a762cd2c0d2d4e5616724379365bad47e4f447ea1e898'
             '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968'
             '338259a9a282c5f62b5329924e07060f06b2cc06f17aa1f2126f07ec319b334e')
 

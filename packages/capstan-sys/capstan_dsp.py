@@ -1788,12 +1788,12 @@ class Dsp:
 
     def load_lowpower_power_conf(self):
         """Read M7 sleep / DDR FSP1 knobs from power.conf for status reporting."""
-        out = {"while_lowpower_s": 0, "lowpower_sleep": "s2idle", "lowpower_ddr_fsp1": False}
+        out = {"while_lowpower_s": 0, "lowpower_sleep": "deep", "lowpower_ddr_fsp1": False}
         cp = configparser.ConfigParser()
         try:
             cp.read(self.p(POWER_CONF))
             out["while_lowpower_s"] = max(0, min(3600, cp.getint("suspend", "while_lowpower_s", fallback=0)))
-            sm = cp.get("suspend", "lowpower_sleep", fallback="s2idle").strip().lower()
+            sm = cp.get("suspend", "lowpower_sleep", fallback="deep").strip().lower()
             if sm in ("s2idle", "deep"):
                 out["lowpower_sleep"] = sm
             out["lowpower_ddr_fsp1"] = cp.getboolean("suspend", "lowpower_ddr_fsp1", fallback=False)

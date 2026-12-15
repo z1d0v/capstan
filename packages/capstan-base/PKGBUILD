@@ -15,8 +15,9 @@
 #          capstan-player-ui for frame 1; capstan-session-start starts capstan-wallpaper.service after it).
 # 0.8.0-1: Capstan 0.8.0 (VERSION 0.8.0, the About page); other files as in 0.7.0-3.
 # 0.9.1-1: Capstan 0.9.1 (VERSION 0.9.1, the About page); other files as in 0.9.0-1.
+# 0.9.2-1: Capstan 0.9.2 (VERSION 0.9.2, the About page); other files as in 0.9.1-1.
 pkgname=capstan-base
-pkgver=0.9.1
+pkgver=0.9.2
 pkgrel=1
 pkgdesc="Capstan system defaults for the NW-WM1AM2 / WM1ZM2: capstan group, session-user config, presets, kernel, journald, logind, USB network"
 arch=('any')
@@ -37,7 +38,7 @@ sha256sums=('27cb6dcb104ad49c9888e9ce873d20f1f6e5b16caa2a1d313bb082b8d686cf9d'
             '9c58b7010d482cc53760573e0163b9f88c041ab0b2d6e813c0814396f62073d7'
             '1397d9cf8e92f95cc966a849800f53228eb8a9825ef2bbe139966ded3f12f679'
             'f54126be440a01969cfb090a188f50c39d20e10506b6e3a9a4dd57c0f6946d8b'
-            '179a5390966e85c2071a87c1b31de13df67460665196f6529f8c4986842f81e5'
+            'f34248c2449a022d41c918d1e995ad85859a1e9f0e6f89d0af23ae4a55519f71'
             '29ac7eee27fc08d13aa7ed0fad6b71a963cbea2b43c25b70cb088108f2a1a968'
             '8afb03f85eb87af24508f2ed05733b277a92457b6ff6ef7bc27a7a0a43796da5')
 

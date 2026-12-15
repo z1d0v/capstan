@@ -1,0 +1,117 @@
+From aa1ebe5afd9d7ead8d53c3a5715095bb933ca550 Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 22:37:13 +0000
+Subject: [PATCH 65/67] soc: imx: keep SYS_PLL1/SYS_PLL2 and dram_alt active
+ across M7 LPA deep sleep
+
+During Cortex-M7 low-power audio (LPA) PSCI SYSTEM_SUSPEND, ATF bl31
+switches DRAM to dram_alt_root (FSP1 = 400 MT/s) and runs bus_freq_dvfs(1)
+to gate 55 CCM roots starting with ml_core (0x30388100, muxed to
+sys_pll2_1000m) and hsio_axi (sys_pll2_500m).
+
+With clk_imx8mp.mcore_booted=1, composite roots stay enabled while Linux
+can disable SYS_PLL2 (clearing RST + CLKE in 0x30360104) once USB/HSIO
+suspends. Clearing bit 28 on a CCM TARGET_ROOT whose parent PLL has no
+clock edges stalls the CCM glitchless gate until WDOG1 resets the SoC.
+
+Mark IMX8MP_CLK_DRAM_ALT critical and hold sys1_pll_40m, sys1_pll_800m,
+sys2_pll_333m, and dram_alt_root in bus_freq_pm_notify() while
+imx_lpa_is_enabled(). ATF bl31 shuts down the PLLs safely after gating
+the roots and restores them on wake. Also expose dram_alt_en in the
+busfreq status sysfs attribute.
+---
+ drivers/clk/imx/clk-imx8mp.c     |  2 +-
+ drivers/soc/imx/busfreq-imx8mq.c | 35 ++++++++++++++++++++++++++++++--
+ 2 files changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/clk/imx/clk-imx8mp.c b/drivers/clk/imx/clk-imx8mp.c
+index 847252078..7d863551c 100644
+--- a/drivers/clk/imx/clk-imx8mp.c
++++ b/drivers/clk/imx/clk-imx8mp.c
+@@ -726,7 +726,7 @@ static int imx8mp_clocks_probe(struct platform_device *pdev)
+ 
+ 	hws[IMX8MP_CLK_IPG_ROOT] = imx_clk_hw_divider2("ipg_root", "ahb_root", ccm_base + 0x9080, 0, 1);
+ 
+-	hws[IMX8MP_CLK_DRAM_ALT] = imx8m_clk_hw_fw_managed_composite("dram_alt", imx8mp_dram_alt_sels, ccm_base + 0xa000);
++	hws[IMX8MP_CLK_DRAM_ALT] = imx8m_clk_hw_fw_managed_composite_critical("dram_alt", imx8mp_dram_alt_sels, ccm_base + 0xa000);
+ 	hws[IMX8MP_CLK_DRAM_APB] = imx8m_clk_hw_fw_managed_composite_critical("dram_apb", imx8mp_dram_apb_sels, ccm_base + 0xa080);
+ 	hws[IMX8MP_CLK_VPU_G1] = imx8m_clk_hw_composite("vpu_g1", imx8mp_vpu_g1_sels, ccm_base + 0xa100);
+ 	hws[IMX8MP_CLK_VPU_G2] = imx8m_clk_hw_composite("vpu_g2", imx8mp_vpu_g2_sels, ccm_base + 0xa180);
+diff --git a/drivers/soc/imx/busfreq-imx8mq.c b/drivers/soc/imx/busfreq-imx8mq.c
+index 55406dfa9..5d0106139 100644
+--- a/drivers/soc/imx/busfreq-imx8mq.c
++++ b/drivers/soc/imx/busfreq-imx8mq.c
+@@ -33,6 +33,7 @@
+ #include <linux/smp.h>
+ #include <linux/suspend.h>
+ #include <linux/sys_soc.h>
++#include <soc/imx/imx_sip.h>
+ 
+ #define FSL_SIP_DDR_DVFS                0xc2000004
+ 
+@@ -53,6 +54,7 @@ static int high_bus_count, audio_bus_count, low_bus_count;
+ static int cur_bus_freq_mode;
+ static int busfreq_suspended;
+ static bool cancel_reduce_bus_freq;
++static bool lpa_suspend_clks_held;
+ 
+ static unsigned int fsp_table[4];
+ static unsigned long origin_noc_rate;
+@@ -460,9 +462,37 @@ static int bus_freq_pm_notify(struct notifier_block *nb, unsigned long event,
+ 	if (event == PM_SUSPEND_PREPARE) {
+ 		high_bus_count++;
+ 		set_high_bus_freq(1);
++		if (imx_lpa_is_enabled() && !lpa_suspend_clks_held) {
++			/*
++			 * During M7-alive PSCI SYSTEM_SUSPEND, ATF bl31:
++			 *  1) switches DRAM_SEL_CFG to dram_alt_root (FSP1 = 400 MT/s)
++			 *     without setting CLK_ROOT_ENABLE;
++			 *  2) runs bus_freq_dvfs(1), clearing CLK_ROOT_ENABLE on 55
++			 *     CCM roots starting with ml_core (0x30388100, muxed to
++			 *     sys_pll2_1000m) and hsio_axi (sys_pll2_500m).
++			 * If Linux disabled SYS_PLL2 during dpm_suspend (clearing
++			 * RST + CLKE), clearing bit 28 on a root whose parent PLL
++			 * has no clock edges stalls the CCM glitchless gate forever
++			 * until WDOG1 resets the SoC. Hold SYS_PLL1, SYS_PLL2, and
++			 * dram_alt_root across suspend; bl31 itself shuts down the
++			 * PLLs safely after gating the roots and restores them on wake.
++			 */
++			clk_prepare_enable(sys1_pll_40m);
++			clk_prepare_enable(sys1_pll_800m);
++			clk_prepare_enable(sys2_pll_333m);
++			clk_prepare_enable(dram_alt_root);
++			lpa_suspend_clks_held = true;
++		}
+ 		busfreq_suspended = 1;
+ 	} else if (event == PM_POST_SUSPEND) {
+ 		busfreq_suspended = 0;
++		if (lpa_suspend_clks_held) {
++			clk_disable_unprepare(dram_alt_root);
++			clk_disable_unprepare(sys2_pll_333m);
++			clk_disable_unprepare(sys1_pll_800m);
++			clk_disable_unprepare(sys1_pll_40m);
++			lpa_suspend_clks_held = false;
++		}
+ 		high_bus_count--;
+ 		schedule_delayed_work(&bus_freq_daemon,
+ 			usecs_to_jiffies(5000000));
+@@ -494,13 +524,14 @@ static ssize_t bus_freq_status_show(struct device *dev,
+ 				struct device_attribute *attr, char *buf)
+ {
+ 	return sysfs_emit(buf,
+-		"mode=%d high=%d audio=%d low=%d active=%d suspended=%d low_fsp=%d audio_fsp=%d ddr400=%d gic100=%d bypass=%d fsp=%u,%u,%u,%u dram_hz=%lu\n",
++		"mode=%d high=%d audio=%d low=%d active=%d suspended=%d low_fsp=%d audio_fsp=%d ddr400=%d gic100=%d bypass=%d fsp=%u,%u,%u,%u dram_hz=%lu dram_alt_en=%d\n",
+ 		cur_bus_freq_mode, high_bus_count, audio_bus_count, low_bus_count,
+ 		bus_freq_scaling_is_active, busfreq_suspended,
+ 		low_bus_mode_fsp_index, audio_bus_mode_fsp_index,
+ 		ddr_400mts ? 1 : 0, gic_100mts ? 1 : 0, bypass_support ? 1 : 0,
+ 		fsp_table[0], fsp_table[1], fsp_table[2], fsp_table[3],
+-		dram_core_clk ? clk_get_rate(dram_core_clk) : 0UL);
++		dram_core_clk ? clk_get_rate(dram_core_clk) : 0UL,
++		dram_alt_root ? (__clk_is_enabled(dram_alt_root) ? 1 : 0) : 0);
+ }
+ 
+ static DEVICE_ATTR(enable, 0644, bus_freq_scaling_enable_show,
+-- 
+2.56.1
+

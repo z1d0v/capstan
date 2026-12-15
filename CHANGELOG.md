@@ -3,6 +3,38 @@
 All notable changes to Capstan are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.2] - 2026-12-15
+
+Kernel and power-management release (`6.18.37-capstan618-38`, 67 patches)
+unlocking true Cortex-M7 `deep` sleep during screen-off playback, fixing M7
+SAI3 clock negotiation, and enabling full CXD3778GF DAC power-down in idle
+standby by default.
+
+### Fixed
+- **Cortex-M7 Low-Power `deep` Sleep (`0065`, `clk-imx8mp`, `busfreq-imx8mq`):**
+  - Kept the system PLLs and `dram_alt` clock active while entering M7-alive
+    suspend so ATF can cleanly gate unused clocks and power down the Cortex-A53
+    cluster instead of stalling the SoC.
+  - The Cortex-A53 cluster now enters full `deep` sleep while the Cortex-M7
+    streams audio continuously and wakes Linux automatically over MU1 every
+    ~24 s to refill the 32 s audio ring buffer with zero underruns.
+- **Cortex-M7 Audio Clocking (`0067`, `imx-cxd3778gf`):**
+  - Fixed inverted DAI clock-provider flags sent to the M7 firmware over
+    `rpmsg-i2s`, ensuring `SAI3` runs as clock slave to the CXD3778GF instead
+    of stalling the TX FIFO during low-power playback.
+- **CXD3778GF Suspend/Resume Race (`0066`, `cxd3778gf`):**
+  - Flushed pending asynchronous codec resume work before entering suspend so
+    rapid wake/sleep cycles stay clean.
+
+### Changed
+- **Default M7 Playback Sleep to `deep` (`capstan-sys`, `power.conf`, `docs/LOWPOWER-M7.md`):**
+  - Switched `lowpower_sleep` from `s2idle` to `deep` now that M7-alive deep
+    sleep and autonomous refill wakes are verified on `6.18.37-capstan618-38`.
+- **Full-Off DAC Idle Standby (`0066`, `cxd3778gf`):**
+  - Enabled `suspend_full_off=1` by default so the CXD3778GF LDO/AVDD rails
+    power down completely during idle/paused sleep (pop-free on sleep and wake;
+    still overridable via module parameter).
+
 ## [0.9.1] - 2026-12-15
 
 Kernel and low-power platform release (`6.18.37-capstan618-36`, 64 patches)

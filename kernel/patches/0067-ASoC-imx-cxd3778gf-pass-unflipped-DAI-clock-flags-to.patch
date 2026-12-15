@@ -1,0 +1,62 @@
+From c36b337478038e148aac4a8f1635276a6690d3dc Mon Sep 17 00:00:00 2001
+From: z1d0v <142060150+z1d0v@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 23:20:42 +0000
+Subject: [PATCH 67/67] ASoC: imx-cxd3778gf: pass unflipped DAI clock flags to
+ rpmsg-i2s
+
+Unlike mainline fsl_sai (which reads CPU-side clock provider flags since
+5.18), Sony's rpmsg-i2s forwards fmt verbatim over RPMSG (I2S_SAI_FORMAT)
+to the Cortex-M7 mcu_os firmware. mcu_os expects codec-centric flags
+(SND_SOC_DAIFMT_CBP_CFP = 0x1000) to configure SAI3 as clock slave
+(BCD=0, FSD=0) to the CXD3778GF.
+
+Passing the flipped value (0x4000) caused mcu_os to configure SAI3 as
+clock master against an unclocked MCLK, stalling the TX FIFO during
+Cortex-M7 low-power playback. Call snd_soc_dai_set_fmt() directly in
+low_imx_aif_hw_params() and low_imx_aif_hw_free().
+---
+ sound/soc/fsl/imx-cxd3778gf.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/sound/soc/fsl/imx-cxd3778gf.c b/sound/soc/fsl/imx-cxd3778gf.c
+index 367cadef4..b4fa73947 100644
+--- a/sound/soc/fsl/imx-cxd3778gf.c
++++ b/sound/soc/fsl/imx-cxd3778gf.c
+@@ -318,8 +318,12 @@ static int low_imx_aif_hw_free(struct snd_pcm_substream *substream)
+ 	/* Change cxd3778gf to slave mode and dsd mode */
+ 	cxd3778gf_set_icx_hw_free();
+ 
+-	/* Change cpu_dai to slave mode */
+-	ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, fmt);
++	/*
++	 * Change cpu_dai to slave mode. Unlike mainline fsl_sai, Sony's rpmsg-i2s
++	 * forwards fmt verbatim over RPMSG to the M7 mcu_os firmware, which expects
++	 * codec-centric (CBP_CFP = 0x1000 = SAI slave) flags — do not flip them.
++	 */
++	ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 	if (ret) {
+ 		pr_err("%s() failed to set cpu dai fmt\n", __func__);
+ 		return ret;
+@@ -367,7 +371,8 @@ static int low_imx_aif_hw_params(struct snd_pcm_substream *substream,
+         if (is_dsd) {
+                 fmt |= SND_SOC_DAIFMT_PDM;
+ 
+-                ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, (fmt | SND_SOC_DAIFMT_CBP_CFC));
++                /* rpmsg-i2s forwards fmt verbatim to M7 mcu_os (codec-centric flags). */
++                ret = snd_soc_dai_set_fmt(cpu_dai, (fmt | SND_SOC_DAIFMT_CBP_CFC));
+                 if (ret) {
+                         dev_err(dev, "failed to set cpu dai fmt: %d\n", ret);
+                         return ret;
+@@ -381,7 +386,8 @@ static int low_imx_aif_hw_params(struct snd_pcm_substream *substream,
+         } else {
+                 fmt |= SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_CBP_CFP;
+ 
+-                ret = imx_cxd3778gf_cpu_set_fmt(cpu_dai, fmt);
++                /* rpmsg-i2s forwards fmt verbatim to M7 mcu_os (CBP_CFP = SAI slave). */
++                ret = snd_soc_dai_set_fmt(cpu_dai, fmt);
+                 if (ret) {
+                         dev_err(dev, "failed to set cpu dai fmt: %d\n", ret);
+                         return ret;
+-- 
+2.56.1
+
