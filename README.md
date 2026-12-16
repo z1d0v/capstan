@@ -16,7 +16,7 @@ every piece of the Walkman's audiophile hardware working at full potential.
   &nbsp;&nbsp;
   <img src="docs/assets/modern-spectrum.png" alt="Modern theme — Spectrum analyzer" width="220" />
   &nbsp;&nbsp;
-  <img src="docs/assets/washi-player.png" alt="Washi theme — Player" width="220" />
+  <img src="docs/assets/washi-spectrum.png" alt="Washi theme — Ink-stroke spectrum analyzer" width="220" />
 </p>
 
 ## Why Capstan vs. Stock Android?
